@@ -1,0 +1,4 @@
+{
+  "kind": "xray_sandbox_enforcement",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL, cost REAL NOT NULL, order_date TEXT NOT NULL); INSERT INTO orders VALUES (1, 'acme', 'paid', 300.0, 80.0, '2025-01-10'), (2, 'acme', 'paid', 200.0, 40.0, '2025-02-15'), (3, 'globex', 'paid', 950.0, 250.0, '2025-03-01');"
+}

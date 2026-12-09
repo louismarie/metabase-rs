@@ -1,0 +1,40 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, status TEXT, revenue REAL); INSERT INTO orders VALUES (1, 'EU', 'paid', 400.0), (2, 'EU', 'paid', 200.0), (3, 'EU', 'refunded', 100.0), (4, 'EU', 'paid', 300.0), (5, 'US', 'paid', 500.0), (6, 'US', 'refunded', 50.0);",
+  "checks": [
+    {
+      "request": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "breakout": [["field", "region"]],
+          "aggregation": [
+            ["count-where", ["=", ["field", "status"], "paid"]],
+            ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+            ["share", ["=", ["field", "status"], "paid"]]
+          ],
+          "order-by": [["asc", ["field", "region"]]]
+        }
+      },
+      "expected_status": "completed",
+      "expected_row_count": 2,
+      "expected_rows": [
+        ["EU", 3, 900.0, 0.75],
+        ["US", 1, 500.0, 0.5]
+      ]
+    },
+    {
+      "request": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "filter": ["=", ["field", "region"], "APAC"],
+          "aggregation": [["share", ["=", ["field", "status"], "paid"]]]
+        }
+      },
+      "expected_status": "completed",
+      "expected_row_count": 1,
+      "expected_rows": [[null]]
+    }
+  ]
+}

@@ -5,15 +5,18 @@ mod pg_oracle;
 use clap::{Parser, Subcommand};
 use metabase_rs_core::{
     analyze_native_sql, apply_drill_through, apply_parameters_to_dataset_query,
-    build_drill_through_query, compile_mbql, compile_native_sql, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid,
-    encode_pg_date, encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert,
-    hash_password, hash_session_token, pg_type_name_to_base_type, resolve_mbql_ids,
+    build_drill_through_query, build_pivot_response, compile_mbql, compile_native_sql,
+    compile_pivot_mbql, dataset_to_csv, dataset_to_json, dataset_to_xlsx, decode_pg_date,
+    decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,
+    encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert,
+    extract_pivot_axes_from_request, generate_xray_dashboard, hash_password, hash_session_token,
+    ingest_csv_sqlite, parse_and_infer_csv, pg_type_name_to_base_type, resolve_mbql_ids,
     validate_json_nesting_depth, verify_password, verify_session_token_hash, AddDashcardInput,
-    AlertChannelType, AlertConditionType, Catalog, CreateAlertInput, CreateCardInput,
-    CreateDashboardInput, Dialect, DrillThroughAction, GoalComparison, IntrospectedColumn,
-    IntrospectedTable, ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError,
-    RecordingSink, SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag, TemporalUnit,
+    AlertChannelType, AlertConditionType, CacheStats, Catalog, CreateAlertInput, CreateCardInput,
+    CreateDashboardInput, CsvUploadLimits, Dialect, DrillThroughAction, GoalComparison,
+    IntrospectedColumn, IntrospectedTable, MetricsRegistry, ParameterMapping, PermissionLevel,
+    PostgresConfig, QueryCache, QueryError, RecordingSink, SqlValue, SqliteEngine,
+    TableSandboxPolicy, TemplateTag, TemporalUnit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2416,8 +2419,829 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "auth_hardening" => eval_auth_hardening_fixture(),
         "private_collections_rbac" => eval_private_collections_rbac_fixture(fixture),
         "json_nesting_dos_defense" => eval_json_nesting_dos_defense_fixture(fixture),
+        "pivot_table" => eval_pivot_table_fixture(fixture),
+        "pivot_sandbox" => eval_pivot_sandbox_fixture(fixture),
+        "csv_schema_inference" => eval_csv_schema_inference_fixture(fixture),
+        "csv_sanitization_rfc4180" => eval_csv_sanitization_rfc4180_fixture(fixture),
+        "csv_size_row_caps" => eval_csv_size_row_caps_fixture(fixture),
+        "csv_sqlite_queryable_sandboxed" => eval_csv_sqlite_queryable_sandboxed_fixture(fixture),
+        "xray_auto_dashboard" => eval_xray_auto_dashboard_fixture(fixture),
+        "xray_sandbox_enforcement" => eval_xray_sandbox_enforcement_fixture(fixture),
+        "audit_secret_redaction" => eval_audit_secret_redaction_fixture(fixture),
+        "prometheus_metrics" => eval_prometheus_metrics_fixture(fixture),
+        "having_sandbox_defense" => eval_having_sandbox_defense_fixture(fixture),
+        "e2e_pass5_pipeline" => eval_e2e_pass5_pipeline_fixture(fixture),
         other => Err(format!("unknown fixture kind: {other}").into()),
     }
+}
+
+fn eval_pivot_table_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let req = fixture.get("request").ok_or("missing request")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let (rows_ax, cols_ax, bo_cnt) = extract_pivot_axes_from_request(req)?;
+    let pg = compile_pivot_mbql(req, &rows_ax, &cols_ax, Dialect::Postgres)?;
+    if !pg.sql.contains("GROUP BY GROUPING SETS") {
+        return Ok((false, format!("PG pivot missing GROUPING SETS: {}", pg.sql)));
+    }
+    let sq = compile_pivot_mbql(req, &rows_ax, &cols_ax, Dialect::Sqlite)?;
+    let ds = engine.execute_compiled(&sq)?;
+    let pivot = build_pivot_response(ds, rows_ax, cols_ax, bo_cnt);
+
+    if let Some(exp_d) = fixture.get("expected_detail_rows").and_then(Value::as_u64) {
+        if pivot.pivot.detail_row_count != exp_d as usize {
+            return Ok((
+                false,
+                format!(
+                    "detail rows mismatch: expected {exp_d}, got {}",
+                    pivot.pivot.detail_row_count
+                ),
+            ));
+        }
+    }
+    if let Some(exp_s) = fixture
+        .get("expected_subtotal_rows")
+        .and_then(Value::as_u64)
+    {
+        if pivot.pivot.subtotal_row_count != exp_s as usize {
+            return Ok((
+                false,
+                format!(
+                    "subtotal rows mismatch: expected {exp_s}, got {}",
+                    pivot.pivot.subtotal_row_count
+                ),
+            ));
+        }
+    }
+    if let Some(exp_bm) = fixture.get("expected_bitmasks").and_then(Value::as_array) {
+        let actual: Vec<Value> = pivot
+            .pivot
+            .grouping_bitmasks
+            .iter()
+            .map(|&m| json!(m))
+            .collect();
+        if actual != *exp_bm {
+            return Ok((
+                false,
+                format!("bitmasks mismatch: expected {exp_bm:?}, got {actual:?}"),
+            ));
+        }
+    }
+    if let Some(exp_gt) = fixture
+        .get("expected_grand_total")
+        .and_then(Value::as_array)
+    {
+        let Some(actual_gt) = pivot.pivot.grand_total.as_ref() else {
+            return Ok((false, "missing grand total row".into()));
+        };
+        if actual_gt != exp_gt {
+            return Ok((
+                false,
+                format!("grand total mismatch: expected {exp_gt:?}, got {actual_gt:?}"),
+            ));
+        }
+    }
+    Ok((
+        true,
+        format!(
+            "PG GROUPING SETS + SQLite UNION pivot verified ({} detail, {} subtotals, bitmasks={:?})",
+            pivot.pivot.detail_row_count, pivot.pivot.subtotal_row_count, pivot.pivot.grouping_bitmasks
+        ),
+    ))
+}
+
+fn eval_pivot_sandbox_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Pivot SB DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("Pivot Tenants")?;
+    let u = catalog.create_user("acme@pivotsb.local", "A", "P", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "id".into(),
+            "tenant_id".into(),
+            "region".into(),
+            "channel".into(),
+            "revenue".into(),
+        ]),
+    })?;
+
+    let pivot_q = json!({
+        "type": "query",
+        "pivot_rows": [0],
+        "pivot_cols": [1],
+        "query": {
+            "source-table": "orders",
+            "breakout": [["field", "region"], ["field", "channel"]],
+            "aggregation": [["sum", ["field", "revenue"]]]
+        }
+    });
+    let prep = catalog.authorize_and_prepare_pivot_query(
+        Some(&u),
+        db.id,
+        &pivot_q,
+        &[0],
+        &[1],
+        Dialect::Sqlite,
+    )?;
+    let ds = engine.execute_compiled(&prep.compiled)?;
+    let pivot = build_pivot_response(ds, vec![0], vec![1], 2);
+    if pivot.pivot.grand_total != Some(vec![Value::Null, Value::Null, json!(600.0), json!(3)]) {
+        return Ok((
+            false,
+            format!(
+                "sandboxed pivot grand total mismatch: {:?}",
+                pivot.pivot.grand_total
+            ),
+        ));
+    }
+
+    // Hidden `cost` column in pivot aggregation MUST be Forbidden
+    let denied = catalog.authorize_and_prepare_pivot_query(
+        Some(&u),
+        db.id,
+        &json!({
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "breakout": [["field", "region"]],
+                "aggregation": [["sum", ["field", "cost"]]]
+            }
+        }),
+        &[0],
+        &[],
+        Dialect::Sqlite,
+    );
+    if !matches!(denied, Err(QueryError::Forbidden(_))) {
+        return Ok((false, "pivot allowed restricted 'cost' column!".into()));
+    }
+    Ok((
+        true,
+        "Pivot isolated Acme grand total (600.0) & blocked hidden 'cost' column (403)".into(),
+    ))
+}
+
+fn eval_csv_schema_inference_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let tbl = fixture
+        .get("table_name")
+        .and_then(Value::as_str)
+        .ok_or("missing table_name")?;
+    let csv = fixture
+        .get("csv")
+        .and_then(Value::as_str)
+        .ok_or("missing csv")?;
+    let parsed = parse_and_infer_csv(tbl, csv.as_bytes(), CsvUploadLimits::default())?;
+    let actual_types: Vec<Value> = parsed
+        .columns
+        .iter()
+        .map(|c| serde_json::to_value(c.inferred_type).unwrap_or(Value::Null))
+        .collect();
+    if Some(&Value::Array(actual_types.clone())) != fixture.get("expected_types") {
+        return Ok((
+            false,
+            format!(
+                "inferred types mismatch: expected {:?}, got {actual_types:?}",
+                fixture.get("expected_types")
+            ),
+        ));
+    }
+    Ok((
+        true,
+        format!(
+            "inferred {} columns & {} rows deterministically ({actual_types:?})",
+            parsed.columns.len(),
+            parsed.rows.len()
+        ),
+    ))
+}
+
+fn eval_csv_sanitization_rfc4180_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let tbl = fixture
+        .get("table_name")
+        .and_then(Value::as_str)
+        .ok_or("missing table_name")?;
+    let csv = fixture
+        .get("csv")
+        .and_then(Value::as_str)
+        .ok_or("missing csv")?;
+    let parsed = parse_and_infer_csv(tbl, csv.as_bytes(), CsvUploadLimits::default())?;
+    if Some(parsed.table_name.as_str())
+        != fixture.get("expected_table_name").and_then(Value::as_str)
+    {
+        return Ok((
+            false,
+            format!("sanitized table name mismatch: got {}", parsed.table_name),
+        ));
+    }
+    let cols: Vec<Value> = parsed
+        .columns
+        .iter()
+        .map(|c| Value::String(c.name.clone()))
+        .collect();
+    if Some(&Value::Array(cols.clone())) != fixture.get("expected_columns") {
+        return Ok((false, format!("sanitized columns mismatch: {cols:?}")));
+    }
+    if parsed.rows.first().and_then(|r| r.get(1))
+        != Some(&SqlValue::Text("Hello, \"World\"".into()))
+        || parsed.rows.first().and_then(|r| r.get(2))
+            != Some(&SqlValue::Text("Line1\nLine2".into()))
+    {
+        return Ok((
+            false,
+            format!("RFC 4180 cell parsing mismatch: {:?}", parsed.rows),
+        ));
+    }
+    Ok((
+        true,
+        format!(
+            "sanitized table='{}', cols={cols:?}, BOM/escaped-quotes/newlines exact",
+            parsed.table_name
+        ),
+    ))
+}
+
+fn eval_csv_size_row_caps_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let limits = CsvUploadLimits {
+        max_bytes: fixture
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(64) as usize,
+        max_rows: fixture.get("max_rows").and_then(Value::as_u64).unwrap_or(2) as usize,
+        max_cols: fixture.get("max_cols").and_then(Value::as_u64).unwrap_or(3) as usize,
+    };
+    let big_bytes = "a,b\n".to_string() + &"1,2\n".repeat(40);
+    if !matches!(
+        parse_and_infer_csv("big", big_bytes.as_bytes(), limits),
+        Err(QueryError::PayloadTooLarge(_))
+    ) {
+        return Ok((
+            false,
+            "oversized byte CSV did not return PayloadTooLarge".into(),
+        ));
+    }
+    let big_rows = "a,b\n1,2\n3,4\n5,6\n";
+    if !matches!(
+        parse_and_infer_csv("rows", big_rows.as_bytes(), limits),
+        Err(QueryError::PayloadTooLarge(_))
+    ) {
+        return Ok((
+            false,
+            "oversized row count CSV did not return PayloadTooLarge".into(),
+        ));
+    }
+    let big_cols = "a,b,c,d\n1,2,3,4\n";
+    if !matches!(
+        parse_and_infer_csv("cols", big_cols.as_bytes(), limits),
+        Err(QueryError::PayloadTooLarge(_))
+    ) {
+        return Ok((
+            false,
+            "oversized column count CSV did not return PayloadTooLarge".into(),
+        ));
+    }
+    Ok((
+        true,
+        "byte, row, and column caps all returned PayloadTooLarge (HTTP 413)".into(),
+    ))
+}
+
+fn eval_csv_sqlite_queryable_sandboxed_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let tbl = fixture
+        .get("table_name")
+        .and_then(Value::as_str)
+        .ok_or("missing table_name")?;
+    let csv = fixture
+        .get("csv")
+        .and_then(Value::as_str)
+        .ok_or("missing csv")?;
+    let parsed = parse_and_infer_csv(tbl, csv.as_bytes(), CsvUploadLimits::default())?;
+    let engine = SqliteEngine::in_memory()?;
+    let summary = ingest_csv_sqlite(engine.connection(), &parsed, true)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("CSV Parity", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("CSV Tenants")?;
+    let u = catalog.create_user("acme@csvp.local", "A", "C", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, &summary.table_name, PermissionLevel::Read)?;
+    catalog.set_native_permission(grp.id, db.id, PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: summary.table_name.clone(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "deal_id".into(),
+            "tenant_id".into(),
+            "region".into(),
+            "amount".into(),
+            "closed_date".into(),
+        ]),
+    })?;
+
+    // MBQL sandboxed query
+    let p_mbql = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": summary.table_name, "aggregation": [["count"], ["sum", ["field", "amount"]]]}}),
+        Dialect::Sqlite,
+    )?;
+    let r_mbql = engine.execute_compiled(&p_mbql.compiled)?;
+    if r_mbql.data.rows != vec![vec![json!(2), json!(650.0)]] {
+        return Ok((
+            false,
+            format!("MBQL csv sandbox mismatch: {:?}", r_mbql.data.rows),
+        ));
+    }
+
+    // Native SQL sandboxed query
+    let p_nat = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "native", "native": {"query": format!("SELECT deal_id, tenant_id, amount FROM {} ORDER BY deal_id", summary.table_name)}}),
+        Dialect::Sqlite,
+    )?;
+    let r_nat = engine.execute_compiled(&p_nat.compiled)?;
+    if r_nat.row_count != 2 {
+        return Ok((
+            false,
+            format!("Native SQL csv sandbox leaked rows: {}", r_nat.row_count),
+        ));
+    }
+
+    // Field sandbox blocks `secret_cost`
+    let denied = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": summary.table_name, "fields": [["field", "secret_cost"]]}}),
+        Dialect::Sqlite,
+    );
+    if !matches!(denied, Err(QueryError::Forbidden(_))) {
+        return Ok((false, "secret_cost was not blocked by field sandbox".into()));
+    }
+    Ok((
+        true,
+        "CSV ingested (3 rows) -> MBQL (2/650.0) + Native SQL (2 rows) + secret_cost blocked (403)"
+            .into(),
+    ))
+}
+
+fn eval_xray_auto_dashboard_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let tbl_name = fixture
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or("orders");
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("XRay Parity", ":memory:")?;
+    let meta = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let tbl_id = meta
+        .tables
+        .iter()
+        .find(|t| t.name == tbl_name)
+        .ok_or("missing table")?
+        .id;
+    let admin = catalog.ensure_admin_user("admin@xrayp.local", "pw")?;
+
+    let dash = generate_xray_dashboard(&catalog, &engine, Some(&admin), tbl_id, true)?;
+    if let Some(exp_rc) = fixture.get("expected_row_count").and_then(Value::as_i64) {
+        if dash.stats.row_count != exp_rc {
+            return Ok((
+                false,
+                format!("row_count mismatch: {}", dash.stats.row_count),
+            ));
+        }
+    }
+    if let Some(exp_sum) = fixture.get("expected_measure_sum").and_then(Value::as_f64) {
+        if dash.stats.measure_sum != Some(exp_sum) {
+            return Ok((
+                false,
+                format!("measure_sum mismatch: {:?}", dash.stats.measure_sum),
+            ));
+        }
+    }
+    if let Some(exp_kinds) = fixture.get("expected_card_kinds").and_then(Value::as_array) {
+        for k in exp_kinds.iter().filter_map(Value::as_str) {
+            if !dash.cards.iter().any(|c| c.kind == k) {
+                return Ok((false, format!("X-Ray missing expected card kind '{k}'")));
+            }
+        }
+    }
+    if dash.dashboard_id.is_none() {
+        return Ok((false, "X-Ray persisted dashboard_id missing".into()));
+    }
+    Ok((
+        true,
+        format!(
+            "X-Ray generated {} live cards (rows={}, sum={:?}) + saved dashboard #{}",
+            dash.cards.len(),
+            dash.stats.row_count,
+            dash.stats.measure_sum,
+            dash.dashboard_id.unwrap_or(0)
+        ),
+    ))
+}
+
+fn eval_xray_sandbox_enforcement_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("XRay SB Parity", ":memory:")?;
+    let meta = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let tbl_id = meta
+        .tables
+        .iter()
+        .find(|t| t.name == "orders")
+        .ok_or("missing orders")?
+        .id;
+
+    let grp = catalog.create_group("XRay SB Group")?;
+    let u = catalog.create_user("acme@xraysb.local", "A", "X", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "id".into(),
+            "tenant_id".into(),
+            "status".into(),
+            "revenue".into(),
+            "order_date".into(),
+        ]),
+    })?;
+
+    let dash = generate_xray_dashboard(&catalog, &engine, Some(&u), tbl_id, false)?;
+    let dumped = serde_json::to_string(&dash)?;
+    if !dash.sandboxed || dash.stats.row_count != 2 || dash.stats.measure_sum != Some(500.0) {
+        return Ok((
+            false,
+            format!("sandboxed X-Ray stats mismatch: {:?}", dash.stats),
+        ));
+    }
+    if dumped.contains("globex") || dumped.contains("\"cost\"") {
+        return Ok((
+            false,
+            "sandboxed X-Ray leaked other tenant or hidden column!".into(),
+        ));
+    }
+    Ok((
+        true,
+        "X-Ray enforced Acme row sandbox (2 rows, sum=500.0) & excluded hidden 'cost' column"
+            .into(),
+    ))
+}
+
+fn eval_audit_secret_redaction_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let pw = fixture
+        .get("secret_password")
+        .and_then(Value::as_str)
+        .unwrap_or("SecretPass!");
+    let tok = fixture
+        .get("secret_token")
+        .and_then(Value::as_str)
+        .unwrap_or("tok_secret");
+
+    let catalog = Catalog::in_memory()?;
+    let u1 = catalog.create_user("u1@audit.local", "U", "1", "pw1", true)?;
+    let u2 = catalog.create_user("u2@audit.local", "U", "2", "pw2", false)?;
+    catalog.record_audit_event(
+        None,
+        "login_failed",
+        None,
+        Some("user"),
+        None,
+        &json!({"email": "a@b.local", "password": pw, "session_token": tok, "cookie": tok}),
+        "auth_failed",
+        1,
+    )?;
+    catalog.record_audit_event(
+        Some(u1.id),
+        "dataset_query",
+        Some(1),
+        Some("database"),
+        Some("1"),
+        &json!({"cache": "HIT", "group_ids": [1, 2], "row_count": 5}),
+        "ok",
+        0,
+    )?;
+    catalog.record_audit_event(
+        Some(u2.id),
+        "dataset_query",
+        Some(1),
+        Some("database"),
+        Some("1"),
+        &json!({"cache": "NONE", "group_ids": [3], "error": "field restricted"}),
+        "denied",
+        2,
+    )?;
+
+    let logs = catalog.list_audit_logs_filtered(None, None, 20)?;
+    let dumped = serde_json::to_string(&logs)?;
+    if dumped.contains(pw) || dumped.contains(tok) {
+        return Ok((
+            false,
+            "plaintext password or session token leaked into audit_log!".into(),
+        ));
+    }
+    let denied = catalog.list_audit_logs_filtered(None, Some("denied"), 10)?;
+    let failed = catalog.list_audit_logs_filtered(Some("login_failed"), Some("auth_failed"), 10)?;
+    if denied.len() != 1 || failed.len() != 1 || logs.len() != 3 {
+        return Ok((false, "filtered audit log counts mismatch".into()));
+    }
+    Ok((
+        true,
+        "Audit trail recorded HIT/denied/auth_failed & redacted 100% of passwords/tokens".into(),
+    ))
+}
+
+fn eval_prometheus_metrics_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let active = fixture
+        .get("active_sessions")
+        .and_then(Value::as_u64)
+        .unwrap_or(2);
+    let hits = fixture
+        .get("cache_hits")
+        .and_then(Value::as_u64)
+        .unwrap_or(9);
+    let misses = fixture
+        .get("cache_misses")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+
+    let reg = MetricsRegistry::new();
+    reg.record_http_request("POST", "/api/dataset", 200);
+    reg.record_http_request("GET", "/api/dashboard/99", 200);
+    reg.record_query_ok(true, 150);
+    reg.record_query_ok(false, 2_000);
+    reg.record_query_denied(400);
+    reg.record_auth_failure();
+    reg.record_csv_upload(true);
+    reg.record_xray_dashboard();
+    reg.record_pivot_query();
+
+    let cs = CacheStats {
+        entries: 4,
+        hits,
+        misses,
+        evictions: 0,
+        invalidations: 0,
+    };
+    let prom = reg.render_prometheus(&cs, active);
+    for req_line in [
+        "# TYPE metabase_rs_http_requests_total counter",
+        "route=\"/api/dashboard/:id\"",
+        "metabase_rs_cache_hit_ratio 0.900000",
+        &format!("metabase_rs_active_sessions {active}"),
+        "metabase_rs_sandbox_denials_total 1",
+        "metabase_rs_auth_failures_total 1",
+        "metabase_rs_query_duration_seconds_bucket{le=\"0.001\"} 2",
+        "metabase_rs_query_duration_seconds_bucket{le=\"+Inf\"} 3",
+    ] {
+        if !prom.contains(req_line) {
+            return Ok((false, format!("Prometheus output missing `{req_line}`")));
+        }
+    }
+    Ok((
+        true,
+        "Prometheus 0.0.4 exposition verified (counters, hit_ratio=0.9, active_sessions, latency buckets)"
+            .into(),
+    ))
+}
+
+fn eval_having_sandbox_defense_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Having SB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("Having SB Group")?;
+    let u = catalog.create_user("u@havingsb.local", "U", "H", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "id".into(),
+            "tenant_id".into(),
+            "status".into(),
+            "revenue".into(),
+        ]),
+    })?;
+
+    let attacks = [
+        json!({"type": "query", "query": {"source-table": "orders", "breakout": [["field", "status"]], "aggregation": [["sum", ["field", "revenue"]]], "having": [">", ["sum", ["field", "cost"]], 10.0]}}),
+        json!({"type": "query", "query": {"source-table": "orders", "aggregation": [["count-where", [">", ["field", "cost"], 10.0]]]}}),
+        json!({"type": "query", "query": {"source-table": "orders", "aggregation": [["sum-where", ["field", "cost"], ["=", ["field", "status"], "paid"]]]}}),
+        json!({"type": "query", "query": {"source-table": "orders", "aggregation": [["share", [">", ["field", "cost"], 10.0]]]}}),
+    ];
+    for (idx, q) in attacks.iter().enumerate() {
+        if !matches!(
+            catalog.authorize_and_prepare_query(Some(&u), db.id, q, Dialect::Sqlite),
+            Err(QueryError::Forbidden(_))
+        ) {
+            return Ok((
+                false,
+                format!("attack[{idx}] bypassed field-level sandbox!"),
+            ));
+        }
+    }
+    Ok((
+        true,
+        "Field-level sandbox blocked hidden 'cost' in HAVING, count-where, sum-where & share"
+            .into(),
+    ))
+}
+
+fn eval_e2e_pass5_pipeline_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let tbl = fixture
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or("saas_metrics");
+    let csv = fixture
+        .get("csv")
+        .and_then(Value::as_str)
+        .ok_or("missing csv")?;
+
+    // 1. Ingest CSV -> SQLite
+    let parsed = parse_and_infer_csv(tbl, csv.as_bytes(), CsvUploadLimits::default())?;
+    let engine = SqliteEngine::in_memory()?;
+    let summary = ingest_csv_sqlite(engine.connection(), &parsed, true)?;
+
+    // 2. Sync catalog + configure sandboxed tenant
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Pass5 E2E", ":memory:")?;
+    let meta = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let tbl_id = meta
+        .tables
+        .iter()
+        .find(|t| t.name == summary.table_name)
+        .ok_or("missing synced csv table")?
+        .id;
+    let admin = catalog.ensure_admin_user("admin@p5e2e.local", "pw")?;
+
+    // 3. Conditional MBQL + HAVING on CSV table
+    let q = json!({
+        "type": "query",
+        "query": {
+            "source-table": summary.table_name,
+            "breakout": [["field", "tenant_id"]],
+            "aggregation": [
+                ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                ["share", ["=", ["field", "status"], "paid"]]
+            ],
+            "having": [">=", ["aggregation", 0], 600.0],
+            "order-by": [["asc", ["field", "tenant_id"]]]
+        }
+    });
+    let r_cond = engine.execute_dataset_request(&q)?;
+    if r_cond.row_count != 2 {
+        return Ok((
+            false,
+            format!("cond+having rows mismatch: {}", r_cond.row_count),
+        ));
+    }
+
+    // 4. Pivot Table on CSV table
+    let pivot_q = json!({
+        "type": "query",
+        "pivot_rows": [0],
+        "pivot_cols": [1],
+        "query": {
+            "source-table": summary.table_name,
+            "filter": ["=", ["field", "status"], "paid"],
+            "breakout": [["field", "region"], ["field", "channel"]],
+            "aggregation": [["sum", ["field", "revenue"]]]
+        }
+    });
+    let p_prep = catalog.authorize_and_prepare_pivot_query(
+        Some(&admin),
+        db.id,
+        &pivot_q,
+        &[0],
+        &[1],
+        Dialect::Sqlite,
+    )?;
+    let p_ds = engine.execute_compiled(&p_prep.compiled)?;
+    let pivot = build_pivot_response(p_ds, vec![0], vec![1], 2);
+    if pivot.pivot.grand_total != Some(vec![Value::Null, Value::Null, json!(1900.0), json!(3)]) {
+        return Ok((
+            false,
+            format!("pivot grand total mismatch: {:?}", pivot.pivot.grand_total),
+        ));
+    }
+
+    // 5. X-Ray Auto-Dashboard on CSV table
+    let xray = generate_xray_dashboard(&catalog, &engine, Some(&admin), tbl_id, true)?;
+    if xray.stats.row_count != 5 || xray.stats.measure_sum != Some(2000.0) {
+        return Ok((false, format!("xray stats mismatch: {:?}", xray.stats)));
+    }
+
+    // 6. Audit + Prometheus metrics
+    catalog.record_audit_event(
+        Some(admin.id),
+        "e2e_pass5",
+        Some(db.id),
+        Some("table"),
+        Some(&summary.table_name),
+        &json!({"rows": summary.row_count, "password": "must_be_redacted"}),
+        "ok",
+        3,
+    )?;
+    let logs = catalog.list_audit_logs(5)?;
+    if serde_json::to_string(&logs)?.contains("must_be_redacted") {
+        return Ok((false, "secret leaked in E2E audit log!".into()));
+    }
+    let reg = MetricsRegistry::new();
+    reg.record_csv_upload(true);
+    reg.record_pivot_query();
+    reg.record_xray_dashboard();
+    let prom = reg.render_prometheus(&CacheStats::default(), 1);
+    if !prom.contains("metabase_rs_xray_dashboards_total 1") {
+        return Ok((false, "metrics missing xray counter".into()));
+    }
+
+    Ok((
+        true,
+        format!(
+            "E2E Pass 5 verified: CSV(5 rows) -> HAVING(2) -> Pivot(1900.0) -> X-Ray({} cards) -> Audit/Prom",
+            xray.cards.len()
+        ),
+    ))
 }
 
 fn truncate_detail(s: &str, max_chars: usize) -> String {

@@ -1,0 +1,6 @@
+{
+  "kind": "csv_size_row_caps",
+  "max_bytes": 64,
+  "max_rows": 2,
+  "max_cols": 3
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "xray_auto_dashboard",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, region TEXT NOT NULL, revenue REAL NOT NULL, order_date TEXT NOT NULL); INSERT INTO orders VALUES (1, 'paid', 'EU', 400.0, '2025-01-15'), (2, 'paid', 'US', 250.0, '2025-02-10'), (3, 'refunded', 'EU', 100.0, '2025-02-20'), (4, 'paid', 'DE', 800.0, '2025-03-05');",
+  "table_name": "orders",
+  "expected_row_count": 4,
+  "expected_measure_sum": 1550.0,
+  "expected_card_kinds": ["kpi", "time_series", "category_breakdown", "histogram"]
+}

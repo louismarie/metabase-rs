@@ -139,6 +139,16 @@ impl Dialect {
         }
     }
 
+    pub fn percentile_expr(self, expr_sql: &str, percentile: f64) -> String {
+        let p_str = format_percentile_literal(percentile);
+        match self {
+            Self::Postgres | Self::Mysql => {
+                format!("PERCENTILE_CONT({p_str}) WITHIN GROUP (ORDER BY {expr_sql})")
+            }
+            Self::Sqlite => format!("PERCENTILE({expr_sql}, {p_str})"),
+        }
+    }
+
     pub fn datetime_add_expr(self, expr_sql: &str, amount: i64, unit: TemporalUnit) -> String {
         match self {
             Self::Postgres => {
@@ -556,6 +566,19 @@ impl Dialect {
                 format!("{fn_name}({start}, INTERVAL {qty} {u})")
             }
         }
+    }
+}
+
+fn format_percentile_literal(p: f64) -> String {
+    let clamped = p.clamp(0.0, 1.0);
+    if (clamped - 0.5).abs() < f64::EPSILON {
+        "0.5".to_string()
+    } else if clamped == 0.0 {
+        "0.0".to_string()
+    } else if clamped == 1.0 {
+        "1.0".to_string()
+    } else {
+        format!("{clamped}")
     }
 }
 

@@ -1,0 +1,4 @@
+{
+  "kind": "pivot_sandbox",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT, region TEXT, channel TEXT, revenue REAL, cost REAL); INSERT INTO orders VALUES (1, 'acme', 'EU', 'web', 400.0, 100.0), (2, 'acme', 'US', 'direct', 200.0, 50.0), (3, 'globex', 'EU', 'web', 900.0, 300.0);"
+}

@@ -839,3 +839,53 @@ pub fn analyze_native_sql(sql: &str) -> NativeSqlAnalysis {
         has_multiple_statements,
     }
 }
+
+/// Recursively redact sensitive credential keys (`password`, `token`, `secret`, `session`,
+/// `cookie`, `authorization`, `api_key`, `credential`, `passwd`, `private_key`) from any audit
+/// log JSON detail payload so plaintext passwords or session tokens are NEVER persisted.
+pub fn sanitize_audit_detail(detail: &serde_json::Value) -> serde_json::Value {
+    sanitize_audit_detail_inner(detail, 0)
+}
+
+fn sanitize_audit_detail_inner(val: &serde_json::Value, depth: usize) -> serde_json::Value {
+    if depth >= 16 {
+        return serde_json::Value::String("[TRUNCATED]".to_string());
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_audit_key(k) {
+                    out.insert(
+                        k.clone(),
+                        serde_json::Value::String("[REDACTED]".to_string()),
+                    );
+                } else {
+                    out.insert(k.clone(), sanitize_audit_detail_inner(v, depth + 1));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| sanitize_audit_detail_inner(item, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn is_sensitive_audit_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("session")
+        || lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+}

@@ -1,0 +1,39 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "breakout": [["field", "region"]],
+      "aggregation": [
+        ["aggregation-options", ["count-where", ["=", ["field", "status"], "paid"]], {"display-name": "paid_count"}],
+        ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]], {"display-name": "paid_revenue"}]
+      ],
+      "order-by": [["asc", ["field", "region"]]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "COUNT(CASE WHEN \"status\" = $1 THEN 1 END) AS \"paid_count\"",
+        "SUM(CASE WHEN \"status\" = $2 THEN \"revenue\" ELSE 0 END) AS \"paid_revenue\"",
+        "GROUP BY \"region\""
+      ],
+      "expected_params": ["paid", "paid"]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "COUNT(CASE WHEN \"status\" = ? THEN 1 END) AS \"paid_count\"",
+        "SUM(CASE WHEN \"status\" = ? THEN \"revenue\" ELSE 0 END) AS \"paid_revenue\""
+      ],
+      "expected_params": ["paid", "paid"]
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "COUNT(CASE WHEN `status` = ? THEN 1 END) AS `paid_count`",
+        "SUM(CASE WHEN `status` = ? THEN `revenue` ELSE 0 END) AS `paid_revenue`"
+      ],
+      "expected_params": ["paid", "paid"]
+    }
+  }
+}

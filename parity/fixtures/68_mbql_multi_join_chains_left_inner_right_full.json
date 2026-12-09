@@ -1,0 +1,57 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "customers",
+      "joins": [
+        {
+          "strategy": "left-join",
+          "source-table": "orders",
+          "alias": "o",
+          "condition": ["=", ["field", "id"], ["field", "customer_id", {"join-alias": "o"}]]
+        },
+        {
+          "strategy": "inner-join",
+          "source-table": "order_items",
+          "alias": "oi",
+          "condition": ["=", ["field", "id", {"join-alias": "o"}], ["field", "order_id", {"join-alias": "oi"}]]
+        },
+        {
+          "strategy": "right-join",
+          "source-table": "products",
+          "alias": "p",
+          "condition": ["=", ["field", "product_id", {"join-alias": "oi"}], ["field", "id", {"join-alias": "p"}]]
+        },
+        {
+          "strategy": "full-join",
+          "source-table": "regions",
+          "alias": "r",
+          "condition": ["=", ["field", "country"], ["field", "code", {"join-alias": "r"}]]
+        }
+      ],
+      "breakout": [["field", "category", {"join-alias": "p"}]],
+      "aggregation": [["sum", ["field", "line_total", {"join-alias": "oi"}]]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "LEFT JOIN \"orders\" AS \"o\" ON \"customers\".\"id\" = \"o\".\"customer_id\"",
+        "INNER JOIN \"order_items\" AS \"oi\" ON \"o\".\"id\" = \"oi\".\"order_id\"",
+        "RIGHT JOIN \"products\" AS \"p\" ON \"oi\".\"product_id\" = \"p\".\"id\"",
+        "FULL OUTER JOIN \"regions\" AS \"r\" ON \"customers\".\"country\" = \"r\".\"code\""
+      ],
+      "expected_params": []
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "LEFT JOIN \"orders\" AS \"o\"",
+        "INNER JOIN \"order_items\" AS \"oi\"",
+        "RIGHT JOIN \"products\" AS \"p\"",
+        "FULL OUTER JOIN \"regions\" AS \"r\""
+      ],
+      "expected_params": []
+    }
+  }
+}

@@ -9,8 +9,8 @@ use crate::engine::{
 };
 use crate::error::QueryError;
 use crate::mbql::{
-    apply_drill_through, compile_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids, ModelCte,
-    ModelCteSource,
+    apply_drill_through, compile_mbql_with_ctes, compile_pivot_mbql_with_ctes, extract_mbql_tables,
+    resolve_mbql_ids, ModelCte, ModelCteSource,
 };
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
 use crate::sandbox::{
@@ -19,7 +19,8 @@ use crate::sandbox::{
 };
 use crate::security::{
     analyze_native_sql, dummy_password_verify, extract_sql_identifiers, generate_session_token,
-    hash_password, hash_session_token, verify_password, verify_session_token_hash,
+    hash_password, hash_session_token, sanitize_audit_detail, verify_password,
+    verify_session_token_hash,
 };
 use crate::types::CompiledSql;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -954,6 +955,62 @@ impl Catalog {
         })
     }
 
+    /// Retrieve full metadata (including introspected fields & semantic types) for a single table by ID.
+    pub fn get_table_metadata(&self, table_id: i64) -> Result<TableMetadata, QueryError> {
+        let mut tbl = self
+            .conn
+            .query_row(
+                "SELECT id, db_id, schema_name, name, display_name, active, row_count
+                 FROM tables WHERE id = ?1 AND active = 1",
+                params![table_id],
+                |r| {
+                    Ok(TableMetadata {
+                        id: r.get(0)?,
+                        db_id: r.get(1)?,
+                        schema: r.get(2)?,
+                        name: r.get(3)?,
+                        display_name: r.get(4)?,
+                        active: r.get::<_, i64>(5)? != 0,
+                        row_count: r.get(6)?,
+                        fields: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("table {table_id} not found")))?;
+
+        let mut fld_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, table_id, name, display_name, database_type, base_type, effective_type,
+                        semantic_type, fk_target_field_id, position
+                 FROM fields WHERE table_id = ?1 ORDER BY position ASC, id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let fld_rows = fld_stmt
+            .query_map(params![tbl.id], |r| {
+                Ok(FieldMetadata {
+                    id: r.get(0)?,
+                    table_id: r.get(1)?,
+                    name: r.get(2)?,
+                    display_name: r.get(3)?,
+                    database_type: r.get(4)?,
+                    base_type: r.get(5)?,
+                    effective_type: r.get(6)?,
+                    semantic_type: r.get(7)?,
+                    fk_target_field_id: r.get(8)?,
+                    position: r.get(9)?,
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        for f in fld_rows {
+            tbl.fields
+                .push(f.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(tbl)
+    }
+
     /// Return `(table_id -> table_name, field_id -> field_name)` lookup maps for resolving numeric
     /// Metabase MBQL IDs against the introspected catalog.
     pub fn id_maps_for_database(&self, db_id: i64) -> Result<IdNameMaps, QueryError> {
@@ -1222,6 +1279,19 @@ impl Catalog {
             .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
             .map_err(|e| QueryError::Database(e.to_string()))?;
         Ok(n)
+    }
+
+    pub fn count_active_sessions(&self) -> Result<u64, QueryError> {
+        let now = now_unix_secs();
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE expires_at > ?1",
+                params![now],
+                |r| r.get(0),
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(u64::try_from(count.max(0)).unwrap_or(0))
     }
 
     pub fn set_user_active(&self, user_id: i64, active: bool) -> Result<(), QueryError> {
@@ -2673,6 +2743,203 @@ impl Catalog {
         }
     }
 
+    /// Full authorization + Saved Model CTEs + transitive row/field sandboxing + Pivot Table
+    /// SQL compilation (`GROUP BY GROUPING SETS` on PostgreSQL, `UNION ALL` on SQLite/MySQL).
+    pub fn authorize_and_prepare_pivot_query(
+        &self,
+        user: Option<&UserRecord>,
+        database_id: i64,
+        query_req: &Value,
+        pivot_rows: &[usize],
+        pivot_cols: &[usize],
+        dialect: Dialect,
+    ) -> Result<PreparedQuery, QueryError> {
+        let (table_ids, field_ids) = self.id_maps_for_database(database_id)?;
+        let resolved = resolve_mbql_ids(query_req, &table_ids, &field_ids);
+        let obj = resolved.as_object().ok_or_else(|| {
+            QueryError::InvalidMbql("pivot query payload must be a JSON object".into())
+        })?;
+        if is_native_query_obj(obj) {
+            return Err(QueryError::InvalidMbql(
+                "pivot queries require an MBQL structured query (not native SQL)".into(),
+            ));
+        }
+
+        let is_admin = user.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+        let group_ids: Vec<i64> = user.map(|u| u.group_ids.clone()).unwrap_or_default();
+
+        let mut collect_state = ModelCollectState::default();
+        self.collect_model_cards_topo(&resolved, database_id, user, &mut collect_state, 0)?;
+        let ordered_models = collect_state.ordered;
+        let cte_names: BTreeSet<String> = ordered_models
+            .iter()
+            .map(|c| format!("card__{}", c.id))
+            .collect();
+
+        let mut physical_tables: BTreeSet<String> = extract_mbql_tables(&resolved)
+            .into_iter()
+            .filter(|t| !cte_names.contains(t))
+            .collect();
+
+        enum ParsedPivotModel {
+            Mbql(Value),
+            Native {
+                template: String,
+                vars: BTreeMap<String, Value>,
+                tags: BTreeMap<String, crate::types::TemplateTag>,
+                tables: BTreeSet<String>,
+                base_sql: String,
+            },
+        }
+        let mut parsed_models = Vec::with_capacity(ordered_models.len());
+        for card in &ordered_models {
+            let resolved_card = resolve_mbql_ids(&card.dataset_query, &table_ids, &field_ids);
+            let card_obj = resolved_card.as_object().ok_or_else(|| {
+                QueryError::InvalidMbql(format!(
+                    "saved model 'card__{}' has invalid dataset_query",
+                    card.id
+                ))
+            })?;
+            if is_native_query_obj(card_obj) {
+                let parsed = extract_native_request_with_params(card_obj)?;
+                let compiled_base = compile_dataset_request(&resolved_card, dialect)?;
+                let analysis = analyze_native_sql(&compiled_base.sql);
+                if analysis.has_multiple_statements {
+                    return Err(QueryError::Forbidden(
+                        "saved model contains multiple SQL statements".to_string(),
+                    ));
+                }
+                if analysis.is_write_or_ddl && !is_admin {
+                    return Err(QueryError::Forbidden(
+                        "saved model write/DDL statements are not permitted".to_string(),
+                    ));
+                }
+                for t in &analysis.tables {
+                    if !cte_names.contains(t) {
+                        physical_tables.insert(t.clone());
+                    }
+                }
+                parsed_models.push((
+                    format!("card__{}", card.id),
+                    ParsedPivotModel::Native {
+                        template: parsed.template,
+                        vars: parsed.vars,
+                        tags: parsed.tags,
+                        tables: analysis.tables,
+                        base_sql: compiled_base.sql,
+                    },
+                ));
+            } else {
+                for t in extract_mbql_tables(&resolved_card) {
+                    if !cte_names.contains(&t) {
+                        physical_tables.insert(t);
+                    }
+                }
+                parsed_models.push((
+                    format!("card__{}", card.id),
+                    ParsedPivotModel::Mbql(resolved_card),
+                ));
+            }
+        }
+
+        let sandboxes = if let Some(u) = user {
+            if !is_admin {
+                if physical_tables.is_empty() {
+                    return Err(QueryError::Forbidden(
+                        "pivot query does not reference an authorized table".to_string(),
+                    ));
+                }
+                for tbl in &physical_tables {
+                    let perm = self.effective_table_permission(u, database_id, tbl)?;
+                    if perm < PermissionLevel::Read {
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' denied read access to table '{tbl}'",
+                            u.email
+                        )));
+                    }
+                }
+                self.active_sandboxes_for_user(u, database_id, &physical_tables)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let table_cols = if !sandboxes.is_empty() {
+            self.table_columns_map(database_id)
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
+        for (cte_name, body) in parsed_models {
+            match body {
+                ParsedPivotModel::Mbql(model_mbql) => {
+                    let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
+                    model_ctes.push(ModelCte {
+                        name: cte_name,
+                        source: ModelCteSource::Mbql(sandboxed_model),
+                    });
+                }
+                ParsedPivotModel::Native {
+                    template,
+                    vars,
+                    tags,
+                    tables,
+                    base_sql,
+                } => {
+                    let tables_lower: BTreeSet<String> =
+                        tables.iter().map(|t| t.to_ascii_lowercase()).collect();
+                    let model_sbs: Vec<ActiveSandbox> = sandboxes
+                        .iter()
+                        .filter(|sb| tables_lower.contains(&sb.table_name.to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
+                    if !model_sbs.is_empty() {
+                        validate_native_field_sandboxes(&base_sql, &table_cols, &model_sbs)?;
+                    }
+                    model_ctes.push(ModelCte {
+                        name: cte_name,
+                        source: ModelCteSource::Native {
+                            template,
+                            vars,
+                            tags,
+                            sandboxes: model_sbs,
+                        },
+                    });
+                }
+            }
+        }
+
+        let sandboxed_query = apply_mbql_sandboxes(&resolved, &sandboxes)?;
+        if !model_ctes.is_empty() && !sandboxes.is_empty() {
+            validate_transitive_model_disallowed_fields(&sandboxed_query, &table_cols, &sandboxes)?;
+        }
+
+        let compiled = compile_pivot_mbql_with_ctes(
+            &sandboxed_query,
+            pivot_rows,
+            pivot_cols,
+            dialect,
+            &model_ctes,
+        )?;
+        let cache_key = build_query_cache_key(
+            database_id,
+            dialect,
+            &compiled,
+            &group_ids,
+            is_admin,
+            &sandboxes,
+        );
+        Ok(PreparedQuery {
+            resolved_query: sandboxed_query,
+            compiled,
+            sandboxes,
+            cache_key,
+        })
+    }
+
     // -------------------------------------------------------------------------
     // Alerts / Pulses
     // -------------------------------------------------------------------------
@@ -2840,8 +3107,9 @@ impl Catalog {
         status: &str,
         duration_ms: i64,
     ) -> Result<AuditLogEntry, QueryError> {
-        let detail_json =
-            serde_json::to_string(detail).map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let sanitized_detail = sanitize_audit_detail(detail);
+        let detail_json = serde_json::to_string(&sanitized_detail)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
         let now = now_unix_secs();
         self.conn
             .execute(
@@ -2869,7 +3137,7 @@ impl Catalog {
             database_id,
             target_type: target_type.map(ToString::to_string),
             target_id: target_id.map(ToString::to_string),
-            detail: detail.clone(),
+            detail: sanitized_detail,
             status: status.to_string(),
             duration_ms,
             created_at: now,
@@ -2877,16 +3145,28 @@ impl Catalog {
     }
 
     pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>, QueryError> {
+        self.list_audit_logs_filtered(None, None, limit)
+    }
+
+    pub fn list_audit_logs_filtered(
+        &self,
+        action: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AuditLogEntry>, QueryError> {
         let capped = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT id, user_id, action, database_id, target_type, target_id, detail_json, status, duration_ms, created_at
-                 FROM audit_log ORDER BY id DESC LIMIT ?1",
+                 FROM audit_log
+                 WHERE (?1 IS NULL OR action = ?1)
+                   AND (?2 IS NULL OR status = ?2)
+                 ORDER BY id DESC LIMIT ?3",
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         let rows = stmt
-            .query_map(params![capped], |r| {
+            .query_map(params![action, status, capped], |r| {
                 let detail_str: String = r.get(6)?;
                 Ok(AuditLogEntry {
                     id: r.get(0)?,

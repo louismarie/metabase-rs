@@ -4,6 +4,7 @@ use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
 use crate::security::sanitize_spreadsheet_cell;
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,11 +118,13 @@ pub struct SqliteEngine {
 impl SqliteEngine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, QueryError> {
         let conn = Connection::open(path).map_err(|e| QueryError::Database(e.to_string()))?;
+        register_sqlite_analytical_functions(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn in_memory() -> Result<Self, QueryError> {
         let conn = Connection::open_in_memory().map_err(|e| QueryError::Database(e.to_string()))?;
+        register_sqlite_analytical_functions(&conn)?;
         Ok(Self { conn })
     }
 
@@ -727,4 +730,111 @@ pub fn dataset_to_json(dataset: &DatasetResponse) -> Result<String, QueryError> 
     let mut buf = Vec::new();
     write_dataset_json(dataset, &mut buf)?;
     String::from_utf8(buf).map_err(|e| QueryError::Serialization(e.to_string()))
+}
+
+#[derive(Default)]
+struct PercentileAcc {
+    values: Vec<f64>,
+    percentile: Option<f64>,
+}
+
+fn push_sqlite_numeric(val: rusqlite::types::ValueRef<'_>, out: &mut Vec<f64>) {
+    match val {
+        rusqlite::types::ValueRef::Integer(i) => out.push(i as f64),
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() => out.push(f),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.is_finite() {
+                        out.push(f);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compute_continuous_percentile(mut values: Vec<f64>, percentile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    if n == 1 {
+        return values.first().copied();
+    }
+    let p = percentile.clamp(0.0, 1.0);
+    let pos = p * ((n - 1) as f64);
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (pos.ceil() as usize).min(n - 1);
+    let frac = pos - (lo as f64);
+    let lo_v = values.get(lo).copied()?;
+    let hi_v = values.get(hi).copied()?;
+    Some(lo_v + frac * (hi_v - lo_v))
+}
+
+struct PercentileAgg;
+
+impl Aggregate<PercentileAcc, Option<f64>> for PercentileAgg {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<PercentileAcc> {
+        Ok(PercentileAcc::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, acc: &mut PercentileAcc) -> rusqlite::Result<()> {
+        push_sqlite_numeric(ctx.get_raw(0), &mut acc.values);
+        let p = ctx.get::<f64>(1)?;
+        if p.is_finite() {
+            acc.percentile = Some(p.clamp(0.0, 1.0));
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut Context<'_>,
+        acc: Option<PercentileAcc>,
+    ) -> rusqlite::Result<Option<f64>> {
+        let Some(acc) = acc else {
+            return Ok(None);
+        };
+        let p = acc.percentile.unwrap_or(0.5);
+        Ok(compute_continuous_percentile(acc.values, p))
+    }
+}
+
+struct MedianAgg;
+
+impl Aggregate<PercentileAcc, Option<f64>> for MedianAgg {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<PercentileAcc> {
+        Ok(PercentileAcc::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, acc: &mut PercentileAcc) -> rusqlite::Result<()> {
+        push_sqlite_numeric(ctx.get_raw(0), &mut acc.values);
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut Context<'_>,
+        acc: Option<PercentileAcc>,
+    ) -> rusqlite::Result<Option<f64>> {
+        let Some(acc) = acc else {
+            return Ok(None);
+        };
+        Ok(compute_continuous_percentile(acc.values, 0.5))
+    }
+}
+
+/// Register deterministic continuous `PERCENTILE(val, p)` and `MEDIAN(val)` aggregate functions
+/// on a SQLite connection so MBQL `median` and `percentile` queries execute with exact
+/// PostgreSQL `PERCENTILE_CONT` linear-interpolation parity.
+pub fn register_sqlite_analytical_functions(conn: &Connection) -> Result<(), QueryError> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_aggregate_function("PERCENTILE", 2, flags, PercentileAgg)
+        .map_err(|e| QueryError::Database(e.to_string()))?;
+    conn.create_aggregate_function("MEDIAN", 1, flags, MedianAgg)
+        .map_err(|e| QueryError::Database(e.to_string()))?;
+    Ok(())
 }

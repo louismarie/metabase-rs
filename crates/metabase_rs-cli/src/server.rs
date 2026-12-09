@@ -1,13 +1,15 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, build_drill_through_query, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, evaluate_alert, hash_session_token, notification_audit_summary,
+    apply_parameters_to_dataset_query, build_drill_through_query, build_pivot_response,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
+    extract_pivot_axes_from_request, generate_xray_dashboard, hash_session_token,
+    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, parse_and_infer_csv,
     validate_json_nesting_depth, AddDashcardInput, AlertChannelType, Catalog, CreateAlertInput,
-    CreateCardInput, CreateDashboardInput, DatabaseRecord, DatasetResponse, Dialect,
-    DrillThroughAction, HttpWebhookSink, NotificationSink, PermissionLevel, PostgresConfig,
-    PostgresDriver, PreparedQuery, QueryCache, QueryError, RecordingSink, SqliteEngine,
-    TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
-    MAX_JSON_NESTING_DEPTH,
+    CreateCardInput, CreateDashboardInput, CsvUploadLimits, DatabaseRecord, DatasetResponse,
+    Dialect, DrillThroughAction, HttpWebhookSink, MetricsRegistry, NotificationSink,
+    PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryError,
+    RecordingSink, SqliteEngine, TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID,
+    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -16,6 +18,7 @@ use std::net::{TcpListener, TcpStream};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,17 +59,132 @@ impl ServerConfig {
     }
 }
 
+enum AuditMsg {
+    Record {
+        user_id: Option<i64>,
+        action: String,
+        database_id: Option<i64>,
+        target_type: Option<String>,
+        target_id: Option<String>,
+        detail: Value,
+        status: String,
+        duration_ms: i64,
+    },
+    Flush(Sender<()>),
+}
+
+struct AsyncAuditWriter {
+    tx: Mutex<Sender<AuditMsg>>,
+}
+
+impl AsyncAuditWriter {
+    fn spawn(meta_path: PathBuf) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<AuditMsg>();
+        std::thread::spawn(move || {
+            let Ok(catalog) = Catalog::open(&meta_path) else {
+                return;
+            };
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    AuditMsg::Record {
+                        user_id,
+                        action,
+                        database_id,
+                        target_type,
+                        target_id,
+                        detail,
+                        status,
+                        duration_ms,
+                    } => {
+                        let _ = catalog.record_audit_event(
+                            user_id,
+                            &action,
+                            database_id,
+                            target_type.as_deref(),
+                            target_id.as_deref(),
+                            &detail,
+                            &status,
+                            duration_ms,
+                        );
+                    }
+                    AuditMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        Some(Self { tx: Mutex::new(tx) })
+    }
+
+    fn send(&self, msg: AuditMsg) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.send(AuditMsg::Flush(ack_tx));
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
 pub struct ServerState {
     pub catalog: Mutex<Catalog>,
     pub cache: Mutex<QueryCache>,
     pub session_cache: RwLock<BTreeMap<String, (UserRecord, Instant)>>,
     pub dashboard_cache: RwLock<BTreeMap<i64, metabase_rs_core::DashboardRecord>>,
     pub alert_sink: RecordingSink,
+    pub metrics: MetricsRegistry,
+    audit_writer: Option<AsyncAuditWriter>,
     pub default_db_id: i64,
     pub require_auth: bool,
 }
 
 impl ServerState {
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit(
+        &self,
+        user_id: Option<i64>,
+        action: &str,
+        database_id: Option<i64>,
+        target_type: Option<&str>,
+        target_id: Option<&str>,
+        detail: Value,
+        status: &str,
+        duration_ms: i64,
+    ) {
+        if let Some(writer) = &self.audit_writer {
+            writer.send(AuditMsg::Record {
+                user_id,
+                action: action.to_string(),
+                database_id,
+                target_type: target_type.map(ToString::to_string),
+                target_id: target_id.map(ToString::to_string),
+                detail,
+                status: status.to_string(),
+                duration_ms,
+            });
+        } else if let Ok(catalog) = self.catalog.lock() {
+            let _ = catalog.record_audit_event(
+                user_id,
+                action,
+                database_id,
+                target_type,
+                target_id,
+                &detail,
+                status,
+                duration_ms,
+            );
+        }
+    }
+
+    fn flush_audit(&self) {
+        if let Some(writer) = &self.audit_writer {
+            writer.flush();
+        }
+    }
+
     fn invalidate_auth_and_query_caches(&self) {
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
@@ -91,9 +209,9 @@ impl ServerState {
             let _ = SqliteEngine::open(path)?;
         }
 
-        let catalog = match &config.meta_db_path {
-            Some(path) if path.to_string_lossy() == ":memory:" => Catalog::in_memory()?,
-            Some(path) => Catalog::open(path)?,
+        let resolved_meta_path: Option<PathBuf> = match &config.meta_db_path {
+            Some(path) if path.to_string_lossy() == ":memory:" => None,
+            Some(path) => Some(path.clone()),
             None => {
                 if let Some(db_path) = &config.db_path {
                     let mut meta_path = db_path.clone();
@@ -102,11 +220,16 @@ impl ServerState {
                         .and_then(|s| s.to_str())
                         .unwrap_or("analytics.sqlite");
                     meta_path.set_file_name(format!("{file_name}.metabase.sqlite"));
-                    Catalog::open(meta_path)?
+                    Some(meta_path)
                 } else {
-                    Catalog::open("metabase_rs.catalog.sqlite")?
+                    Some(PathBuf::from("metabase_rs.catalog.sqlite"))
                 }
             }
+        };
+
+        let catalog = match &resolved_meta_path {
+            Some(path) => Catalog::open(path)?,
+            None => Catalog::in_memory()?,
         };
 
         let _ = catalog.ensure_admin_user(&config.admin_email, &config.admin_password)?;
@@ -131,6 +254,8 @@ impl ServerState {
             }
         }
 
+        let audit_writer = resolved_meta_path.and_then(AsyncAuditWriter::spawn);
+
         Ok(Self {
             catalog: Mutex::new(catalog),
             cache: Mutex::new(QueryCache::new(
@@ -140,6 +265,8 @@ impl ServerState {
             session_cache: RwLock::new(BTreeMap::new()),
             dashboard_cache: RwLock::new(BTreeMap::new()),
             alert_sink: RecordingSink::new(),
+            metrics: MetricsRegistry::new(),
+            audit_writer,
             default_db_id: default_db_id.unwrap_or(1),
             require_auth: config.require_auth,
         })
@@ -160,8 +287,61 @@ impl ServerState {
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    pub query_params: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+}
+
+fn parse_query_params(raw_query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        } else {
+            map.insert(percent_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b == b'%' && i + 2 < bytes.len() {
+            if let (Some(h1), Some(h2)) = (
+                bytes.get(i + 1).and_then(|&c| hex_nibble(c)),
+                bytes.get(i + 2).and_then(|&c| hex_nibble(c)),
+            ) {
+                out.push((h1 << 4) | h2);
+                i += 3;
+                continue;
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl HttpRequest {
@@ -267,6 +447,11 @@ impl HttpResponse {
             QueryError::Conflict(msg) => {
                 Self::json(409, "Conflict", &json!({"status": "failed", "error": msg}))
             }
+            QueryError::PayloadTooLarge(msg) => Self::json(
+                413,
+                "Payload Too Large",
+                &json!({"status": "failed", "error": msg}),
+            ),
             other => Self::json(
                 400,
                 "Bad Request",
@@ -387,7 +572,10 @@ pub fn handle_connection(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or("/").to_string();
+    let (path, query_params) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), parse_query_params(q)),
+        None => (raw_target.to_string(), BTreeMap::new()),
+    };
 
     let mut headers = BTreeMap::new();
     let mut content_length: Option<usize> = None;
@@ -446,6 +634,10 @@ pub fn handle_connection(
 
     let body_len = content_length.unwrap_or(0);
     let response = if body_len > MAX_BODY_BYTES {
+        state.metrics.record_http_request(&method, &path, 413);
+        if path == "/api/upload/csv" {
+            state.metrics.record_csv_upload(false);
+        }
         HttpResponse::json(
             413,
             "Payload Too Large",
@@ -459,6 +651,7 @@ pub fn handle_connection(
         let req = HttpRequest {
             method,
             path,
+            query_params,
             headers,
             body,
         };
@@ -470,6 +663,14 @@ pub fn handle_connection(
 }
 
 pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let resp = route_request_inner(req, state);
+    state
+        .metrics
+        .record_http_request(&req.method, &req.path, resp.status_code);
+    resp
+}
+
+fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let method = req.method.as_str();
     let path = req.path.as_str();
 
@@ -485,6 +686,13 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     if path == "/api/health" {
         return if method == "GET" {
             HttpResponse::json(200, "OK", &json!({"status": "ok"}))
+        } else {
+            method_not_allowed(method, path)
+        };
+    }
+    if path == "/metrics" {
+        return if method == "GET" {
+            handle_metrics(state)
         } else {
             method_not_allowed(method, path)
         };
@@ -623,7 +831,18 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
 
         // Audit Log (admin)
-        ("GET", ["api", "audit"]) => handle_list_audit_logs(current_user.as_ref(), state),
+        ("GET", ["api", "audit"]) => handle_list_audit_logs(current_user.as_ref(), req, state),
+
+        // Instant CSV-to-Table Analytical Upload
+        ("POST", ["api", "upload", "csv"]) => handle_csv_upload(current_user.as_ref(), req, state),
+
+        // Automatic X-Ray Dashboard Generator
+        ("POST", ["api", "automagic-dashboards", "table", id_str]) => {
+            handle_xray_table_dashboard(id_str, current_user.as_ref(), req, state, true)
+        }
+        ("GET", ["api", "automagic-dashboards", "table", id_str]) => {
+            handle_xray_table_dashboard(id_str, current_user.as_ref(), req, state, false)
+        }
 
         // Dashboards
         ("GET", ["api", "dashboard"]) => handle_list_dashboards(current_user.as_ref(), state),
@@ -637,13 +856,16 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_add_dashboard_card(id_str, current_user.as_ref(), &req.body, state)
         }
 
-        // Dataset query, interactive drill-through & exports
+        // Dataset query, pivot, interactive drill-through & exports
         ("POST", ["api", "dataset"]) => execute_http_dataset(
             current_user.as_ref(),
             &req.body,
             state,
             DatasetExport::Contract,
         ),
+        ("POST", ["api", "dataset", "pivot"]) => {
+            handle_pivot_dataset(current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "dataset", "drill-through"]) => {
             handle_drill_through(current_user.as_ref(), &req.body, state)
         }
@@ -727,9 +949,34 @@ fn authenticate_request(
                 }
                 Ok(Some(user))
             }
-            Err(err) => Err(HttpResponse::from_error(err)),
+            Err(err) => {
+                drop(catalog);
+                state.metrics.record_auth_failure();
+                state.record_audit(
+                    None,
+                    "auth_failed",
+                    None,
+                    Some("session"),
+                    None,
+                    json!({"path": req.path, "reason": "invalid or expired session"}),
+                    "auth_failed",
+                    0,
+                );
+                Err(HttpResponse::from_error(err))
+            }
         }
     } else if required {
+        state.metrics.record_auth_failure();
+        state.record_audit(
+            None,
+            "auth_failed",
+            None,
+            Some("session"),
+            None,
+            json!({"path": req.path, "reason": "missing session token"}),
+            "auth_failed",
+            0,
+        );
         Err(HttpResponse::json(
             401,
             "Unauthorized",
@@ -774,19 +1021,22 @@ fn handle_login(body: &[u8], state: &ServerState) -> HttpResponse {
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let catalog = match state.catalog.lock() {
-        Ok(c) => c,
-        Err(_) => return internal_error("catalog lock poisoned"),
+    let auth_res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.authenticate(username, password, DEFAULT_SESSION_TTL_SECS)
     };
-    match catalog.authenticate(username, password, DEFAULT_SESSION_TTL_SECS) {
+    match auth_res {
         Ok(session) => {
-            let _ = catalog.record_audit_event(
+            state.record_audit(
                 Some(session.user_id),
                 "login",
                 None,
                 Some("user"),
                 Some(&session.user_id.to_string()),
-                &json!({"email": username}),
+                json!({"email": username}),
                 "ok",
                 0,
             );
@@ -798,7 +1048,20 @@ fn handle_login(body: &[u8], state: &ServerState) -> HttpResponse {
                 ),
             )
         }
-        Err(err) => HttpResponse::from_error(err),
+        Err(err) => {
+            state.metrics.record_auth_failure();
+            state.record_audit(
+                None,
+                "login_failed",
+                None,
+                Some("user"),
+                None,
+                json!({"email": username, "reason": "invalid credentials"}),
+                "auth_failed",
+                0,
+            );
+            HttpResponse::from_error(err)
+        }
     }
 }
 
@@ -1585,20 +1848,498 @@ fn handle_evaluate_alert(
     }
 }
 
-fn handle_list_audit_logs(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+fn handle_metrics(state: &ServerState) -> HttpResponse {
+    let cache_stats = state.cache.lock().map(|c| c.stats()).unwrap_or_default();
+    let active_sessions = state
+        .catalog
+        .lock()
+        .ok()
+        .and_then(|c| c.count_active_sessions().ok())
+        .unwrap_or(0);
+    let body = state
+        .metrics
+        .render_prometheus(&cache_stats, active_sessions);
+    HttpResponse::text(200, "OK", "text/plain; version=0.0.4; charset=utf-8", body)
+}
+
+fn handle_list_audit_logs(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
     if let Err(resp) = require_admin(user, state) {
         return resp;
     }
+    state.flush_audit();
+    let action = req.query_params.get("action").map(String::as_str);
+    let status = req.query_params.get("status").map(String::as_str);
+    let limit = req
+        .query_params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
-    match catalog.list_audit_logs(100) {
+    match catalog.list_audit_logs_filtered(action, status, limit) {
         Ok(entries) => {
             HttpResponse::json(200, "OK", &json!({"data": entries, "total": entries.len()}))
         }
         Err(err) => HttpResponse::from_error(err),
     }
+}
+
+fn handle_csv_upload(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let content_type = req
+        .headers
+        .get("content-type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (raw_table_name, csv_bytes, db_id, replace, limits): (
+        String,
+        Vec<u8>,
+        i64,
+        bool,
+        CsvUploadLimits,
+    ) = if content_type.starts_with("text/csv") || content_type.starts_with("text/plain") {
+        let tbl = req
+            .headers
+            .get("x-table-name")
+            .cloned()
+            .or_else(|| req.query_params.get("table_name").cloned())
+            .unwrap_or_default();
+        let db_id = req
+            .query_params
+            .get("database_id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(state.default_db_id);
+        let replace = req
+            .query_params
+            .get("replace")
+            .map(|s| s != "false" && s != "0")
+            .unwrap_or(true);
+        let mut lim = CsvUploadLimits::default();
+        if let Some(mb) = req
+            .query_params
+            .get("max_bytes")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            lim.max_bytes = mb.min(lim.max_bytes);
+        }
+        if let Some(mr) = req
+            .query_params
+            .get("max_rows")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            lim.max_rows = mr.min(lim.max_rows);
+        }
+        (tbl, req.body.clone(), db_id, replace, lim)
+    } else {
+        let payload: Value = match parse_json_body(&req.body) {
+            Ok(v) => v,
+            Err(resp) => {
+                state.metrics.record_csv_upload(false);
+                return resp;
+            }
+        };
+        let tbl = payload
+            .get("table_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let csv_str = payload
+            .get("csv")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec();
+        let db_id = payload
+            .get("database_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(state.default_db_id);
+        let replace = payload
+            .get("replace")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut lim = CsvUploadLimits::default();
+        if let Some(mb) = payload
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        {
+            lim.max_bytes = mb.min(lim.max_bytes);
+        }
+        if let Some(mr) = payload
+            .get("max_rows")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        {
+            lim.max_rows = mr.min(lim.max_rows);
+        }
+        (tbl, csv_str, db_id, replace, lim)
+    };
+
+    // Enforce admin or explicit database write permission.
+    if let Some(u) = user {
+        let is_admin = u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID);
+        if !is_admin {
+            let allowed = state
+                .catalog
+                .lock()
+                .ok()
+                .and_then(|c| c.effective_table_permission(u, db_id, "*").ok())
+                .is_some_and(|p| p >= PermissionLevel::Write);
+            if !allowed {
+                state.metrics.record_csv_upload(false);
+                state.record_audit(
+                    Some(u.id),
+                    "csv_upload",
+                    Some(db_id),
+                    Some("table"),
+                    Some(&raw_table_name),
+                    json!({"group_ids": u.group_ids, "reason": "write permission required"}),
+                    "denied",
+                    i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+                );
+                return HttpResponse::from_error(QueryError::Forbidden(
+                    "write permission required for CSV table upload".into(),
+                ));
+            }
+        }
+    }
+
+    let parsed = match parse_and_infer_csv(&raw_table_name, &csv_bytes, limits) {
+        Ok(p) => p,
+        Err(err) => {
+            state.metrics.record_csv_upload(false);
+            state.record_audit(
+                user.map(|u| u.id),
+                "csv_upload",
+                Some(db_id),
+                Some("table"),
+                Some(&raw_table_name),
+                json!({"error": err.to_string()}),
+                "rejected",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let db = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => {
+                state.metrics.record_csv_upload(false);
+                return HttpResponse::from_error(err);
+            }
+        }
+    };
+
+    let ingest_res = match db.engine.to_ascii_lowercase().as_str() {
+        "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+            Ok(engine) => ingest_csv_sqlite(engine.connection(), &parsed, replace),
+            Err(e) => Err(e),
+        },
+        "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+            .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+        {
+            Ok(driver) => ingest_csv_postgres(&driver, &parsed, replace),
+            Err(e) => Err(e),
+        },
+        other => Err(QueryError::UnsupportedDialect(format!(
+            "unsupported engine for CSV upload: {other}"
+        ))),
+    };
+
+    let summary = match ingest_res {
+        Ok(s) => s,
+        Err(err) => {
+            state.metrics.record_csv_upload(false);
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let table_id = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let meta = match catalog.sync_database_schema(db_id) {
+            Ok(m) => m,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        meta.tables
+            .iter()
+            .find(|t| t.name == summary.table_name)
+            .map(|t| t.id)
+    };
+
+    if let Ok(mut cache) = state.cache.lock() {
+        cache.invalidate_database(db_id);
+    }
+
+    state.metrics.record_csv_upload(true);
+    state.record_audit(
+        user.map(|u| u.id),
+        "csv_upload",
+        Some(db_id),
+        Some("table"),
+        Some(&summary.table_name),
+        json!({
+            "table_name": summary.table_name,
+            "table_id": table_id,
+            "row_count": summary.row_count,
+            "column_count": summary.columns.len(),
+            "engine": db.engine,
+        }),
+        "ok",
+        i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+    );
+
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "database_id": db_id,
+            "table_id": table_id,
+            "table_name": summary.table_name,
+            "row_count": summary.row_count,
+            "columns": summary.columns,
+        }),
+    )
+}
+
+fn handle_xray_table_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+    default_save: bool,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let Ok(table_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid table id");
+    };
+    let save = if let Some(s) = req.query_params.get("save") {
+        s != "false" && s != "0"
+    } else if !req.body.is_empty() {
+        match parse_json_body(&req.body) {
+            Ok(v) => v
+                .get("save")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_save),
+            Err(resp) => return resp,
+        }
+    } else {
+        default_save
+    };
+
+    let db = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let tbl = match catalog.get_table_metadata(table_id) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match catalog.get_database(tbl.db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    };
+
+    let xray_res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => generate_xray_dashboard(&catalog, &engine, user, table_id, save),
+                Err(e) => Err(e),
+            },
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => generate_xray_dashboard(&catalog, &driver, user, table_id, save),
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for X-Ray dashboard: {other}"
+            ))),
+        }
+    };
+
+    let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let dur_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(0);
+    match xray_res {
+        Ok(dash) => {
+            if save {
+                state.invalidate_dashboard_cache();
+            }
+            state.metrics.record_xray_dashboard();
+            state.record_audit(
+                user.map(|u| u.id),
+                "xray_dashboard",
+                Some(dash.database_id),
+                Some("table"),
+                Some(&dash.table_id.to_string()),
+                json!({
+                    "table_name": dash.table_name,
+                    "cards": dash.cards.len(),
+                    "sandboxed": dash.sandboxed,
+                    "saved": dash.dashboard_id.is_some(),
+                    "group_ids": user.map(|u| &u.group_ids),
+                }),
+                "ok",
+                dur_ms,
+            );
+            json_ok(&dash)
+        }
+        Err(err) => {
+            if matches!(err, QueryError::Forbidden(_)) {
+                state.metrics.record_query_denied(dur_us);
+                state.record_audit(
+                    user.map(|u| u.id),
+                    "xray_dashboard",
+                    Some(db.id),
+                    Some("table"),
+                    Some(id_str),
+                    json!({"error": err.to_string(), "group_ids": user.map(|u| &u.group_ids)}),
+                    "denied",
+                    dur_ms,
+                );
+            }
+            HttpResponse::from_error(err)
+        }
+    }
+}
+
+fn handle_pivot_dataset(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let req_json: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_id = req_json
+        .get("database")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+
+    let (pivot_rows, pivot_cols, breakout_count) = match extract_pivot_axes_from_request(&req_json)
+    {
+        Ok(axes) => axes,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    let (db, prepared) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let db = match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let dialect = match Dialect::from_name(&db.engine) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match catalog.authorize_and_prepare_pivot_query(
+            user,
+            db_id,
+            &req_json,
+            &pivot_rows,
+            &pivot_cols,
+            dialect,
+        ) {
+            Ok(p) => (db, p),
+            Err(err) => {
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                    state.record_audit(
+                        user.map(|u| u.id),
+                        "pivot_query",
+                        Some(db_id),
+                        Some("database"),
+                        Some(&db_id.to_string()),
+                        json!({"error": err.to_string(), "group_ids": user.map(|u| &u.group_ids)}),
+                        "denied",
+                        i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+                    );
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                return HttpResponse::from_error(err);
+            }
+        }
+    };
+
+    let cached = state
+        .cache
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(&prepared.cache_key));
+
+    let (dataset, cache_status) = if let Some(hit) = cached {
+        (hit, "HIT")
+    } else {
+        match execute_prepared_on_db(&db, &prepared) {
+            Ok(fresh) => {
+                if let Ok(mut cache) = state.cache.lock() {
+                    cache.put(prepared.cache_key.clone(), fresh.clone());
+                }
+                (fresh, "MISS")
+            }
+            Err(err) => {
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                state.metrics.record_query_error(dur_us);
+                return HttpResponse::from_error(err);
+            }
+        }
+    };
+
+    let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let dur_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(0);
+    state.metrics.record_pivot_query();
+    state.metrics.record_query_ok(cache_status == "HIT", dur_us);
+    state.record_audit(
+        user.map(|u| u.id),
+        "pivot_query",
+        Some(db_id),
+        Some("database"),
+        Some(&db_id.to_string()),
+        json!({
+            "engine": db.engine,
+            "row_count": dataset.row_count,
+            "cache": cache_status,
+            "sandboxed": !prepared.sandboxes.is_empty(),
+            "group_ids": user.map(|u| &u.group_ids),
+        }),
+        "ok",
+        dur_ms,
+    );
+
+    let pivot_resp = build_pivot_response(dataset, pivot_rows, pivot_cols, breakout_count);
+    json_ok(&pivot_resp).with_header("X-Metabase-Cache", cache_status)
 }
 
 fn handle_database_metadata(id_str: &str, state: &ServerState) -> HttpResponse {
@@ -2113,6 +2854,7 @@ fn execute_dataset_value(
     state: &ServerState,
     export: DatasetExport,
 ) -> HttpResponse {
+    let t0 = Instant::now();
     // 0. Fast-path per-user cache lookup (strictly keyed by user_id + db_id + canonical request;
     //    entries are only inserted AFTER RBAC & sandbox authorization, and any permission,
     //    membership, attribute, sandbox, or schema mutation clears the cache).
@@ -2122,10 +2864,25 @@ fn execute_dataset_value(
         serde_json::to_string(req_json).unwrap_or_default()
     );
     if let Some(hit) = state.cache.lock().ok().and_then(|mut c| c.get(&fast_key)) {
+        let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        state.metrics.record_query_ok(true, dur_us);
+        state.record_audit(
+            user.map(|u| u.id),
+            "dataset_query",
+            Some(db_id),
+            Some("database"),
+            Some(&db_id.to_string()),
+            json!({
+                "cache": "HIT",
+                "row_count": hit.row_count,
+                "group_ids": user.map(|u| &u.group_ids),
+            }),
+            "ok",
+            0,
+        );
         return format_dataset_response(&hit, export).with_header("X-Metabase-Cache", "HIT");
     }
 
-    let t0 = Instant::now();
     // 1. Resolve database engine + enforce RBAC, saved models & row/field sandboxing BEFORE execution.
     let (db, prepared) = {
         let catalog = match state.catalog.lock() {
@@ -2143,17 +2900,22 @@ fn execute_dataset_value(
         let prepared = match catalog.authorize_and_prepare_query(user, db_id, req_json, dialect) {
             Ok(p) => p,
             Err(err) => {
+                drop(catalog);
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 if matches!(err, QueryError::Forbidden(_)) {
-                    let _ = catalog.record_audit_event(
+                    state.metrics.record_query_denied(dur_us);
+                    state.record_audit(
                         user.map(|u| u.id),
                         "dataset_query",
                         Some(db_id),
                         Some("database"),
                         Some(&db_id.to_string()),
-                        &json!({"error": err.to_string()}),
+                        json!({"error": err.to_string(), "cache": "NONE", "group_ids": user.map(|u| &u.group_ids)}),
                         "denied",
                         i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
                     );
+                } else {
+                    state.metrics.record_query_error(dur_us);
                 }
                 return HttpResponse::from_error(err);
             }
@@ -2172,32 +2934,56 @@ fn execute_dataset_value(
         if let Ok(mut cache) = state.cache.lock() {
             cache.put(fast_key, hit.clone());
         }
+        let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        state.metrics.record_query_ok(true, dur_us);
+        state.record_audit(
+            user.map(|u| u.id),
+            "dataset_query",
+            Some(db_id),
+            Some("database"),
+            Some(&db_id.to_string()),
+            json!({
+                "engine": db.engine,
+                "cache": "HIT",
+                "row_count": hit.row_count,
+                "sandboxed": !prepared.sandboxes.is_empty(),
+                "group_ids": user.map(|u| &u.group_ids),
+            }),
+            "ok",
+            i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+        );
         (hit, "HIT")
     } else {
         let fresh = match execute_prepared_on_db(&db, &prepared) {
             Ok(res) => res,
-            Err(err) => return HttpResponse::from_error(err),
+            Err(err) => {
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                state.metrics.record_query_error(dur_us);
+                return HttpResponse::from_error(err);
+            }
         };
         if let Ok(mut cache) = state.cache.lock() {
             cache.put(prepared.cache_key.clone(), fresh.clone());
             cache.put(fast_key, fresh.clone());
         }
-        if let Ok(catalog) = state.catalog.lock() {
-            let _ = catalog.record_audit_event(
-                user.map(|u| u.id),
-                "dataset_query",
-                Some(db_id),
-                Some("database"),
-                Some(&db_id.to_string()),
-                &json!({
-                    "engine": db.engine,
-                    "row_count": fresh.row_count,
-                    "sandboxed": !prepared.sandboxes.is_empty(),
-                }),
-                "ok",
-                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
-            );
-        }
+        let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        state.metrics.record_query_ok(false, dur_us);
+        state.record_audit(
+            user.map(|u| u.id),
+            "dataset_query",
+            Some(db_id),
+            Some("database"),
+            Some(&db_id.to_string()),
+            json!({
+                "engine": db.engine,
+                "cache": "MISS",
+                "row_count": fresh.row_count,
+                "sandboxed": !prepared.sandboxes.is_empty(),
+                "group_ids": user.map(|u| &u.group_ids),
+            }),
+            "ok",
+            i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+        );
         (fresh, "MISS")
     };
 

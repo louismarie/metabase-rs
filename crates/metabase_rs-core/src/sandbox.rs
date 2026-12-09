@@ -243,6 +243,7 @@ fn validate_mbql_field_visibility(
         "breakout",
         "aggregation",
         "filter",
+        "having",
         "order-by",
         "expressions",
     ] {

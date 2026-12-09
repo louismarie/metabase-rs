@@ -41,4 +41,7 @@ pub enum QueryError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
 }

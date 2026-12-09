@@ -1,0 +1,5 @@
+{
+  "kind": "csv_sqlite_queryable_sandboxed",
+  "table_name": "uploaded_deals",
+  "csv": "deal_id,tenant_id,region,amount,secret_cost,closed_date\n1,acme,EU,400.0,100.0,2025-01-15\n2,acme,US,250.0,50.0,2025-02-10\n3,globex,DE,900.0,200.0,2025-03-05\n"
+}

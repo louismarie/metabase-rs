@@ -1,0 +1,8 @@
+{
+  "kind": "csv_sanitization_rfc4180",
+  "table_name": "2025 Q1; DROP TABLE users;--",
+  "csv": "\ufeff\"Order ID\",\"Note, \"\"Special\"\"\",\"Note, \"\"Special\"\"\",\"123 Metric\"\n1,\"Hello, \"\"World\"\"\",\"Line1\nLine2\",42\n2,\"Plain\",\"OK\",99\n",
+  "expected_table_name": "t_2025_q1_drop_table_users",
+  "expected_columns": ["order_id", "note_special", "note_special_2", "c_123_metric"],
+  "expected_row_count": 2
+}

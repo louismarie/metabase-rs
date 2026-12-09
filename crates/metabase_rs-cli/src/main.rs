@@ -259,6 +259,7 @@ mod tests {
         HttpRequest {
             method: method.to_string(),
             path: path.to_string(),
+            query_params: BTreeMap::new(),
             headers,
             body: body.to_vec(),
         }

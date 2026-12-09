@@ -1,0 +1,5 @@
+{
+  "kind": "e2e_pass5_pipeline",
+  "table_name": "saas_metrics",
+  "csv": "id,tenant_id,region,channel,status,revenue,secret_cost,order_date\n1,acme,EU,web,paid,400.0,100.0,2025-01-15\n2,acme,EU,direct,paid,200.0,60.0,2025-02-10\n3,acme,US,web,refunded,100.0,30.0,2025-02-20\n4,globex,EU,web,paid,800.0,240.0,2025-03-05\n5,globex,US,direct,paid,500.0,150.0,2025-03-12\n"
+}

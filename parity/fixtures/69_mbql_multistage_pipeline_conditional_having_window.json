@@ -1,0 +1,38 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, month TEXT, status TEXT, revenue REAL); INSERT INTO orders VALUES (1, '2025-01', 'paid', 300.0), (2, '2025-01', 'refunded', 100.0), (3, '2025-02', 'paid', 500.0), (4, '2025-02', 'paid', 200.0), (5, '2025-03', 'paid', 50.0), (6, '2025-04', 'paid', 900.0);",
+  "checks": [
+    {
+      "request": {
+        "type": "query",
+        "stages": [
+          {
+            "source-table": "orders",
+            "breakout": [["field", "month"]],
+            "aggregation": [
+              ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]], {"display-name": "paid_rev"}],
+              ["aggregation-options", ["count-where", ["=", ["field", "status"], "paid"]], {"display-name": "paid_cnt"}]
+            ],
+            "having": [">=", ["aggregation", 0], 250.0]
+          },
+          {
+            "breakout": [["field", "month"]],
+            "aggregation": [
+              ["sum", ["field", "paid_rev"]],
+              ["cum-sum", ["field", "paid_rev"]],
+              ["aggregation-options", ["offset", ["sum", ["field", "paid_rev"]], -1], {"display-name": "prev_rev"}]
+            ],
+            "order-by": [["asc", ["field", "month"]]]
+          }
+        ]
+      },
+      "expected_status": "completed",
+      "expected_row_count": 3,
+      "expected_rows": [
+        ["2025-01", 300.0, 300.0, null],
+        ["2025-02", 700.0, 1000.0, 300.0],
+        ["2025-04", 900.0, 1900.0, 700.0]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "kind": "pivot_table",
+  "setup_sql": "CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, channel TEXT, amount REAL); INSERT INTO sales VALUES (1, 'EU', 'direct', 200.0), (2, 'EU', 'web', 300.0), (3, 'US', 'direct', 400.0), (4, 'US', 'web', 100.0);",
+  "request": {
+    "type": "query",
+    "pivot_rows": [0],
+    "pivot_cols": [1],
+    "query": {
+      "source-table": "sales",
+      "breakout": [["field", "region"], ["field", "channel"]],
+      "aggregation": [["sum", ["field", "amount"]], ["count"]]
+    }
+  },
+  "expected_detail_rows": 4,
+  "expected_subtotal_rows": 4,
+  "expected_bitmasks": [0, 1, 2, 3],
+  "expected_grand_total": [null, null, 1000.0, 4, 3]
+}

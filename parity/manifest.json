@@ -374,6 +374,126 @@
       "category": "PostgreSQL Dialect",
       "description": "PostgreSQL compilation of CASE breakout + cum-sum + offset (LAG) with deterministic $1..$N parameter reuse",
       "fixture": "fixtures/62_postgres_mbql_advanced_expressions_windows_cte.json"
+    },
+    {
+      "id": "63_mbql_conditional_aggs_count_sum_where",
+      "category": "MBQL Conditional Aggs",
+      "description": "Multi-dialect count-where & sum-where compilation across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/63_mbql_conditional_aggs_count_sum_where.json"
+    },
+    {
+      "id": "64_mbql_share_aggregation_and_zero_row_safety",
+      "category": "MBQL Conditional Aggs",
+      "description": "Live SQLite execution of count-where, sum-where, and NULLIF-safe share aggregation (including 0-row safety)",
+      "fixture": "fixtures/64_mbql_share_aggregation_and_zero_row_safety.json"
+    },
+    {
+      "id": "65_mbql_median_percentile_distinct_multi_dialect",
+      "category": "MBQL Statistical Aggs",
+      "description": "Multi-dialect median, percentile (PERCENTILE_CONT), and distinct aggregation compilation",
+      "fixture": "fixtures/65_mbql_median_percentile_distinct_multi_dialect.json"
+    },
+    {
+      "id": "66_live_sqlite_median_percentile_and_having",
+      "category": "MBQL HAVING & Stats",
+      "description": "Live SQLite continuous median/percentile execution with post-aggregation HAVING filter",
+      "fixture": "fixtures/66_live_sqlite_median_percentile_and_having.json"
+    },
+    {
+      "id": "67_mbql_having_with_parameterized_conditional_aggs",
+      "category": "MBQL HAVING & Stats",
+      "description": "Post-aggregation HAVING referencing parameterized count-where & sum-where with exact left-to-right bind order",
+      "fixture": "fixtures/67_mbql_having_with_parameterized_conditional_aggs.json"
+    },
+    {
+      "id": "68_mbql_multi_join_chains_left_inner_right_full",
+      "category": "MBQL Multi-Joins",
+      "description": "4-table multi-join chain combining LEFT, INNER, RIGHT, and FULL OUTER joins across dialects",
+      "fixture": "fixtures/68_mbql_multi_join_chains_left_inner_right_full.json"
+    },
+    {
+      "id": "69_mbql_multistage_pipeline_conditional_having_window",
+      "category": "MBQL Pipelines",
+      "description": "Multi-stage CTE pipeline combining sum-where, count-where, HAVING, cum-sum, and offset (LAG) live on SQLite",
+      "fixture": "fixtures/69_mbql_multistage_pipeline_conditional_having_window.json"
+    },
+    {
+      "id": "70_pivot_table_2d_subtotals_and_grand_total",
+      "category": "Pivot Tables",
+      "description": "Server-side 2D Pivot Table compilation & execution with pivot-grouping bitmasks, row/col subtotals & grand total",
+      "fixture": "fixtures/70_pivot_table_2d_subtotals_and_grand_total.json"
+    },
+    {
+      "id": "71_pivot_table_non_additive_distinct_and_median",
+      "category": "Pivot Tables",
+      "description": "Server-side Pivot Table with non-additive COUNT(DISTINCT) and median proving exact subtotal & grand-total math",
+      "fixture": "fixtures/71_pivot_table_non_additive_distinct_and_median.json"
+    },
+    {
+      "id": "72_pivot_table_row_and_field_sandbox_enforcement",
+      "category": "Pivot Tables",
+      "description": "Server-side Pivot Table enforcing row-level tenant isolation and blocking hidden columns in breakouts/aggs",
+      "fixture": "fixtures/72_pivot_table_row_and_field_sandbox_enforcement.json"
+    },
+    {
+      "id": "73_csv_upload_schema_inference_all_types",
+      "category": "CSV Auto-Ingestion",
+      "description": "Deterministic CSV schema inference (integer, float, boolean, date, timestamp, text, numeric promotion, leading zeros)",
+      "fixture": "fixtures/73_csv_upload_schema_inference_all_types.json"
+    },
+    {
+      "id": "74_csv_upload_identifier_sanitization_and_rfc4180",
+      "category": "CSV Auto-Ingestion",
+      "description": "RFC 4180 CSV parser (BOM, escaped quotes, embedded newlines) & strict SQL identifier sanitization/deduplication",
+      "fixture": "fixtures/74_csv_upload_identifier_sanitization_and_rfc4180.json"
+    },
+    {
+      "id": "75_csv_upload_size_and_row_caps_413",
+      "category": "CSV Auto-Ingestion",
+      "description": "CSV upload byte, row, and column caps returning PayloadTooLarge (HTTP 413) on oversized payloads",
+      "fixture": "fixtures/75_csv_upload_size_and_row_caps_413.json"
+    },
+    {
+      "id": "76_csv_upload_sqlite_queryable_and_sandboxed",
+      "category": "CSV Auto-Ingestion",
+      "description": "Transactional CSV-to-SQLite ingestion immediately queryable via MBQL, Native SQL & row/field sandboxing",
+      "fixture": "fixtures/76_csv_upload_sqlite_queryable_and_sandboxed.json"
+    },
+    {
+      "id": "77_xray_auto_dashboard_generation",
+      "category": "X-Ray Dashboards",
+      "description": "Automatic X-Ray dashboard generator producing KPIs, time-series trend, top-N category breakdown & histogram",
+      "fixture": "fixtures/77_xray_auto_dashboard_generation.json"
+    },
+    {
+      "id": "78_xray_auto_dashboard_sandbox_enforcement",
+      "category": "X-Ray Dashboards",
+      "description": "X-Ray auto-dashboard generator enforcing row-level tenant isolation and excluding restricted sandbox columns",
+      "fixture": "fixtures/78_xray_auto_dashboard_sandbox_enforcement.json"
+    },
+    {
+      "id": "79_audit_log_secret_redaction_and_events",
+      "category": "Enterprise Audit",
+      "description": "Persistent SQLite audit log recording HIT/MISS, sandbox denials & auth failures while redacting all passwords/tokens",
+      "fixture": "fixtures/79_audit_log_secret_redaction_and_events.json"
+    },
+    {
+      "id": "80_prometheus_metrics_exposition_format",
+      "category": "Observability",
+      "description": "Prometheus text exposition format (/metrics) with request counters, cache hit ratio, active sessions & latency buckets",
+      "fixture": "fixtures/80_prometheus_metrics_exposition_format.json"
+    },
+    {
+      "id": "81_having_and_conditional_agg_sandbox_defense",
+      "category": "Security / Sandbox",
+      "description": "Field-level sandbox blocks restricted columns referenced inside HAVING, count-where, sum-where, and share",
+      "fixture": "fixtures/81_having_and_conditional_agg_sandbox_defense.json"
+    },
+    {
+      "id": "82_e2e_pass5_csv_to_pivot_xray_audit_metrics",
+      "category": "E2E Pass 5",
+      "description": "End-to-end Pass 5 pipeline: CSV upload -> sync -> conditional/HAVING MBQL -> Pivot -> X-Ray -> Audit & Prometheus",
+      "fixture": "fixtures/82_e2e_pass5_csv_to_pivot_xray_audit_metrics.json"
     }
   ]
 }

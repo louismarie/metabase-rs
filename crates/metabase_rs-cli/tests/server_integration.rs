@@ -1746,3 +1746,374 @@ fn live_server_pass4_adversarial_security_drill_through_private_collections_and_
     );
     assert!(r_deep.contains("nesting depth"));
 }
+
+#[test]
+fn live_server_pass5_pivot_csv_upload_xray_audit_and_prometheus_metrics() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_path = std::env::temp_dir().join(format!("metabase_rs_p5_db_{nanos}.sqlite"));
+    let meta_path = std::env::temp_dir().join(format!("metabase_rs_p5_meta_{nanos}.sqlite"));
+    seed_analytics_db(&db_path);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@metabase.local",
+            "--admin-password",
+            "Pass5-SuperSecret!",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn metabase-rs serve");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read server ready line");
+    let port: u16 = ready_line
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("extract port")
+        .parse()
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    // 1. Trigger an intentional failed login & unauthorized request (verify audit logs NEVER leak secrets)
+    let bad_login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "WrongSecretPassword999!"})),
+    );
+    assert_eq!(bad_login.status, 401);
+
+    let bad_tok = http_call(
+        port,
+        "GET",
+        "/api/database",
+        Some("tok_invalid_secret_xyz"),
+        None,
+    );
+    assert_eq!(bad_tok.status, 401);
+
+    // Login cleanly as admin
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "Pass5-SuperSecret!"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("json")["id"]
+        .as_str()
+        .expect("token")
+        .to_string();
+
+    // 2. Upload CSV via POST /api/upload/csv (JSON payload) + verify 413 on oversized row cap
+    let csv_payload = "order_id,tenant_id,region,channel,status,revenue,secret_margin,order_date\n\
+                       1,acme,EU,web,paid,400.0,120.0,2025-01-15\n\
+                       2,acme,EU,direct,paid,200.0,60.0,2025-02-10\n\
+                       3,acme,US,web,refunded,100.0,30.0,2025-02-20\n\
+                       4,globex,EU,web,paid,800.0,250.0,2025-03-05\n\
+                       5,globex,US,direct,paid,500.0,150.0,2025-03-12\n";
+
+    let too_many_rows = http_call(
+        port,
+        "POST",
+        "/api/upload/csv",
+        Some(&admin_tok),
+        Some(&json!({
+            "table_name": "too_big_csv",
+            "csv": csv_payload,
+            "max_rows": 3
+        })),
+    );
+    assert_eq!(too_many_rows.status, 413);
+
+    let upload_resp = http_call(
+        port,
+        "POST",
+        "/api/upload/csv",
+        Some(&admin_tok),
+        Some(&json!({
+            "table_name": "Q1 Sales Upload!",
+            "csv": csv_payload,
+            "replace": true
+        })),
+    );
+    assert_eq!(upload_resp.status, 200);
+    let upload_json: Value = serde_json::from_slice(&upload_resp.body).expect("upload json");
+    assert_eq!(upload_json["table_name"], "q1_sales_upload");
+    assert_eq!(upload_json["row_count"], 5);
+    let uploaded_table_id = upload_json["table_id"].as_i64().expect("table_id");
+
+    // 3. Query uploaded CSV table with conditional aggregations (count-where, sum-where, share, median) + HAVING
+    let cond_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {
+            "source-table": "q1_sales_upload",
+            "breakout": [["field", "tenant_id"]],
+            "aggregation": [
+                ["count-where", ["=", ["field", "status"], "paid"]],
+                ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                ["share", ["=", ["field", "status"], "paid"]],
+                ["median", ["field", "revenue"]]
+            ],
+            "having": [">=", ["aggregation", 1], 600.0],
+            "order-by": [["asc", ["field", "tenant_id"]]]
+        }
+    });
+    let r_miss = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&cond_q),
+    );
+    assert_eq!(r_miss.status, 200);
+    assert_eq!(
+        r_miss.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    let r_miss_json: Value = serde_json::from_slice(&r_miss.body).expect("ds json");
+    assert_eq!(r_miss_json["row_count"], 2);
+    assert_eq!(r_miss_json["data"]["rows"][0][0], "acme");
+    assert_eq!(r_miss_json["data"]["rows"][0][1], 2);
+    assert_eq!(r_miss_json["data"]["rows"][0][2], 600.0);
+
+    // Second identical call hits cache
+    let r_hit = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&cond_q),
+    );
+    assert_eq!(r_hit.status, 200);
+    assert_eq!(
+        r_hit.headers.get("x-metabase-cache").map(String::as_str),
+        Some("HIT")
+    );
+
+    // 4. Server-side Pivot Table API (`POST /api/dataset/pivot`) on uploaded CSV table
+    let pivot_req = json!({
+        "database": 1,
+        "type": "query",
+        "pivot_rows": [0],
+        "pivot_cols": [1],
+        "query": {
+            "source-table": "q1_sales_upload",
+            "filter": ["=", ["field", "status"], "paid"],
+            "breakout": [["field", "region"], ["field", "channel"]],
+            "aggregation": [["sum", ["field", "revenue"]], ["count"]]
+        }
+    });
+    let p_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/pivot",
+        Some(&admin_tok),
+        Some(&pivot_req),
+    );
+    assert_eq!(p_resp.status, 200);
+    let p_json: Value = serde_json::from_slice(&p_resp.body).expect("pivot json");
+    assert_eq!(p_json["pivot"]["grouping_bitmasks"], json!([0, 1, 2, 3]));
+    assert_eq!(
+        p_json["pivot"]["grand_total"],
+        json!([null, null, 1900.0, 4, 3])
+    );
+
+    // 5. Configure sandboxed Acme user on uploaded CSV table & verify Pivot + X-Ray + Sandbox Denial
+    let grp_resp = http_call(
+        port,
+        "POST",
+        "/api/permissions/group",
+        Some(&admin_tok),
+        Some(&json!({"name": "Pass5 Acme Tenants"})),
+    );
+    let grp_id = serde_json::from_slice::<Value>(&grp_resp.body).expect("grp")["id"]
+        .as_i64()
+        .expect("gid");
+    let u_resp = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(&json!({
+            "email": "acme@pass5.local",
+            "first_name": "Acme",
+            "last_name": "Analyst",
+            "password": "AcmePass5Secret!",
+            "group_ids": [grp_id]
+        })),
+    );
+    let u_id = serde_json::from_slice::<Value>(&u_resp.body).expect("u")["id"]
+        .as_i64()
+        .expect("uid");
+    let _ = http_call(
+        port,
+        "PUT",
+        &format!("/api/user/{u_id}/attributes"),
+        Some(&admin_tok),
+        Some(&json!({"tenant_id": "acme"})),
+    );
+    let _ = http_call(
+        port,
+        "PUT",
+        "/api/permissions/table",
+        Some(&admin_tok),
+        Some(
+            &json!({"group_id": grp_id, "database_id": 1, "table_name": "q1_sales_upload", "access": "read"}),
+        ),
+    );
+    let _ = http_call(
+        port,
+        "PUT",
+        "/api/permissions/sandbox",
+        Some(&admin_tok),
+        Some(&json!({
+            "group_id": grp_id,
+            "database_id": 1,
+            "table_name": "q1_sales_upload",
+            "column_name": "tenant_id",
+            "attribute_key": "tenant_id",
+            "allowed_fields": ["order_id", "tenant_id", "region", "channel", "status", "revenue", "order_date"]
+        })),
+    );
+
+    let acme_login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "acme@pass5.local", "password": "AcmePass5Secret!"})),
+    );
+    let acme_tok = serde_json::from_slice::<Value>(&acme_login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Sandboxed pivot only sees Acme's paid rows (600.0, 2 rows)
+    let p_acme = http_call(
+        port,
+        "POST",
+        "/api/dataset/pivot",
+        Some(&acme_tok),
+        Some(&pivot_req),
+    );
+    assert_eq!(p_acme.status, 200);
+    let p_acme_json: Value = serde_json::from_slice(&p_acme.body).expect("pivot acme");
+    assert_eq!(
+        p_acme_json["pivot"]["grand_total"],
+        json!([null, null, 600.0, 2, 3])
+    );
+
+    // Sandboxed denial on hidden `secret_margin` column (403)
+    let denied = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&acme_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {"source-table": "q1_sales_upload", "fields": [["field", "secret_margin"]]}
+        })),
+    );
+    assert_eq!(denied.status, 403);
+
+    // 6. Automatic X-Ray Dashboard Generator (`POST /api/automagic-dashboards/table/:id`)
+    let xray_admin = http_call(
+        port,
+        "POST",
+        &format!("/api/automagic-dashboards/table/{uploaded_table_id}"),
+        Some(&admin_tok),
+        Some(&json!({"save": true})),
+    );
+    assert_eq!(xray_admin.status, 200);
+    let xray_admin_json: Value = serde_json::from_slice(&xray_admin.body).expect("xray admin");
+    assert_eq!(xray_admin_json["stats"]["row_count"], 5);
+    assert_eq!(xray_admin_json["stats"]["measure_sum"], 2000.0);
+    assert!(xray_admin_json["dashboard_id"].as_i64().is_some());
+    assert!(xray_admin_json["cards"].as_array().expect("cards").len() >= 5);
+
+    // Sandboxed Acme X-Ray sees ONLY Acme's 3 rows (sum=700.0) and NEVER leaks `secret_margin` or `globex`
+    let xray_acme = http_call(
+        port,
+        "POST",
+        &format!("/api/automagic-dashboards/table/{uploaded_table_id}"),
+        Some(&acme_tok),
+        Some(&json!({"save": false})),
+    );
+    assert_eq!(xray_acme.status, 200);
+    let xray_acme_str = String::from_utf8(xray_acme.body).expect("utf8");
+    let xray_acme_json: Value = serde_json::from_str(&xray_acme_str).expect("json");
+    assert_eq!(xray_acme_json["sandboxed"], true);
+    assert_eq!(xray_acme_json["stats"]["row_count"], 3);
+    assert_eq!(xray_acme_json["stats"]["measure_sum"], 700.0);
+    assert!(!xray_acme_str.contains("globex"));
+    assert!(!xray_acme_str.contains("secret_margin"));
+
+    // 7. Audit Log verification: HIT, MISS, sandbox denial, auth failure, and ZERO plaintext secrets
+    let audit_resp = http_call(port, "GET", "/api/audit?limit=100", Some(&admin_tok), None);
+    assert_eq!(audit_resp.status, 200);
+    let audit_str = String::from_utf8(audit_resp.body).expect("audit utf8");
+    assert!(!audit_str.contains("Pass5-SuperSecret!"));
+    assert!(!audit_str.contains("WrongSecretPassword999!"));
+    assert!(!audit_str.contains("AcmePass5Secret!"));
+    assert!(!audit_str.contains(&admin_tok));
+    assert!(!audit_str.contains(&acme_tok));
+    assert!(!audit_str.contains("tok_invalid_secret_xyz"));
+    assert!(audit_str.contains("\"cache\":\"HIT\""));
+    assert!(audit_str.contains("\"cache\":\"MISS\""));
+    assert!(audit_str.contains("\"status\":\"denied\""));
+    assert!(audit_str.contains("\"status\":\"auth_failed\""));
+    assert!(audit_str.contains("\"action\":\"csv_upload\""));
+    assert!(audit_str.contains("\"action\":\"xray_dashboard\""));
+    assert!(audit_str.contains("\"action\":\"pivot_query\""));
+
+    // 8. Prometheus `/metrics` exposition verification
+    let metrics_resp = http_call(port, "GET", "/metrics", None, None);
+    assert_eq!(metrics_resp.status, 200);
+    assert!(metrics_resp
+        .headers
+        .get("content-type")
+        .is_some_and(|ct| ct.contains("text/plain; version=0.0.4")));
+    let prom = String::from_utf8(metrics_resp.body).expect("prom utf8");
+    assert!(prom.contains("# TYPE metabase_rs_http_requests_total counter"));
+    assert!(prom.contains("metabase_rs_cache_hit_ratio "));
+    assert!(prom.contains("metabase_rs_active_sessions 2"));
+    assert!(prom.contains("metabase_rs_sandbox_denials_total 1"));
+    assert!(prom.contains("metabase_rs_auth_failures_total 2"));
+    assert!(prom.contains("metabase_rs_csv_uploads_total{status=\"ok\"} 1"));
+    assert!(prom.contains("metabase_rs_csv_uploads_total{status=\"rejected\"} 1"));
+    assert!(prom.contains("metabase_rs_xray_dashboards_total 2"));
+    assert!(prom.contains("metabase_rs_pivot_queries_total 2"));
+    assert!(prom.contains("metabase_rs_query_duration_seconds_bucket{le=\"+Inf\"}"));
+    // Ensure Prometheus never exposes passwords or tokens either
+    assert!(!prom.contains("Pass5-SuperSecret!"));
+    assert!(!prom.contains(&admin_tok));
+}

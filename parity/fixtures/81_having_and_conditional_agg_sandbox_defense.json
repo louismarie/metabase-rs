@@ -1,0 +1,4 @@
+{
+  "kind": "having_sandbox_defense",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL, cost REAL NOT NULL); INSERT INTO orders VALUES (1, 'acme', 'paid', 400.0, 120.0), (2, 'globex', 'paid', 800.0, 240.0);"
+}

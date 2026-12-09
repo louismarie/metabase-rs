@@ -1,0 +1,41 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "breakout": [["field", "tenant_id"]],
+      "aggregation": [
+        ["median", ["field", "revenue"]],
+        ["aggregation-options", ["percentile", ["field", "revenue"], 0.9], {"display-name": "p90_revenue"}],
+        ["distinct", ["field", "customer_id"]]
+      ]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY \"revenue\") AS \"median\"",
+        "PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY \"revenue\") AS \"p90_revenue\"",
+        "COUNT(DISTINCT \"customer_id\") AS \"count_distinct\""
+      ],
+      "expected_params": []
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "PERCENTILE(\"revenue\", 0.5) AS \"median\"",
+        "PERCENTILE(\"revenue\", 0.9) AS \"p90_revenue\"",
+        "COUNT(DISTINCT \"customer_id\") AS \"count_distinct\""
+      ],
+      "expected_params": []
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY `revenue`) AS `median`",
+        "PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY `revenue`) AS `p90_revenue`",
+        "COUNT(DISTINCT `customer_id`) AS `count_distinct`"
+      ],
+      "expected_params": []
+    }
+  }
+}

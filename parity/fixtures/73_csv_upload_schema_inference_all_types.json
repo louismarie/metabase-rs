@@ -1,0 +1,8 @@
+{
+  "kind": "csv_schema_inference",
+  "table_name": "analytics_events",
+  "csv": "id,amount,is_active,event_date,created_at,postal_code,mixed_num\n1,12.5,true,2025-01-15,2025-01-15 10:30:00,02138,100\n2,30,false,2025-02-20,2025-02-20T14:45:00Z,00700,42.5\n3,,true,2025-03-01,,10001,200\n",
+  "expected_table_name": "analytics_events",
+  "expected_row_count": 3,
+  "expected_types": ["integer", "float", "boolean", "date", "timestamp", "text", "float"]
+}

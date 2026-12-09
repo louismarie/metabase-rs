@@ -292,6 +292,61 @@ impl PostgresDriver {
             .map_err(|e| QueryError::Database(e.to_string()))
     }
 
+    /// Atomically create (optionally replacing) a table and insert parameterized rows inside a
+    /// single PostgreSQL transaction using binary typed parameter encoding (`PgParam`).
+    pub fn ingest_table(
+        &self,
+        drop_sql: Option<&str>,
+        create_sql: &str,
+        insert_sql: &str,
+        rows: &[Vec<SqlValue>],
+    ) -> Result<usize, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+        let mut tx = client
+            .transaction()
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        if let Some(drop_stmt) = drop_sql {
+            tx.batch_execute(drop_stmt)
+                .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        }
+        tx.batch_execute(create_sql)
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        let stmt = tx
+            .prepare(insert_sql)
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        let expected_types = stmt.params();
+
+        let mut inserted = 0usize;
+        for row in rows {
+            if row.len() != expected_types.len() {
+                return Err(QueryError::Database(format!(
+                    "row column count mismatch: expected {}, got {}",
+                    expected_types.len(),
+                    row.len()
+                )));
+            }
+            let bound: Vec<PgParam<'_>> = row
+                .iter()
+                .zip(expected_types.iter())
+                .map(|(value, target_type)| PgParam { value, target_type })
+                .collect();
+            let refs: Vec<&(dyn ToSql + Sync)> =
+                bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+            tx.execute(&stmt, &refs)
+                .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+            inserted += 1;
+        }
+
+        tx.commit()
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        Ok(inserted)
+    }
+
     pub fn ping(&self) -> Result<(), QueryError> {
         let mut client = self
             .client

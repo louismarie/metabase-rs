@@ -2809,4 +2809,578 @@ proptest! {
             prop_assert!(res.is_err());
         }
     }
+
+    #[test]
+    fn prop_csv_parser_never_panics_on_arbitrary_bytes(
+        raw in prop::collection::vec(any::<u8>(), 0..512)
+    ) {
+        let limits = metabase_rs_core::CsvUploadLimits {
+            max_bytes: 256,
+            max_rows: 32,
+            max_cols: 16,
+        };
+        let res = metabase_rs_core::parse_and_infer_csv("fuzz_table", &raw, limits);
+        if raw.len() > 256 {
+            prop_assert!(matches!(res, Err(QueryError::PayloadTooLarge(_))));
+        }
+    }
+
+    #[test]
+    fn prop_csv_identifier_sanitization_always_safe_ascii(
+        raw in "[ -~]{1,80}"
+    ) {
+        if let Ok(ident) = metabase_rs_core::sanitize_sql_identifier(&raw, "c", true) {
+            prop_assert!(!ident.is_empty());
+            prop_assert!(ident.len() <= 63);
+            let first = ident.as_bytes()[0];
+            prop_assert!(first.is_ascii_lowercase() || first == b'_');
+            prop_assert!(ident.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+        }
+    }
+
+    #[test]
+    fn prop_audit_secret_redaction_never_leaks_credentials(
+        secret_val in "[a-zA-Z0-9!@#$%^&*_-]{6,32}"
+    ) {
+        let detail = json!({
+            "email": "user@example.com",
+            "password": secret_val,
+            "session_token": secret_val,
+            "nested": {
+                "api_key": secret_val,
+                "authorization": format!("Bearer {secret_val}"),
+                "safe": "visible"
+            }
+        });
+        let sanitized = metabase_rs_core::sanitize_audit_detail(&detail);
+        let serialized = serde_json::to_string(&sanitized).expect("serialize");
+        prop_assert!(!serialized.contains(&secret_val));
+        prop_assert_eq!(&sanitized["email"], "user@example.com");
+        prop_assert_eq!(&sanitized["password"], "[REDACTED]");
+        prop_assert_eq!(&sanitized["session_token"], "[REDACTED]");
+        prop_assert_eq!(&sanitized["nested"]["api_key"], "[REDACTED]");
+        prop_assert_eq!(&sanitized["nested"]["safe"], "visible");
+    }
+
+    #[test]
+    fn prop_pivot_grouping_sets_never_panics_and_includes_detail_and_grand_total(
+        n_breakouts in 1usize..=5
+    ) {
+        let (rows, cols) = metabase_rs_core::resolve_pivot_axes(n_breakouts, &[], &[]).expect("axes");
+        let sets = metabase_rs_core::compute_pivot_grouping_sets(n_breakouts, &rows, &cols);
+        prop_assert!(sets.contains_key(&0));
+        let grand_mask = (1u64 << n_breakouts) - 1;
+        prop_assert!(sets.contains_key(&grand_mask));
+        prop_assert!(sets[&grand_mask].is_empty());
+    }
+}
+
+#[test]
+fn mbql_conditional_aggregations_count_where_sum_where_share_live_sqlite() {
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, status TEXT, revenue REAL);
+             INSERT INTO orders VALUES
+                (1, 'EU', 'paid', 400.0),
+                (2, 'EU', 'paid', 200.0),
+                (3, 'EU', 'refunded', 100.0),
+                (4, 'EU', 'paid', 300.0),
+                (5, 'US', 'paid', 500.0),
+                (6, 'US', 'refunded', 50.0);",
+        )
+        .expect("seed");
+
+    let q = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "breakout": [["field", "region"]],
+            "aggregation": [
+                ["aggregation-options", ["count-where", ["=", ["field", "status"], "paid"]], {"display-name": "paid_cnt"}],
+                ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]], {"display-name": "paid_rev"}],
+                ["aggregation-options", ["share", ["=", ["field", "status"], "paid"]], {"display-name": "paid_share"}]
+            ],
+            "order-by": [["asc", ["field", "region"]]]
+        }
+    });
+
+    let pg = compile_mbql(&q, Dialect::Postgres).expect("pg compile");
+    assert!(pg
+        .sql
+        .contains("COUNT(CASE WHEN \"status\" = $1 THEN 1 END)"));
+    assert!(pg
+        .sql
+        .contains("SUM(CASE WHEN \"status\" = $2 THEN \"revenue\" ELSE 0 END)"));
+    assert!(pg.sql.contains("NULLIF(COUNT(*), 0)"));
+    assert_eq!(pg.params.len(), 3);
+
+    let resp = engine.execute_dataset_request(&q).expect("exec");
+    assert_eq!(resp.row_count, 2);
+    assert_eq!(resp.data.rows[0][0], json!("EU"));
+    assert_eq!(resp.data.rows[0][1], json!(3));
+    assert_eq!(resp.data.rows[0][2], json!(900.0));
+    assert_eq!(resp.data.rows[0][3], json!(0.75));
+    assert_eq!(resp.data.rows[1][0], json!("US"));
+    assert_eq!(resp.data.rows[1][1], json!(1));
+    assert_eq!(resp.data.rows[1][2], json!(500.0));
+    assert_eq!(resp.data.rows[1][3], json!(0.5));
+}
+
+#[test]
+fn mbql_median_percentile_and_having_filters_live_sqlite() {
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant TEXT, status TEXT, revenue REAL);
+             INSERT INTO orders VALUES
+                (1, 'acme', 'paid', 100.0),
+                (2, 'acme', 'paid', 200.0),
+                (3, 'acme', 'paid', 400.0),
+                (4, 'acme', 'paid', 900.0),
+                (5, 'globex', 'paid', 50.0),
+                (6, 'globex', 'refunded', 10.0);",
+        )
+        .expect("seed");
+
+    let q = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "breakout": [["field", "tenant"]],
+            "aggregation": [
+                ["sum", ["field", "revenue"]],
+                ["median", ["field", "revenue"]],
+                ["percentile", ["field", "revenue"], 0.75],
+                ["count-where", ["=", ["field", "status"], "paid"]]
+            ],
+            "having": [
+                "and",
+                [">", ["aggregation", 0], 500.0],
+                [">=", ["aggregation", 3], 2]
+            ],
+            "order-by": [["desc", ["aggregation", 0]]]
+        }
+    });
+
+    let pg = compile_mbql(&q, Dialect::Postgres).expect("pg compile");
+    assert!(pg
+        .sql
+        .contains("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY \"revenue\")"));
+    assert!(pg
+        .sql
+        .contains("PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY \"revenue\")"));
+    assert!(pg.sql.contains(
+        "HAVING (SUM(\"revenue\") > $2 AND COUNT(CASE WHEN \"status\" = $3 THEN 1 END) >= $4)"
+    ));
+    assert_eq!(pg.params.len(), 4);
+
+    let resp = engine.execute_dataset_request(&q).expect("sqlite exec");
+    assert_eq!(resp.row_count, 1);
+    assert_eq!(resp.data.rows[0][0], json!("acme"));
+    assert_eq!(resp.data.rows[0][1], json!(1600.0));
+    assert_eq!(resp.data.rows[0][2], json!(300.0)); // median of [100,200,400,900] = 300.0
+    assert_eq!(resp.data.rows[0][3], json!(525.0)); // p75 of [100,200,400,900] = 400 + 0.25*(900-400) = 525.0
+    assert_eq!(resp.data.rows[0][4], json!(4));
+}
+
+#[test]
+fn mbql_having_field_sandbox_defense() {
+    let catalog = Catalog::in_memory().expect("catalog");
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT, revenue REAL, cost REAL);
+             INSERT INTO orders VALUES (1, 'acme', 400.0, 100.0);",
+        )
+        .expect("seed");
+    let db = catalog
+        .register_sqlite_database("SB Having", ":memory:")
+        .expect("db");
+    let _ = catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let grp = catalog.create_group("SB Group").expect("grp");
+    let u = catalog
+        .create_user("u@sb.local", "U", "S", "pw", false)
+        .expect("u");
+    catalog.add_user_to_group(u.id, grp.id).expect("add");
+    catalog
+        .set_user_attribute(u.id, "tenant_id", "acme")
+        .expect("attr");
+    let u = catalog.get_user(u.id).expect("u");
+    catalog
+        .set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "revenue".into()]),
+        })
+        .expect("sb");
+
+    // Trying to leak restricted `cost` column via HAVING must be Forbidden!
+    let res = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "breakout": [["field", "tenant_id"]],
+                "aggregation": [["sum", ["field", "revenue"]]],
+                "having": [">", ["sum", ["field", "cost"]], 50.0]
+            }
+        }),
+        Dialect::Sqlite,
+    );
+    assert!(matches!(res, Err(QueryError::Forbidden(_))));
+}
+
+#[test]
+fn pivot_table_2d_subtotals_grand_total_and_non_additive_metrics() {
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, channel TEXT, customer TEXT, amount REAL);
+             INSERT INTO sales VALUES
+                (1, 'EU', 'web', 'c1', 100.0),
+                (2, 'EU', 'web', 'c2', 300.0),
+                (3, 'EU', 'direct', 'c1', 500.0),
+                (4, 'US', 'web', 'c3', 200.0),
+                (5, 'US', 'direct', 'c1', 700.0);",
+        )
+        .expect("seed");
+
+    let req = json!({
+        "type": "query",
+        "pivot_rows": [0],
+        "pivot_cols": [1],
+        "query": {
+            "source-table": "sales",
+            "breakout": [["field", "region"], ["field", "channel"]],
+            "aggregation": [
+                ["sum", ["field", "amount"]],
+                ["distinct", ["field", "customer"]],
+                ["median", ["field", "amount"]]
+            ]
+        }
+    });
+
+    let (rows_ax, cols_ax, bo_cnt) =
+        metabase_rs_core::extract_pivot_axes_from_request(&req).expect("axes");
+    assert_eq!(rows_ax, vec![0]);
+    assert_eq!(cols_ax, vec![1]);
+    assert_eq!(bo_cnt, 2);
+
+    // PostgreSQL emits native GROUPING SETS
+    let pg = metabase_rs_core::compile_pivot_mbql(&req, &rows_ax, &cols_ax, Dialect::Postgres)
+        .expect("pg pivot");
+    assert!(pg.sql.contains("GROUP BY GROUPING SETS"));
+    assert!(pg.sql.contains("\"pivot-grouping\""));
+
+    // SQLite executes exact UNION ALL grouping branches
+    let sq = metabase_rs_core::compile_pivot_mbql(&req, &rows_ax, &cols_ax, Dialect::Sqlite)
+        .expect("sqlite pivot");
+    let ds = engine.execute_compiled(&sq).expect("exec pivot");
+    let pivot = metabase_rs_core::build_pivot_response(ds, rows_ax, cols_ax, bo_cnt);
+
+    // 4 detail cells + 2 row subtotals + 2 col subtotals + 1 grand total = 9 rows
+    assert_eq!(pivot.pivot.detail_row_count, 4);
+    assert_eq!(pivot.pivot.subtotal_row_count, 4);
+    assert_eq!(pivot.pivot.grouping_bitmasks, vec![0, 1, 2, 3]);
+    // Grand total: sum=1800, distinct customers=3 (NOT 2+1+1+1=5!), median of [100,200,300,500,700]=300.0!
+    let gt = pivot.pivot.grand_total.expect("grand total");
+    assert_eq!(
+        gt,
+        vec![
+            Value::Null,
+            Value::Null,
+            json!(1800.0),
+            json!(3),
+            json!(300.0),
+            json!(3)
+        ]
+    );
+}
+
+#[test]
+fn csv_upload_schema_inference_sanitization_413_caps_and_sqlite_sandbox() {
+    let csv = "\u{feff}Order ID,Tenant Name,Revenue ($),Is Paid,Order Date,Created At,Zip Code\n\
+               1,acme,250.50,true,2025-01-15,2025-01-15 10:30:00,02138\n\
+               2,globex,100,false,2025-02-20,2025-02-20T14:00:00Z,00700\n\
+               3,acme,,true,2025-03-01,,10001\n";
+
+    let parsed = metabase_rs_core::parse_and_infer_csv(
+        "2025 Sales; DROP TABLE x;--",
+        csv.as_bytes(),
+        metabase_rs_core::CsvUploadLimits::default(),
+    )
+    .expect("parse csv");
+    assert_eq!(parsed.table_name, "t_2025_sales_drop_table_x");
+    assert_eq!(parsed.rows.len(), 3);
+    assert_eq!(parsed.columns[0].name, "order_id");
+    assert_eq!(
+        parsed.columns[0].inferred_type,
+        metabase_rs_core::CsvColumnType::Integer
+    );
+    assert_eq!(parsed.columns[1].name, "tenant_name");
+    assert_eq!(
+        parsed.columns[1].inferred_type,
+        metabase_rs_core::CsvColumnType::Text
+    );
+    assert_eq!(parsed.columns[2].name, "revenue");
+    assert_eq!(
+        parsed.columns[2].inferred_type,
+        metabase_rs_core::CsvColumnType::Float
+    );
+    assert!(parsed.columns[2].nullable);
+    assert_eq!(
+        parsed.columns[3].inferred_type,
+        metabase_rs_core::CsvColumnType::Boolean
+    );
+    assert_eq!(
+        parsed.columns[4].inferred_type,
+        metabase_rs_core::CsvColumnType::Date
+    );
+    assert_eq!(
+        parsed.columns[5].inferred_type,
+        metabase_rs_core::CsvColumnType::Timestamp
+    );
+    // Leading zeros preserved as Text!
+    assert_eq!(
+        parsed.columns[6].inferred_type,
+        metabase_rs_core::CsvColumnType::Text
+    );
+
+    // Enforce 413 PayloadTooLarge on oversized rows/bytes
+    let cap_err = metabase_rs_core::parse_and_infer_csv(
+        "small",
+        csv.as_bytes(),
+        metabase_rs_core::CsvUploadLimits {
+            max_bytes: 1024,
+            max_rows: 2,
+            max_cols: 16,
+        },
+    );
+    assert!(matches!(cap_err, Err(QueryError::PayloadTooLarge(_))));
+
+    // Ingest into SQLite and immediately query via MBQL + Native SQL + sandbox
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    let summary =
+        metabase_rs_core::ingest_csv_sqlite(engine.connection(), &parsed, true).expect("ingest");
+    assert_eq!(summary.row_count, 3);
+
+    let catalog = Catalog::in_memory().expect("catalog");
+    let db = catalog
+        .register_sqlite_database("CSV DB", ":memory:")
+        .expect("db");
+    let _ = catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let grp = catalog.create_group("CSV Tenants").expect("grp");
+    let u = catalog
+        .create_user("acme@csv.local", "A", "C", "pw", false)
+        .expect("u");
+    catalog.add_user_to_group(u.id, grp.id).expect("add");
+    catalog
+        .set_user_attribute(u.id, "tenant", "acme")
+        .expect("attr");
+    let u = catalog.get_user(u.id).expect("u");
+    catalog
+        .set_table_permission(grp.id, db.id, &parsed.table_name, PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: parsed.table_name.clone(),
+            column_name: "tenant_name".into(),
+            attribute_key: "tenant".into(),
+            allowed_fields: Some(vec![
+                "order_id".into(),
+                "tenant_name".into(),
+                "revenue".into(),
+            ]),
+        })
+        .expect("sb");
+
+    let prep = catalog
+        .authorize_and_prepare_query(
+            Some(&u),
+            db.id,
+            &json!({"type": "query", "query": {"source-table": parsed.table_name, "aggregation": [["count"], ["sum", ["field", "revenue"]]]}}),
+            Dialect::Sqlite,
+        )
+        .expect("prep");
+    let resp = engine.execute_compiled(&prep.compiled).expect("exec");
+    assert_eq!(resp.data.rows, vec![vec![json!(2), json!(250.5)]]);
+}
+
+#[test]
+fn xray_auto_dashboard_generation_and_sandbox_isolation() {
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revenue REAL NOT NULL,
+                cost REAL NOT NULL,
+                order_date TEXT NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'acme', 'paid', 100.0, 20.0, '2025-01-10'),
+                (2, 'acme', 'paid', 300.0, 60.0, '2025-02-12'),
+                (3, 'acme', 'refunded', 50.0, 10.0, '2025-02-20'),
+                (4, 'globex', 'paid', 900.0, 200.0, '2025-03-01');",
+        )
+        .expect("seed");
+
+    let catalog = Catalog::in_memory().expect("catalog");
+    let db = catalog
+        .register_sqlite_database("XRay DB", ":memory:")
+        .expect("db");
+    let meta = catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let orders_tbl_id = meta
+        .tables
+        .iter()
+        .find(|t| t.name == "orders")
+        .expect("orders")
+        .id;
+
+    // 1. Admin X-Ray sees all 4 rows, KPIs, time-series, category breakdown & histogram
+    let admin = catalog
+        .ensure_admin_user("admin@xray.local", "pw")
+        .expect("admin");
+    let xray_admin = metabase_rs_core::generate_xray_dashboard(
+        &catalog,
+        &engine,
+        Some(&admin),
+        orders_tbl_id,
+        true,
+    )
+    .expect("xray admin");
+    assert!(!xray_admin.sandboxed);
+    assert!(xray_admin.dashboard_id.is_some());
+    assert_eq!(xray_admin.stats.row_count, 4);
+    assert_eq!(xray_admin.stats.measure_sum, Some(1350.0));
+    let kinds: Vec<&str> = xray_admin.cards.iter().map(|c| c.kind.as_str()).collect();
+    assert!(kinds.contains(&"kpi"));
+    assert!(kinds.contains(&"time_series"));
+    assert!(kinds.contains(&"category_breakdown"));
+    assert!(kinds.contains(&"histogram"));
+
+    // 2. Sandboxed Acme user sees ONLY Acme's 3 rows (sum=450.0) and NEVER hidden `cost`
+    let grp = catalog.create_group("XRay Tenants").expect("grp");
+    let u = catalog
+        .create_user("acme@xray.local", "A", "X", "pw", false)
+        .expect("u");
+    catalog.add_user_to_group(u.id, grp.id).expect("add");
+    catalog
+        .set_user_attribute(u.id, "tenant_id", "acme")
+        .expect("attr");
+    let u = catalog.get_user(u.id).expect("u");
+    catalog
+        .set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "id".into(),
+                "tenant_id".into(),
+                "status".into(),
+                "revenue".into(),
+                "order_date".into(),
+            ]),
+        })
+        .expect("sb");
+
+    let xray_acme = metabase_rs_core::generate_xray_dashboard(
+        &catalog,
+        &engine,
+        Some(&u),
+        orders_tbl_id,
+        false,
+    )
+    .expect("xray acme");
+    assert!(xray_acme.sandboxed);
+    assert_eq!(xray_acme.stats.row_count, 3);
+    assert_eq!(xray_acme.stats.measure_sum, Some(450.0));
+    let serialized = serde_json::to_string(&xray_acme).expect("json");
+    assert!(!serialized.contains("globex"));
+    assert!(!serialized.contains("\"cost\""));
+}
+
+#[test]
+fn audit_secret_redaction_and_prometheus_metrics_exposition() {
+    let catalog = Catalog::in_memory().expect("catalog");
+    let entry = catalog
+        .record_audit_event(
+            None,
+            "login_failed",
+            None,
+            Some("user"),
+            None,
+            &json!({
+                "email": "attacker@example.com",
+                "password": "SuperSecretPassword123!",
+                "session_token": "tok_live_999999",
+                "reason": "invalid credentials"
+            }),
+            "auth_failed",
+            2,
+        )
+        .expect("record");
+    assert_eq!(entry.detail["password"], "[REDACTED]");
+    assert_eq!(entry.detail["session_token"], "[REDACTED]");
+    let logs = catalog
+        .list_audit_logs_filtered(Some("login_failed"), Some("auth_failed"), 10)
+        .expect("list");
+    assert_eq!(logs.len(), 1);
+    let dumped = serde_json::to_string(&logs).expect("json");
+    assert!(!dumped.contains("SuperSecretPassword123!"));
+    assert!(!dumped.contains("tok_live_999999"));
+
+    let metrics = metabase_rs_core::MetricsRegistry::new();
+    metrics.record_http_request("POST", "/api/dataset", 200);
+    metrics.record_http_request("GET", "/api/dashboard/42", 200);
+    metrics.record_query_ok(false, 2_500);
+    metrics.record_query_ok(true, 180);
+    metrics.record_query_denied(500);
+    metrics.record_auth_failure();
+    metrics.record_csv_upload(true);
+    metrics.record_xray_dashboard();
+    metrics.record_pivot_query();
+
+    let cache_stats = metabase_rs_core::CacheStats {
+        entries: 5,
+        hits: 3,
+        misses: 1,
+        evictions: 0,
+        invalidations: 0,
+    };
+    let prom = metrics.render_prometheus(&cache_stats, 4);
+    assert!(prom.contains("metabase_rs_http_requests_total{method=\"GET\",route=\"/api/dashboard/:id\",status=\"200\"} 1"));
+    assert!(prom.contains("metabase_rs_cache_hit_ratio 0.750000"));
+    assert!(prom.contains("metabase_rs_active_sessions 4"));
+    assert!(prom.contains("metabase_rs_sandbox_denials_total 1"));
+    assert!(prom.contains("metabase_rs_auth_failures_total 1"));
+    assert!(prom.contains("metabase_rs_csv_uploads_total{status=\"ok\"} 1"));
+    assert!(prom.contains("metabase_rs_xray_dashboards_total 1"));
+    assert!(prom.contains("metabase_rs_pivot_queries_total 1"));
+    assert!(prom.contains("metabase_rs_query_duration_seconds_bucket{le=\"0.001\"} 2"));
+    assert!(prom.contains("metabase_rs_query_duration_seconds_count 3"));
 }

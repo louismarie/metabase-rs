@@ -1,0 +1,6 @@
+{
+  "kind": "prometheus_metrics",
+  "active_sessions": 3,
+  "cache_hits": 9,
+  "cache_misses": 1
+}

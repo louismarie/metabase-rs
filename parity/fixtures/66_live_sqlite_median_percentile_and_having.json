@@ -1,0 +1,28 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant TEXT, status TEXT, revenue REAL); INSERT INTO orders VALUES (1, 'acme', 'paid', 100.0), (2, 'acme', 'paid', 200.0), (3, 'acme', 'paid', 400.0), (4, 'acme', 'paid', 900.0), (5, 'globex', 'paid', 50.0), (6, 'globex', 'refunded', 10.0), (7, 'initech', 'paid', 600.0), (8, 'initech', 'paid', 600.0);",
+  "checks": [
+    {
+      "request": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "breakout": [["field", "tenant"]],
+          "aggregation": [
+            ["sum", ["field", "revenue"]],
+            ["median", ["field", "revenue"]],
+            ["percentile", ["field", "revenue"], 0.75]
+          ],
+          "having": [">", ["aggregation", 0], 1000.0],
+          "order-by": [["desc", ["aggregation", 0]]]
+        }
+      },
+      "expected_status": "completed",
+      "expected_row_count": 2,
+      "expected_rows": [
+        ["acme", 1600.0, 300.0, 525.0],
+        ["initech", 1200.0, 600.0, 600.0]
+      ]
+    }
+  ]
+}

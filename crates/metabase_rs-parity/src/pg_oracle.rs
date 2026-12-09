@@ -1,10 +1,12 @@
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, build_drill_through_query, compile_mbql, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, evaluate_alert, AddDashcardInput, AlertChannelType,
-    AlertConditionType, Catalog, CreateAlertInput, CreateCardInput, CreateDashboardInput, Dialect,
-    DrillThroughAction, FieldMetadata, GoalComparison, NativeParamType, ParameterMapping,
-    PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError, RecordingSink,
-    TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
+    apply_parameters_to_dataset_query, build_drill_through_query, build_pivot_response,
+    compile_mbql, dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
+    extract_pivot_axes_from_request, generate_xray_dashboard, ingest_csv_postgres,
+    parse_and_infer_csv, AddDashcardInput, AlertChannelType, AlertConditionType, CacheStats,
+    Catalog, CreateAlertInput, CreateCardInput, CreateDashboardInput, CsvUploadLimits, Dialect,
+    DrillThroughAction, FieldMetadata, GoalComparison, MetricsRegistry, NativeParamType,
+    ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError,
+    RecordingSink, TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1827,6 +1829,736 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                 return Err(format!("Group B private model rows mismatch: {:?}", ok_resp.data.rows));
             }
             Ok("Group A blocked (403) from Group B private model; Group B executed cleanly (950.0) on PG16".into())
+        },
+    ));
+
+    // PG-27: Conditional Aggregations (`count-where`, `sum-where`) on live PG16
+    results.push(run_oracle_case(
+        "pg_27_mbql_count_where_and_sum_where",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 conditional aggregations (count-where & sum-where) grouped by tenant",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [
+                        ["aggregation-options", ["count-where", ["=", ["field", "status"], "paid"]], {"display-name": "paid_cnt"}],
+                        ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]], {"display-name": "paid_rev"}],
+                        ["aggregation-options", ["count-where", ["=", ["field", "status"], "refunded"]], {"display-name": "ref_cnt"}],
+                        ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "refunded"]], {"display-name": "ref_rev"}]
+                    ],
+                    "order-by": [["asc", ["field", "tenant_id"]]]
+                }
+            });
+            let resp = driver.execute_dataset_request(&req).map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("acme"), json!(3), json!(950.0), json!(1), json!(100.0)],
+                vec![json!("globex"), json!(2), json!(950.0), json!(0), json!(0)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!("count-where/sum-where mismatch: expected {expected:?}, got {:?}", resp.data.rows));
+            }
+            Ok("count-where & sum-where exact on PG16 (acme: 3/950 + 1/100, globex: 2/950 + 0/0)".into())
+        },
+    ));
+
+    // PG-28: `share` and `distinct` aggregations on live PG16
+    results.push(run_oracle_case(
+        "pg_28_mbql_share_and_distinct",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 share (NULLIF-safe ratio) and COUNT(DISTINCT) aggregations",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [
+                        ["share", ["=", ["field", "status"], "paid"]],
+                        ["distinct", ["field", "customer_id"]]
+                    ],
+                    "order-by": [["asc", ["field", "tenant_id"]]]
+                }
+            });
+            let resp = driver
+                .execute_dataset_request(&req)
+                .map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("acme"), json!(0.75), json!(2)],
+                vec![json!("globex"), json!(1.0), json!(2)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!(
+                    "share/distinct mismatch: expected {expected:?}, got {:?}",
+                    resp.data.rows
+                ));
+            }
+            Ok("share (acme=0.75, globex=1.0) & distinct customer_id (2, 2) exact on PG16".into())
+        },
+    ));
+
+    // PG-29: `median` and `percentile` (`PERCENTILE_CONT`) on live PG16
+    results.push(run_oracle_case(
+        "pg_29_mbql_median_and_percentile_cont",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 native PERCENTILE_CONT(0.5) median and PERCENTILE_CONT(0.75) percentile",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [
+                        ["median", ["field", "revenue"]],
+                        ["percentile", ["field", "revenue"], 0.75]
+                    ],
+                    "order-by": [["asc", ["field", "tenant_id"]]]
+                }
+            });
+            let resp = driver.execute_dataset_request(&req).map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("acme"), json!(275.0), json!(325.0)],
+                vec![json!("globex"), json!(475.0), json!(637.5)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!("median/percentile PG16 mismatch: expected {expected:?}, got {:?}", resp.data.rows));
+            }
+            Ok("PERCENTILE_CONT exact on PG16 (acme: med=275, p75=325; globex: med=475, p75=637.5)".into())
+        },
+    ));
+
+    // PG-30: Post-aggregation `HAVING` filter with compound conditional metrics on live PG16
+    results.push(run_oracle_case(
+        "pg_30_mbql_having_post_agg_filter",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 post-aggregation HAVING filter (SUM(revenue) > 400 AND count-where >= 1)",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "customer_id"]],
+                    "aggregation": [
+                        ["sum", ["field", "revenue"]],
+                        ["count-where", ["=", ["field", "status"], "paid"]]
+                    ],
+                    "having": [
+                        "and",
+                        [">", ["aggregation", 0], 400.0],
+                        [">=", ["aggregation", 1], 1]
+                    ],
+                    "order-by": [["desc", ["aggregation", 0]]]
+                }
+            });
+            let resp = driver.execute_dataset_request(&req).map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!(3), json!(800.0), json!(1)],
+                vec![json!(1), json!(650.0), json!(2)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!("HAVING PG16 mismatch: expected {expected:?}, got {:?}", resp.data.rows));
+            }
+            Ok("HAVING filtered exact high-value customers (cust #3=800, cust #1=650) on PG16".into())
+        },
+    ));
+
+    // PG-31: Multi-join chains (4-table chain + RIGHT JOIN + FULL OUTER JOIN) on live PG16
+    results.push(run_oracle_case(
+        "pg_31_mbql_multi_join_left_right_full_chain",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 4-table multi-join chain (customers->orders->order_items->products) + RIGHT/FULL joins",
+        || {
+            let chain = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "joins": [
+                        {
+                            "strategy": "inner-join",
+                            "source-table": "orders",
+                            "alias": "o",
+                            "condition": ["=", ["field", "id"], ["field", "customer_id", {"join-alias": "o"}]]
+                        },
+                        {
+                            "strategy": "inner-join",
+                            "source-table": "order_items",
+                            "alias": "oi",
+                            "condition": ["=", ["field", "id", {"join-alias": "o"}], ["field", "order_id", {"join-alias": "oi"}]]
+                        },
+                        {
+                            "strategy": "inner-join",
+                            "source-table": "products",
+                            "alias": "p",
+                            "condition": ["=", ["field", "product_id", {"join-alias": "oi"}], ["field", "id", {"join-alias": "p"}]]
+                        }
+                    ],
+                    "filter": ["=", ["field", "status", {"join-alias": "o"}], "paid"],
+                    "breakout": [["field", "country"]],
+                    "aggregation": [["sum", ["field", "line_total", {"join-alias": "oi"}]]],
+                    "order-by": [["desc", ["aggregation", 0]]]
+                }
+            });
+            let r_chain = driver.execute_dataset_request(&chain).map_err(|e| e.to_string())?;
+            let exp_chain = vec![
+                vec![json!("DE"), json!(800.0)],
+                vec![json!("FR"), json!(650.0)],
+                vec![json!("US"), json!(300.0)],
+                vec![json!("UK"), json!(150.0)],
+            ];
+            if r_chain.data.rows != exp_chain {
+                return Err(format!("4-table chain mismatch: expected {exp_chain:?}, got {:?}", r_chain.data.rows));
+            }
+
+            // RIGHT JOIN: refunded orders RIGHT JOIN customers -> preserves all 4 customers (3 with NULL order)
+            let r_right = driver
+                .execute_dataset_request(&json!({
+                    "type": "query",
+                    "query": {
+                        "source-query": {
+                            "source-table": "orders",
+                            "filter": ["=", ["field", "status"], "refunded"]
+                        },
+                        "joins": [{
+                            "strategy": "right-join",
+                            "source-table": "customers",
+                            "alias": "c",
+                            "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+                        }],
+                        "fields": [["field", "id", {"join-alias": "c"}], ["field", "revenue"]],
+                        "order-by": [["asc", ["field", "id", {"join-alias": "c"}]]]
+                    }
+                }))
+                .map_err(|e| e.to_string())?;
+            if r_right.row_count != 4 || r_right.data.rows[1] != vec![json!(2), json!(100.0)] || r_right.data.rows[0] != vec![json!(1), Value::Null] {
+                return Err(format!("RIGHT JOIN PG16 mismatch: {:?}", r_right.data.rows));
+            }
+
+            // FULL OUTER JOIN between high-rev orders (>= 400) and enterprise customers
+            let r_full = driver
+                .execute_dataset_request(&json!({
+                    "type": "query",
+                    "query": {
+                        "source-query": {
+                            "source-table": "orders",
+                            "filter": [">=", ["field", "revenue"], 400.0]
+                        },
+                        "joins": [{
+                            "strategy": "full-join",
+                            "source-table": "customers",
+                            "alias": "c",
+                            "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+                        }],
+                        "aggregation": [["count"]]
+                    }
+                }))
+                .map_err(|e| e.to_string())?;
+            if r_full.data.rows != vec![vec![json!(4)]] {
+                return Err(format!("FULL OUTER JOIN PG16 mismatch: {:?}", r_full.data.rows));
+            }
+            Ok("4-table chain (DE=800, FR=650, US=300, UK=150) + RIGHT JOIN (4) + FULL OUTER JOIN (4) exact on PG16".into())
+        },
+    ));
+
+    // PG-32: 3-stage CTE pipeline combining conditional aggregations, HAVING, and LAG/cum-sum on live PG16
+    results.push(run_oracle_case(
+        "pg_32_mbql_three_stage_pipeline_conditional_having",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 3-stage CTE pipeline (sum-where + HAVING -> LAG/cum-sum -> non-null filter)",
+        || {
+            let req = json!({
+                "type": "query",
+                "stages": [
+                    {
+                        "source-table": "orders",
+                        "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                        "aggregation": [
+                            ["aggregation-options", ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]], {"display-name": "paid_rev"}]
+                        ],
+                        "having": [">=", ["aggregation", 0], 400.0]
+                    },
+                    {
+                        "breakout": [["field", "order_date"]],
+                        "aggregation": [
+                            ["aggregation-options", ["sum", ["field", "paid_rev"]], {"display-name": "monthly_rev"}],
+                            ["aggregation-options", ["offset", ["sum", ["field", "paid_rev"]], -1], {"display-name": "prev_rev"}],
+                            ["aggregation-options", ["cum-sum", ["field", "paid_rev"]], {"display-name": "running_rev"}]
+                        ]
+                    },
+                    {
+                        "fields": [["field", "order_date"], ["field", "monthly_rev"], ["field", "prev_rev"], ["field", "running_rev"]],
+                        "filter": ["not-null", ["field", "prev_rev"]],
+                        "order-by": [["asc", ["field", "order_date"]]]
+                    }
+                ]
+            });
+            let resp = driver.execute_dataset_request(&req).map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("2025-02-01T00:00:00Z"), json!(550.0), json!(400.0), json!(950.0)],
+                vec![json!("2025-03-01T00:00:00Z"), json!(950.0), json!(550.0), json!(1900.0)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!("3-stage pipeline PG16 mismatch: expected {expected:?}, got {:?}", resp.data.rows));
+            }
+            Ok("3-stage CTE pipeline exact on PG16 (Feb: 550/prev 400/cum 950, Mar: 950/prev 550/cum 1900)".into())
+        },
+    ));
+
+    // PG-33: Server-Side 2D Pivot Table via native PG16 `GROUP BY GROUPING SETS`
+    results.push(run_oracle_case(
+        "pg_33_pivot_table_2d_grouping_sets",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Server-Side Pivot Table (GROUP BY GROUPING SETS + pivot-grouping bitmask)",
+        || {
+            let req = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "pivot_rows": [0],
+                "pivot_cols": [1],
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"], ["field", "status"]],
+                    "aggregation": [["sum", ["field", "revenue"]], ["count"]]
+                }
+            });
+            let (rows_ax, cols_ax, bo_cnt) =
+                extract_pivot_axes_from_request(&req).map_err(|e| e.to_string())?;
+            let prep = catalog
+                .authorize_and_prepare_pivot_query(Some(&admin), pg_db.id, &req, &rows_ax, &cols_ax, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            if !prep.compiled.sql.contains("GROUP BY GROUPING SETS") {
+                return Err(format!("expected PG GROUPING SETS, got: {}", prep.compiled.sql));
+            }
+            let ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            let pivot = build_pivot_response(ds, rows_ax, cols_ax, bo_cnt);
+            if pivot.pivot.grouping_bitmasks != vec![0, 1, 2, 3]
+                || pivot.pivot.grand_total != Some(vec![Value::Null, Value::Null, json!(2000.0), json!(6), json!(3)])
+                || pivot.pivot.detail_row_count != 3
+                || pivot.pivot.subtotal_row_count != 4
+            {
+                return Err(format!("PG16 pivot mismatch: {:?}", pivot.pivot));
+            }
+            Ok("PG16 GROUPING SETS pivot exact: 3 detail, 4 subtotals, grand total 2000.0 (6 orders)".into())
+        },
+    ));
+
+    // PG-34: PG16 Pivot Table with Non-Additive `distinct` and `median`
+    results.push(run_oracle_case(
+        "pg_34_pivot_table_non_additive_distinct_median",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Pivot Table with non-additive COUNT(DISTINCT) & PERCENTILE_CONT(0.5) median",
+        || {
+            let req = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "pivot_rows": [0],
+                "pivot_cols": [1],
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"], ["field", "status"]],
+                    "aggregation": [
+                        ["distinct", ["field", "customer_id"]],
+                        ["median", ["field", "revenue"]]
+                    ]
+                }
+            });
+            let (rows_ax, cols_ax, bo_cnt) =
+                extract_pivot_axes_from_request(&req).map_err(|e| e.to_string())?;
+            let prep = catalog
+                .authorize_and_prepare_pivot_query(Some(&admin), pg_db.id, &req, &rows_ax, &cols_ax, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            let pivot = build_pivot_response(ds, rows_ax, cols_ax, bo_cnt);
+            // Distinct customers across all 6 orders = 4 (NOT 2+1+2=5); overall median([100,150,250,300,400,800]) = 275.0
+            let expected_gt = Some(vec![Value::Null, Value::Null, json!(4), json!(275.0), json!(3)]);
+            if pivot.pivot.grand_total != expected_gt {
+                return Err(format!("PG16 non-additive pivot mismatch: expected {expected_gt:?}, got {:?}", pivot.pivot.grand_total));
+            }
+            Ok("PG16 non-additive pivot exact: grand total distinct=4 & median=275.0".into())
+        },
+    ));
+
+    // PG-35: PG16 Pivot Table with Tenant Row & Field Sandboxing
+    results.push(run_oracle_case(
+        "pg_35_pivot_table_tenant_sandbox_isolation",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Pivot Table enforcing row-level tenant isolation & blocking hidden fields",
+        || {
+            let grp = catalog.create_group("PG35 Pivot Tenants").map_err(|e| e.to_string())?;
+            let ua = catalog.create_user("acme35@pgoracle.local", "A", "35", "pw", false).map_err(|e| e.to_string())?;
+            let ub = catalog.create_user("globex35@pgoracle.local", "G", "35", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ua.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ub.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(ua.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(ub.id, "tenant_id", "globex").map_err(|e| e.to_string())?;
+            let ua = catalog.get_user(ua.id).map_err(|e| e.to_string())?;
+            let ub = catalog.get_user(ub.id).map_err(|e| e.to_string())?;
+            catalog.set_table_permission(grp.id, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: pg_db.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            let req = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "pivot_rows": [0],
+                "pivot_cols": [],
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "status"]],
+                    "aggregation": [["sum", ["field", "revenue"]], ["count"]]
+                }
+            });
+            let pa = catalog.authorize_and_prepare_pivot_query(Some(&ua), pg_db.id, &req, &[0], &[], Dialect::Postgres).map_err(|e| e.to_string())?;
+            let pb = catalog.authorize_and_prepare_pivot_query(Some(&ub), pg_db.id, &req, &[0], &[], Dialect::Postgres).map_err(|e| e.to_string())?;
+            let piva = build_pivot_response(driver.execute_compiled(&pa.compiled).map_err(|e| e.to_string())?, vec![0], vec![], 1);
+            let pivb = build_pivot_response(driver.execute_compiled(&pb.compiled).map_err(|e| e.to_string())?, vec![0], vec![], 1);
+            if piva.pivot.grand_total != Some(vec![Value::Null, json!(1050.0), json!(4), json!(1)])
+                || pivb.pivot.grand_total != Some(vec![Value::Null, json!(950.0), json!(2), json!(1)])
+            {
+                return Err(format!("PG16 sandboxed pivot mismatch: acme={:?}, globex={:?}", piva.pivot.grand_total, pivb.pivot.grand_total));
+            }
+
+            // Hidden `cost` column blocked in pivot
+            let blocked = catalog.authorize_and_prepare_pivot_query(
+                Some(&ua),
+                pg_db.id,
+                &json!({"database": pg_db.id, "type": "query", "query": {"source-table": "orders", "breakout": [["field", "status"]], "aggregation": [["sum", ["field", "cost"]]]}}),
+                &[0],
+                &[],
+                Dialect::Postgres,
+            );
+            if !matches!(blocked, Err(QueryError::Forbidden(_))) {
+                return Err("PG16 pivot allowed restricted 'cost' column!".into());
+            }
+            Ok("PG16 Pivot isolated Acme (1050/4) & Globex (950/2) and blocked hidden 'cost' (403)".into())
+        },
+    ));
+
+    // PG-36: Live PG16 CSV Auto-Ingestion with Deterministic Schema Inference & Introspection
+    results.push(run_oracle_case(
+        "pg_36_csv_auto_ingestion_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 CSV auto-ingestion inferring BIGINT/DOUBLE/BOOLEAN/DATE/TIMESTAMP/TEXT + schema sync",
+        || {
+            let csv = "deal_id,tenant_id,region,amount,is_closed,close_date,updated_at,zip_code,secret_margin\n\
+                       1,acme,EU,450.50,true,2025-01-15,2025-01-15 10:00:00,02138,120.0\n\
+                       2,acme,US,200,false,2025-02-10,2025-02-10T14:30:00Z,00700,40.0\n\
+                       3,globex,DE,900.25,true,2025-03-05,2025-03-05 09:15:00,10115,300.0\n";
+            let parsed = parse_and_infer_csv("csv_deals_live", csv.as_bytes(), CsvUploadLimits::default())
+                .map_err(|e| e.to_string())?;
+            let summary = ingest_csv_postgres(&driver, &parsed, true).map_err(|e| e.to_string())?;
+            if summary.row_count != 3 {
+                return Err(format!("expected 3 ingested rows, got {}", summary.row_count));
+            }
+            let synced = catalog.sync_postgres_driver(pg_db.id, &driver).map_err(|e| e.to_string())?;
+            let tbl = synced
+                .tables
+                .iter()
+                .find(|t| t.name == "csv_deals_live")
+                .ok_or("csv_deals_live not found in PG16 introspection")?;
+            let types: Vec<(&str, &str)> = tbl
+                .fields
+                .iter()
+                .map(|f| (f.name.as_str(), f.base_type.as_str()))
+                .collect();
+            let expected_types = vec![
+                ("deal_id", "type/Integer"),
+                ("tenant_id", "type/Text"),
+                ("region", "type/Text"),
+                ("amount", "type/Float"),
+                ("is_closed", "type/Boolean"),
+                ("close_date", "type/Date"),
+                ("updated_at", "type/DateTime"),
+                ("zip_code", "type/Text"),
+                ("secret_margin", "type/Float"),
+            ];
+            if types != expected_types {
+                return Err(format!("PG16 CSV introspected types mismatch: expected {expected_types:?}, got {types:?}"));
+            }
+            Ok("CSV ingested atomically into PG16 (3 rows) with exact Integer/Float/Boolean/Date/DateTime/Text types".into())
+        },
+    ));
+
+    // PG-37: Query CSV-Ingested PG16 Table via MBQL + Native SQL + Row/Field Sandboxing
+    results.push(run_oracle_case(
+        "pg_37_csv_ingested_mbql_native_and_sandbox",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 querying CSV-ingested table via MBQL, Native SQL & row/field sandboxing",
+        || {
+            let grp = catalog.create_group("PG37 CSV Tenants").map_err(|e| e.to_string())?;
+            let u = catalog.create_user("acme37@pgoracle.local", "A", "37", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            let u = catalog.get_user(u.id).map_err(|e| e.to_string())?;
+            catalog.set_table_permission(grp.id, pg_db.id, "csv_deals_live", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_native_permission(grp.id, pg_db.id, PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: pg_db.id,
+                table_name: "csv_deals_live".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["deal_id".into(), "tenant_id".into(), "region".into(), "amount".into(), "is_closed".into(), "close_date".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            // MBQL conditional agg on CSV table under Acme sandbox
+            let p_mbql = catalog.authorize_and_prepare_query(
+                Some(&u),
+                pg_db.id,
+                &json!({
+                    "database": pg_db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "csv_deals_live",
+                        "aggregation": [
+                            ["count"],
+                            ["sum-where", ["field", "amount"], ["=", ["field", "is_closed"], true]]
+                        ]
+                    }
+                }),
+                Dialect::Postgres,
+            ).map_err(|e| e.to_string())?;
+            let r_mbql = driver.execute_compiled(&p_mbql.compiled).map_err(|e| e.to_string())?;
+            if r_mbql.data.rows != vec![vec![json!(2), json!(450.5)]] {
+                return Err(format!("PG16 CSV MBQL sandbox mismatch: {:?}", r_mbql.data.rows));
+            }
+
+            // Native SQL on CSV table under Acme sandbox
+            let p_nat = catalog.authorize_and_prepare_query(
+                Some(&u),
+                pg_db.id,
+                &json!({"database": pg_db.id, "type": "native", "native": {"query": "SELECT deal_id, tenant_id, amount FROM csv_deals_live ORDER BY deal_id"}}),
+                Dialect::Postgres,
+            ).map_err(|e| e.to_string())?;
+            let r_nat = driver.execute_compiled(&p_nat.compiled).map_err(|e| e.to_string())?;
+            if r_nat.row_count != 2 {
+                return Err(format!("PG16 CSV Native SQL sandbox leaked rows: {}", r_nat.row_count));
+            }
+
+            // Field sandbox blocks `secret_margin`
+            let denied = catalog.authorize_and_prepare_query(
+                Some(&u),
+                pg_db.id,
+                &json!({"database": pg_db.id, "type": "query", "query": {"source-table": "csv_deals_live", "fields": [["field", "secret_margin"]]}}),
+                Dialect::Postgres,
+            );
+            if !matches!(denied, Err(QueryError::Forbidden(_))) {
+                return Err("PG16 CSV secret_margin not blocked by sandbox!".into());
+            }
+            Ok("PG16 CSV table queried via MBQL (2/450.5) & Native SQL (2 rows) with secret_margin blocked".into())
+        },
+    ));
+
+    // PG-38: Adversarial CSV Headers/SQLi Values & 413 PayloadTooLarge Caps on live PG16
+    results.push(run_oracle_case(
+        "pg_38_csv_ingestion_sqli_identifiers_and_413_caps",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 adversarial CSV identifier/value sanitization + PayloadTooLarge (413) caps",
+        || {
+            let adv_csv = "\"id; DROP TABLE orders;--\",\"note\"\n1,\"'); DROP TABLE orders; --\"\n";
+            let parsed = parse_and_infer_csv(
+                "2025; DROP TABLE orders;--",
+                adv_csv.as_bytes(),
+                CsvUploadLimits::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            let summary = ingest_csv_postgres(&driver, &parsed, true).map_err(|e| e.to_string())?;
+            if summary.table_name != "t_2025_drop_table_orders" || summary.row_count != 1 {
+                return Err(format!("unexpected sanitized CSV ingestion: {summary:?}"));
+            }
+            // Oversized CSV rejected with PayloadTooLarge
+            let cap_err = parse_and_infer_csv(
+                "capped",
+                adv_csv.as_bytes(),
+                CsvUploadLimits { max_bytes: 16, max_rows: 10, max_cols: 10 },
+            );
+            if !matches!(cap_err, Err(QueryError::PayloadTooLarge(_))) {
+                return Err("expected PayloadTooLarge for oversized CSV".into());
+            }
+            // Verify original orders table is 100% intact (6 rows)
+            let intact = driver
+                .execute_mbql(&json!({"query": {"source-table": "orders", "aggregation": [["count"]]}}))
+                .map_err(|e| e.to_string())?;
+            if intact.data.rows != vec![vec![json!(6)]] {
+                return Err("orders table compromised by adversarial CSV!".into());
+            }
+            Ok("Adversarial CSV sanitized to t_2025_drop_table_orders, 413 enforced, orders intact (6 rows)".into())
+        },
+    ));
+
+    // PG-39: Live PG16 Automatic X-Ray Dashboard Generator
+    results.push(run_oracle_case(
+        "pg_39_xray_auto_dashboard_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 X-Ray auto-dashboard (KPIs, monthly trend, top-N category, 2-stage CTE histogram)",
+        || {
+            let orders_tbl_id = meta
+                .tables
+                .iter()
+                .find(|t| t.name == "orders")
+                .ok_or("missing orders")?
+                .id;
+            let xray = generate_xray_dashboard(&catalog, &driver, Some(&admin), orders_tbl_id, true)
+                .map_err(|e| e.to_string())?;
+            if xray.stats.row_count != 6
+                || xray.stats.measure_sum != Some(2000.0)
+                || xray.stats.measure_median != Some(275.0)
+                || xray.dashboard_id.is_none()
+            {
+                return Err(format!("PG16 X-Ray stats mismatch: {:?}", xray.stats));
+            }
+            for kind in ["kpi", "time_series", "category_breakdown", "histogram"] {
+                if !xray.cards.iter().any(|c| c.kind == kind) {
+                    return Err(format!("PG16 X-Ray missing card kind '{kind}'"));
+                }
+            }
+            Ok(format!(
+                "PG16 X-Ray generated {} live cards (rows=6, sum=2000, med=275) + saved dashboard #{}",
+                xray.cards.len(),
+                xray.dashboard_id.unwrap_or(0)
+            ))
+        },
+    ));
+
+    // PG-40: Live PG16 X-Ray Auto-Dashboard with Tenant Row + Field Sandboxing
+    results.push(run_oracle_case(
+        "pg_40_xray_auto_dashboard_sandboxed_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 X-Ray auto-dashboard enforcing Acme row + field sandboxing (zero cost/globex leak)",
+        || {
+            let orders_tbl_id = meta
+                .tables
+                .iter()
+                .find(|t| t.name == "orders")
+                .ok_or("missing orders")?
+                .id;
+            let grp = catalog.create_group("PG40 XRay Tenants").map_err(|e| e.to_string())?;
+            let u = catalog.create_user("acme40@pgoracle.local", "A", "40", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            let u = catalog.get_user(u.id).map_err(|e| e.to_string())?;
+            catalog.set_table_permission(grp.id, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: pg_db.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into(), "order_date".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            let xray = generate_xray_dashboard(&catalog, &driver, Some(&u), orders_tbl_id, false)
+                .map_err(|e| e.to_string())?;
+            let serialized = serde_json::to_string(&xray).map_err(|e| e.to_string())?;
+            if !xray.sandboxed || xray.stats.row_count != 4 || xray.stats.measure_sum != Some(1050.0) {
+                return Err(format!("PG16 sandboxed X-Ray stats mismatch: {:?}", xray.stats));
+            }
+            if serialized.contains("globex") || serialized.contains("\"cost\"") {
+                return Err("PG16 sandboxed X-Ray leaked globex or hidden cost column!".into());
+            }
+            Ok(format!(
+                "PG16 sandboxed X-Ray generated {} Acme-only cards (rows=4, sum=1050.0, zero cost/globex leak)",
+                xray.cards.len()
+            ))
+        },
+    ));
+
+    // PG-41: Live PG16 Enterprise Audit Trail & Secret Redaction
+    results.push(run_oracle_case(
+        "pg_41_audit_log_redaction_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 persistent audit trail (HIT/MISS, sandbox denial, auth failure) with secret redaction",
+        || {
+            let sess = catalog
+                .authenticate("admin@pgoracle.local", "oracle-pass", 3600)
+                .map_err(|e| e.to_string())?;
+            catalog.record_audit_event(
+                Some(admin.id),
+                "dataset_query",
+                Some(pg_db.id),
+                Some("database"),
+                Some(&pg_db.id.to_string()),
+                &json!({"cache": "MISS", "engine": "postgres", "password": "oracle-pass", "session_token": sess.id}),
+                "ok",
+                4,
+            ).map_err(|e| e.to_string())?;
+            catalog.record_audit_event(
+                None,
+                "login_failed",
+                None,
+                Some("user"),
+                None,
+                &json!({"email": "evil@pgoracle.local", "password": "BadPassword999!", "token": sess.id}),
+                "auth_failed",
+                1,
+            ).map_err(|e| e.to_string())?;
+
+            let logs = catalog.list_audit_logs_filtered(None, None, 50).map_err(|e| e.to_string())?;
+            let dumped = serde_json::to_string(&logs).map_err(|e| e.to_string())?;
+            if dumped.contains("oracle-pass") || dumped.contains("BadPassword999!") || dumped.contains(&sess.id) {
+                return Err("plaintext password or session token leaked in PG16 audit trail!".into());
+            }
+            if !dumped.contains("\"[REDACTED]\"") {
+                return Err("expected [REDACTED] markers in sanitized audit trail".into());
+            }
+            Ok(format!("{} audit entries persisted with 100% password/token redaction", logs.len()))
+        },
+    ));
+
+    // PG-42: Live PG16 Prometheus Metrics Exposition Pipeline
+    results.push(run_oracle_case(
+        "pg_42_prometheus_metrics_live_postgres_pipeline",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Prometheus /metrics exposition across real queries, cache hit ratio, sessions & latency buckets",
+        || {
+            let reg = MetricsRegistry::new();
+            let t0 = Instant::now();
+            let _ = driver
+                .execute_mbql(&json!({"query": {"source-table": "orders", "aggregation": [["count"]]}}))
+                .map_err(|e| e.to_string())?;
+            let miss_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(1000);
+            reg.record_http_request("POST", "/api/dataset", 200);
+            reg.record_query_ok(false, miss_us);
+            reg.record_http_request("POST", "/api/dataset", 200);
+            reg.record_query_ok(true, 120);
+            reg.record_query_denied(250);
+            reg.record_csv_upload(true);
+            reg.record_xray_dashboard();
+            reg.record_pivot_query();
+
+            let active_sessions = catalog.count_active_sessions().map_err(|e| e.to_string())?;
+            let cache_stats = CacheStats {
+                entries: 2,
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                invalidations: 0,
+            };
+            let prom = reg.render_prometheus(&cache_stats, active_sessions);
+            for expected in [
+                "metabase_rs_http_requests_total{method=\"POST\",route=\"/api/dataset\",status=\"200\"} 2",
+                "metabase_rs_cache_hit_ratio 0.500000",
+                &format!("metabase_rs_active_sessions {active_sessions}"),
+                "metabase_rs_sandbox_denials_total 1",
+                "metabase_rs_csv_uploads_total{status=\"ok\"} 1",
+                "metabase_rs_xray_dashboards_total 1",
+                "metabase_rs_pivot_queries_total 1",
+                "metabase_rs_query_duration_seconds_count 3",
+            ] {
+                if !prom.contains(expected) {
+                    return Err(format!("PG16 Prometheus output missing `{expected}`"));
+                }
+            }
+            Ok(format!(
+                "PG16 Prometheus exposition verified (active_sessions={active_sessions}, miss={miss_us}us, hit_ratio=0.5)"
+            ))
         },
     ));
 
