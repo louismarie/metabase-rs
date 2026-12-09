@@ -1,0 +1,7 @@
+{
+  "kind": "sandbox_mbql",
+  "setup_sql": "CREATE TABLE customers (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL); CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, customer_id INTEGER NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL); INSERT INTO customers VALUES (1, 'acme', 'Acme HQ'), (2, 'globex', 'Globex Labs'); INSERT INTO orders VALUES (10, 'acme', 1, 'paid', 150.0), (11, 'acme', 1, 'paid', 250.0), (12, 'globex', 2, 'paid', 900.0);",
+  "expected_acme_rows": [[2, 400.0]],
+  "expected_globex_rows": [[1, 900.0]],
+  "expected_admin_rows": [[3, 1300.0]]
+}

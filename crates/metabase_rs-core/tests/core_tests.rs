@@ -1,10 +1,16 @@
 use metabase_rs_core::{
-    analyze_native_sql, apply_drill_through, apply_parameters_to_dataset_query,
-    compile_dataset_request, compile_mbql, compile_mbql_to_postgres, compile_native_sql,
-    compile_native_template, dataset_to_csv, dataset_to_json, dataset_to_xlsx, excel_col_letter,
-    extract_mbql_tables, hash_password, resolve_mbql_ids, verify_password, AddDashcardInput,
-    Catalog, CreateCardInput, CreateDashboardInput, Dialect, NativeParamType, ParameterMapping,
-    PermissionLevel, QueryCache, QueryError, SqlValue, SqliteEngine, TemplateTag,
+    analyze_native_sql, apply_drill_through, apply_mbql_sandboxes,
+    apply_parameters_to_dataset_query, compile_dataset_request, compile_mbql,
+    compile_mbql_to_postgres, compile_native_sql, compile_native_template, dataset_to_csv,
+    dataset_to_json, dataset_to_xlsx, decode_pg_date, decode_pg_numeric,
+    decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date, encode_pg_numeric,
+    encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert, excel_col_letter,
+    extract_mbql_tables, hash_password, pg_type_name_to_base_type, resolve_mbql_ids,
+    verify_password, wrap_native_sql_with_sandboxes, ActiveSandbox, AddDashcardInput,
+    AlertChannelType, AlertConditionType, Catalog, CreateAlertInput, CreateCardInput,
+    CreateDashboardInput, Dialect, GoalComparison, HttpWebhookSink, NativeParamType,
+    ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError, RecordingSink,
+    SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -1349,6 +1355,7 @@ fn catalog_introspection_auth_rbac_cards_and_dashboards() {
                 }),
                 display: "scalar".into(),
                 visualization_settings: json!({}),
+                is_model: false,
             },
             Some(admin.id),
         )
@@ -1592,4 +1599,290 @@ proptest! {
         prop_assert!(xlsx.starts_with(b"PK\x03\x04"));
         prop_assert!(xlsx.len() > 200);
     }
+
+    #[test]
+    fn prop_pg_numeric_codec_roundtrips_integers(n in -1_000_000_000i64..=1_000_000_000i64) {
+        let enc = encode_pg_numeric(&n.to_string()).expect("encode");
+        let dec = decode_pg_numeric(&enc).expect("decode");
+        prop_assert_eq!(dec, json!(n));
+    }
+
+    #[test]
+    fn prop_pg_numeric_codec_never_panics_on_garbage(raw in prop::collection::vec(any::<u8>(), 0..64)) {
+        let _ = decode_pg_numeric(&raw);
+    }
+
+    #[test]
+    fn prop_pg_date_codec_roundtrips_range(days in -20_000i32..=20_000i32) {
+        let iso = decode_pg_date(days);
+        let back = encode_pg_date(&iso).expect("roundtrip");
+        prop_assert_eq!(back, days);
+    }
+
+    #[test]
+    fn prop_pg_timestamp_codec_roundtrips_seconds(secs in -1_000_000_000i64..=1_000_000_000i64) {
+        let micros = secs * 1_000_000;
+        let iso = decode_pg_timestamp_micros(micros);
+        let back = encode_pg_timestamp_micros(&iso).expect("roundtrip");
+        prop_assert_eq!(back, micros);
+    }
+
+    #[test]
+    fn prop_pg_uri_parser_never_panics(uri in ".*") {
+        let _ = PostgresConfig::from_uri(&uri);
+    }
+
+    #[test]
+    fn prop_sandbox_native_sql_never_interpolates_attribute(attr in "['\";a-zA-Z0-9_ -]{1,40}") {
+        let base = compile_native_sql(
+            "SELECT id, tenant_id FROM orders WHERE status = {{s}}",
+            &BTreeMap::from([("s".into(), json!("paid"))]),
+            &BTreeMap::new(),
+            Dialect::Postgres,
+        ).expect("base");
+        let sentinel = format!("TENANT_SENTINEL_{attr}");
+        let sb = vec![ActiveSandbox {
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_value: SqlValue::Text(sentinel.clone()),
+            allowed_fields: None,
+        }];
+        let wrapped = wrap_native_sql_with_sandboxes(&base, &sb);
+        prop_assert!(!wrapped.sql.contains("TENANT_SENTINEL_"));
+        prop_assert!(wrapped.sql.contains("WHERE \"tenant_id\" = $2"));
+        prop_assert_eq!(wrapped.params.last(), Some(&SqlValue::Text(sentinel)));
+    }
+}
+
+#[test]
+fn postgres_config_uri_details_and_type_mappings() {
+    let cfg =
+        PostgresConfig::from_uri("postgres://bi_user:p@ss@127.0.0.1:5439/prod_bi?sslmode=disable")
+            .expect("parse uri");
+    assert_eq!(cfg.host, "127.0.0.1");
+    assert_eq!(cfg.port, 5439);
+    assert_eq!(cfg.dbname, "prod_bi");
+    assert_eq!(cfg.user, "bi_user");
+    assert_eq!(cfg.password, "p@ss");
+    assert_eq!(cfg.sslmode.as_deref(), Some("disable"));
+
+    let rt = PostgresConfig::from_details(&cfg.to_details_json()).expect("from details");
+    assert_eq!(rt, cfg);
+
+    assert_eq!(pg_type_name_to_base_type("int4"), "type/Integer");
+    assert_eq!(pg_type_name_to_base_type("numeric"), "type/Decimal");
+    assert_eq!(pg_type_name_to_base_type("uuid"), "type/UUID");
+    assert_eq!(pg_type_name_to_base_type("bool"), "type/Boolean");
+    assert_eq!(pg_type_name_to_base_type("timestamptz"), "type/DateTime");
+    assert_eq!(pg_type_name_to_base_type("text"), "type/Text");
+
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let raw = encode_pg_uuid(uuid).expect("encode uuid");
+    assert_eq!(decode_pg_uuid(&raw).expect("decode uuid"), uuid);
+}
+
+#[test]
+fn sandboxing_mbql_joins_and_field_level_enforcement() {
+    let mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "joins": [{
+                "strategy": "inner-join",
+                "source-table": "customers",
+                "alias": "c",
+                "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+            }],
+            "fields": [["field", "id"], ["field", "name", {"join-alias": "c"}]]
+        }
+    });
+    let sb = vec![
+        ActiveSandbox {
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_value: SqlValue::Text("acme".into()),
+            allowed_fields: Some(vec!["id".into(), "customer_id".into(), "tenant_id".into()]),
+        },
+        ActiveSandbox {
+            table_name: "customers".into(),
+            column_name: "tenant_id".into(),
+            attribute_value: SqlValue::Text("acme".into()),
+            allowed_fields: Some(vec!["id".into(), "name".into(), "tenant_id".into()]),
+        },
+    ];
+    let injected = apply_mbql_sandboxes(&mbql, &sb).expect("sandbox");
+    let compiled = compile_mbql(&injected, Dialect::Postgres).expect("compile");
+    assert!(compiled.sql.contains("\"orders\".\"tenant_id\" = $1"));
+    assert!(compiled.sql.contains("\"c\".\"tenant_id\" = $2"));
+    assert_eq!(
+        compiled.params,
+        vec![SqlValue::Text("acme".into()), SqlValue::Text("acme".into())]
+    );
+
+    // Accessing hidden field on joined table fails closed
+    let bad_mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "joins": [{
+                "strategy": "inner-join",
+                "source-table": "customers",
+                "alias": "c",
+                "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+            }],
+            "fields": [["field", "id"], ["field", "ssn", {"join-alias": "c"}]]
+        }
+    });
+    assert!(matches!(
+        apply_mbql_sandboxes(&bad_mbql, &sb),
+        Err(QueryError::Forbidden(_))
+    ));
+}
+
+#[test]
+fn alert_evaluator_delivers_live_http_webhook_and_recording_sink() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let engine = SqliteEngine::in_memory().expect("mem");
+    engine
+        .execute_batch(
+            "CREATE TABLE alerts_t (id INTEGER, v REAL); INSERT INTO alerts_t VALUES (1, 250.0);",
+        )
+        .expect("seed");
+    let resp = engine
+        .execute_mbql(&json!({"query": {"source-table": "alerts_t", "aggregation": [["sum", ["field", "v"]]]}}))
+        .expect("exec");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+        let mut req = String::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read header");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                req.push_str(&line);
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            req.push_str(&line);
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).expect("read body");
+            req.push_str(&String::from_utf8_lossy(&body));
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("write");
+        req
+    });
+
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("Test", ":memory:")
+        .expect("db");
+    let card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Revenue Spike".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({"type": "query", "query": {"source-table": "alerts_t"}}),
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+    let alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Webhook Alert".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(200.0),
+                goal_comparison: GoalComparison::Above,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: format!("http://127.0.0.1:{port}/hook"),
+                enabled: true,
+            },
+            None,
+        )
+        .expect("alert");
+
+    let http_sink = HttpWebhookSink::default();
+    let eval = evaluate_alert(&alert, &card.name, &resp, &http_sink).expect("eval");
+    assert!(eval.triggered && eval.delivered);
+    let received = handle.join().expect("join");
+    assert!(received.starts_with("POST /hook HTTP/1.1"));
+    assert!(received.contains("\"alert_name\":\"Webhook Alert\""));
+
+    let rec = RecordingSink::new();
+    let ev2 = evaluate_alert(&alert, &card.name, &resp, &rec).expect("rec eval");
+    assert!(ev2.triggered);
+    assert_eq!(rec.recorded().len(), 1);
+}
+
+#[test]
+fn saved_model_cycle_detection_and_audit_log() {
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("M", ":memory:")
+        .expect("db");
+    let c1 = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Cyclic".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({"type": "query", "query": {"source-table": "card__1"}}),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            None,
+        )
+        .expect("card");
+    let res = catalog.resolve_model_references(&json!({
+        "type": "query",
+        "query": {"source-table": format!("card__{}", c1.id)}
+    }));
+    assert!(matches!(res, Err(QueryError::InvalidMbql(_))));
+
+    let _ = catalog
+        .record_audit_event(
+            None,
+            "test_action",
+            Some(db.id),
+            None,
+            None,
+            &json!({"ok": true}),
+            "ok",
+            5,
+        )
+        .expect("audit");
+    let logs = catalog.list_audit_logs(10).expect("list");
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].action, "test_action");
+    let _ = TableSandboxPolicy {
+        group_id: 1,
+        database_id: db.id,
+        table_name: "t".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: None,
+    };
 }

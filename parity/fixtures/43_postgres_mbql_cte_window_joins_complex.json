@@ -1,0 +1,52 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "stages": [
+      {
+        "source-table": "orders",
+        "joins": [
+          {
+            "strategy": "inner-join",
+            "source-table": "customers",
+            "alias": "c",
+            "condition": ["=", ["field", "customer_id"], ["field", "id", { "join-alias": "c" }]]
+          }
+        ],
+        "expressions": {
+          "segment": [
+            "case",
+            [[[">=", ["field", "revenue"], 500], "enterprise"]],
+            { "default": "smb" }
+          ],
+          "safe_region": ["coalesce", ["field", "region", { "join-alias": "c" }], "unknown"]
+        },
+        "fields": [
+          ["field", "created_at", { "temporal-unit": "month" }],
+          ["expression", "segment"],
+          ["expression", "safe_region"],
+          ["field", "revenue"]
+        ],
+        "filter": ["=", ["field", "status"], "paid"]
+      },
+      {
+        "breakout": [["field", "created_at"]],
+        "aggregation": [
+          ["sum", ["field", "revenue"]],
+          ["cum-sum", ["field", "revenue"]]
+        ],
+        "order-by": [["asc", ["field", "created_at"]]]
+      }
+    ]
+  },
+  "expected_sql_contains": [
+    "WITH \"stage_0\" AS (",
+    "INNER JOIN \"customers\" AS \"c\" ON \"orders\".\"customer_id\" = \"c\".\"id\"",
+    "CASE WHEN \"orders\".\"revenue\" >= $1 THEN $2 ELSE $3 END AS \"segment\"",
+    "COALESCE(\"c\".\"region\", $4) AS \"safe_region\"",
+    "WHERE \"orders\".\"status\" = $5",
+    "SUM(SUM(\"revenue\")) OVER (ORDER BY \"created_at\" ROWS UNBOUNDED PRECEDING) AS \"cum_sum\""
+  ],
+  "expected_params": [500, "enterprise", "smb", "unknown", "paid"]
+}

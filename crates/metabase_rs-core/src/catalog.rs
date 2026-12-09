@@ -1,8 +1,19 @@
+use crate::alerts::{
+    AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput, GoalComparison,
+};
 use crate::dialect::Dialect;
-use crate::engine::compile_dataset_request;
+use crate::engine::{
+    compile_dataset_request, introspect_sqlite_connection, IntrospectedTable, QueryDriver,
+};
 use crate::error::QueryError;
 use crate::mbql::{apply_drill_through, extract_mbql_tables, resolve_mbql_ids};
+use crate::postgres_driver::{PostgresConfig, PostgresDriver};
+use crate::sandbox::{
+    apply_mbql_sandboxes, parse_attribute_sql_value, sandbox_cache_fingerprint,
+    wrap_native_sql_with_sandboxes, ActiveSandbox, TableSandboxPolicy,
+};
 use crate::security::{analyze_native_sql, generate_session_token, hash_password, verify_password};
+use crate::types::CompiledSql;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -164,6 +175,8 @@ pub struct CardRecord {
     pub dataset_query: Value,
     pub display: String,
     pub visualization_settings: Value,
+    #[serde(default)]
+    pub is_model: bool,
     pub creator_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -183,6 +196,31 @@ pub struct CreateCardInput {
     pub display: String,
     #[serde(default = "default_empty_obj")]
     pub visualization_settings: Value,
+    #[serde(default)]
+    pub is_model: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub action: String,
+    pub database_id: Option<i64>,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub detail: Value,
+    pub status: String,
+    pub duration_ms: i64,
+    pub created_at: i64,
+}
+
+/// Fully authorized, ID/model-resolved, sandbox-injected, and compiled query ready for execution.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    pub resolved_query: Value,
+    pub compiled: CompiledSql,
+    pub sandboxes: Vec<ActiveSandbox>,
+    pub cache_key: String,
 }
 
 fn default_display() -> String {
@@ -386,6 +424,7 @@ impl Catalog {
                     dataset_query_json TEXT NOT NULL,
                     display TEXT NOT NULL DEFAULT 'table',
                     visualization_settings_json TEXT NOT NULL DEFAULT '{}',
+                    is_model INTEGER NOT NULL DEFAULT 0,
                     creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
@@ -414,13 +453,65 @@ impl Catalog {
                     visualization_settings_json TEXT NOT NULL DEFAULT '{}'
                 );
 
+                CREATE TABLE IF NOT EXISTS user_attributes (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    attr_key TEXT NOT NULL,
+                    attr_value TEXT NOT NULL,
+                    PRIMARY KEY (user_id, attr_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS table_sandboxes (
+                    group_id INTEGER NOT NULL REFERENCES permission_groups(id) ON DELETE CASCADE,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    table_name TEXT NOT NULL,
+                    column_name TEXT NOT NULL,
+                    attribute_key TEXT NOT NULL,
+                    allowed_fields_json TEXT,
+                    PRIMARY KEY (group_id, database_id, table_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                    condition_type TEXT NOT NULL DEFAULT 'rows',
+                    goal_value REAL,
+                    goal_comparison TEXT NOT NULL DEFAULT 'above_or_equal',
+                    channel_type TEXT NOT NULL DEFAULT 'webhook',
+                    channel_target TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    last_triggered_at INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    action TEXT NOT NULL,
+                    database_id INTEGER,
+                    target_type TEXT,
+                    target_id TEXT,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (1, 'All Users');
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (2, 'Administrators');
 
                 COMMIT;
                 "#,
             )
-            .map_err(|e| QueryError::Database(e.to_string()))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        // Forward-compatible migration for existing metadata catalogs created before `is_model`.
+        let _ = self.conn.execute(
+            "ALTER TABLE cards ADD COLUMN is_model INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -467,6 +558,57 @@ impl Catalog {
                 "INSERT INTO databases (name, engine, details_json, path, created_at, updated_at)
                  VALUES (?1, 'sqlite', ?2, ?3, ?4, ?5)",
                 params![trimmed, details_json, path, now, now],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_database(id)
+    }
+
+    /// Register (or update) a PostgreSQL analytics database in the metadata catalog.
+    pub fn register_postgres_database(
+        &self,
+        name: &str,
+        config: &PostgresConfig,
+    ) -> Result<DatabaseRecord, QueryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "database name cannot be empty".to_string(),
+            ));
+        }
+        let now = now_unix_secs();
+        let details = config.to_details_json();
+        let details_json = serde_json::to_string(&details)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let display_path = format!(
+            "postgres://{}@{}:{}/{}",
+            config.user, config.host, config.port, config.dbname
+        );
+
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM databases WHERE name = ?1",
+                params![trimmed],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            self.conn
+                .execute(
+                    "UPDATE databases SET engine = 'postgres', path = ?1, details_json = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![display_path, details_json, now, existing_id],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return self.get_database(existing_id);
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO databases (name, engine, details_json, path, created_at, updated_at)
+                 VALUES (?1, 'postgres', ?2, ?3, ?4, ?5)",
+                params![trimmed, details_json, display_path, now, now],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         let id = self.conn.last_insert_rowid();
@@ -528,12 +670,24 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Auto-introspect an attached SQLite database file on disk into the metadata catalog.
+    /// Auto-introspect an attached SQLite or PostgreSQL database into the metadata catalog.
     pub fn sync_database_schema(&self, db_id: i64) -> Result<DatabaseMetadata, QueryError> {
         let db = self.get_database(db_id)?;
-        let target_conn =
-            Connection::open(&db.path).map_err(|e| QueryError::Database(e.to_string()))?;
-        self.sync_sqlite_connection(db_id, &target_conn)
+        match db.engine.to_ascii_lowercase().as_str() {
+            "sqlite" | "sqlite3" => {
+                let target_conn =
+                    Connection::open(&db.path).map_err(|e| QueryError::Database(e.to_string()))?;
+                self.sync_sqlite_connection(db_id, &target_conn)
+            }
+            "postgres" | "postgresql" => {
+                let pg_cfg = PostgresConfig::from_details(&db.details)?;
+                let driver = PostgresDriver::connect_config(&pg_cfg)?;
+                self.sync_postgres_driver(db_id, &driver)
+            }
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported database engine for schema sync: {other}"
+            ))),
+        }
     }
 
     /// Auto-introspect an open SQLite `Connection` (file or in-memory) into the catalog.
@@ -542,29 +696,44 @@ impl Catalog {
         db_id: i64,
         target_conn: &Connection,
     ) -> Result<DatabaseMetadata, QueryError> {
+        let tables = introspect_sqlite_connection(target_conn)?;
+        self.sync_introspected_tables(db_id, &tables)
+    }
+
+    /// Auto-introspect an active `PostgresDriver` via `information_schema` + `pg_catalog`.
+    pub fn sync_postgres_driver(
+        &self,
+        db_id: i64,
+        driver: &PostgresDriver,
+    ) -> Result<DatabaseMetadata, QueryError> {
+        let tables = driver.introspect_tables()?;
+        self.sync_introspected_tables(db_id, &tables)
+    }
+
+    /// Auto-introspect any `QueryDriver` (SQLite or PostgreSQL) into the catalog.
+    pub fn sync_driver_schema(
+        &self,
+        db_id: i64,
+        driver: &dyn QueryDriver,
+    ) -> Result<DatabaseMetadata, QueryError> {
+        let tables = driver.introspect_tables()?;
+        self.sync_introspected_tables(db_id, &tables)
+    }
+
+    /// Persist driver-agnostic `IntrospectedTable` metadata into the catalog, resolving PK/FK
+    /// relationships and Metabase semantic types (`type/PK`, `type/FK`, `type/Currency`, etc.).
+    pub fn sync_introspected_tables(
+        &self,
+        db_id: i64,
+        discovered: &[IntrospectedTable],
+    ) -> Result<DatabaseMetadata, QueryError> {
         let _ = self.get_database(db_id)?;
 
-        // 1. Discover all user tables and views in deterministic name order.
-        let mut tbl_stmt = target_conn
-            .prepare(
-                "SELECT name FROM sqlite_master
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
-                 ORDER BY name ASC",
-            )
-            .map_err(|e| QueryError::Database(e.to_string()))?;
-        let table_names_iter = tbl_stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| QueryError::Database(e.to_string()))?;
-        let mut discovered_tables = Vec::new();
-        for t in table_names_iter {
-            discovered_tables.push(t.map_err(|e| QueryError::Database(e.to_string()))?);
-        }
-        let table_name_set: BTreeSet<String> = discovered_tables
+        let table_name_set: BTreeSet<String> = discovered
             .iter()
-            .map(|t| t.to_ascii_lowercase())
+            .map(|t| t.name.to_ascii_lowercase())
             .collect();
 
-        // Track (table_name, col_name) -> field_id and deferred FK links.
         let mut field_lookup: BTreeMap<(String, String), i64> = BTreeMap::new();
         let mut fk_links: Vec<(i64, String, String)> = Vec::new();
 
@@ -573,24 +742,20 @@ impl Catalog {
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
         let sync_res: Result<(), QueryError> = (|| {
-            for table_name in &discovered_tables {
-                let quoted_table = Dialect::Sqlite.quote_ident(table_name);
-                let row_count: i64 = target_conn
-                    .query_row(&format!("SELECT COUNT(*) FROM {quoted_table}"), [], |r| {
-                        r.get(0)
-                    })
-                    .unwrap_or(0);
-                let display_name = title_case_ident(table_name);
+            for tbl in discovered {
+                let schema_name = tbl.schema.as_deref().unwrap_or("main");
+                let display_name = title_case_ident(&tbl.name);
 
                 self.conn
                     .execute(
                         "INSERT INTO tables (db_id, schema_name, name, display_name, active, row_count)
-                         VALUES (?1, 'main', ?2, ?3, 1, ?4)
+                         VALUES (?1, ?2, ?3, ?4, 1, ?5)
                          ON CONFLICT(db_id, name) DO UPDATE SET
+                            schema_name = excluded.schema_name,
                             display_name = excluded.display_name,
                             active = 1,
                             row_count = excluded.row_count",
-                        params![db_id, table_name, display_name, row_count],
+                        params![db_id, schema_name, tbl.name, display_name, tbl.row_count],
                     )
                     .map_err(|e| QueryError::Database(e.to_string()))?;
 
@@ -598,66 +763,28 @@ impl Catalog {
                     .conn
                     .query_row(
                         "SELECT id FROM tables WHERE db_id = ?1 AND name = ?2",
-                        params![db_id, table_name],
+                        params![db_id, tbl.name],
                         |r| r.get(0),
                     )
                     .map_err(|e| QueryError::Database(e.to_string()))?;
 
-                // Collect explicit foreign keys via PRAGMA foreign_key_list.
-                let mut explicit_fks: BTreeMap<String, (String, String)> = BTreeMap::new();
-                if let Ok(mut fk_stmt) =
-                    target_conn.prepare(&format!("PRAGMA foreign_key_list({quoted_table})"))
-                {
-                    if let Ok(rows) = fk_stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(4)?,
-                        ))
-                    }) {
-                        for item in rows.flatten() {
-                            let (from_col, ref_table, ref_col) = item;
-                            explicit_fks.insert(from_col, (ref_table, ref_col));
-                        }
-                    }
-                }
+                for col in &tbl.columns {
+                    let col_display = title_case_ident(&col.name);
+                    let fk_target = col
+                        .fk_target
+                        .clone()
+                        .or_else(|| infer_implicit_fk(&col.name, &table_name_set));
 
-                // Introspect columns via PRAGMA table_info.
-                let mut col_stmt = target_conn
-                    .prepare(&format!("PRAGMA table_info({quoted_table})"))
-                    .map_err(|e| QueryError::Database(e.to_string()))?;
-                let col_rows = col_stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(5)?,
-                        ))
-                    })
-                    .map_err(|e| QueryError::Database(e.to_string()))?;
-
-                for col_res in col_rows {
-                    let (position, col_name, decl_type, pk_flag) =
-                        col_res.map_err(|e| QueryError::Database(e.to_string()))?;
-                    let base_type = sqlite_decl_to_base_type(&decl_type);
-                    let col_display = title_case_ident(&col_name);
-                    let is_pk = pk_flag > 0;
-                    let fk_target = explicit_fks
-                        .get(&col_name)
-                        .cloned()
-                        .or_else(|| infer_implicit_fk(&col_name, &table_name_set));
-
-                    let sample_stats = if base_type == "type/Text" {
-                        sample_text_column(target_conn, &quoted_table, &col_name)
+                    let sample_stats = if col.base_type == "type/Text" {
+                        compute_text_sample_stats(&col.sample_values)
                     } else {
                         TextSampleStats::default()
                     };
 
                     let semantic_type = infer_semantic_type(
-                        &col_name,
-                        base_type,
-                        is_pk,
+                        &col.name,
+                        &col.base_type,
+                        col.is_pk,
                         fk_target.is_some(),
                         &sample_stats,
                     );
@@ -676,13 +803,13 @@ impl Catalog {
                                 position = excluded.position",
                             params![
                                 table_id,
-                                col_name,
+                                col.name,
                                 col_display,
-                                decl_type,
-                                base_type,
-                                base_type,
+                                col.database_type,
+                                col.base_type,
+                                col.base_type,
                                 semantic_type,
-                                position
+                                col.position
                             ],
                         )
                         .map_err(|e| QueryError::Database(e.to_string()))?;
@@ -691,16 +818,13 @@ impl Catalog {
                         .conn
                         .query_row(
                             "SELECT id FROM fields WHERE table_id = ?1 AND name = ?2",
-                            params![table_id, col_name],
+                            params![table_id, col.name],
                             |r| r.get(0),
                         )
                         .map_err(|e| QueryError::Database(e.to_string()))?;
 
                     field_lookup.insert(
-                        (
-                            table_name.to_ascii_lowercase(),
-                            col_name.to_ascii_lowercase(),
-                        ),
+                        (tbl.name.to_ascii_lowercase(), col.name.to_ascii_lowercase()),
                         field_id,
                     );
                     if let Some((ref_tbl, ref_col)) = fk_target {
@@ -1437,8 +1561,8 @@ impl Catalog {
         self.conn
             .execute(
                 "INSERT INTO cards
-                    (name, description, collection_id, database_id, dataset_query_json, display, visualization_settings_json, creator_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    (name, description, collection_id, database_id, dataset_query_json, display, visualization_settings_json, is_model, creator_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     name,
                     input.description,
@@ -1447,6 +1571,7 @@ impl Catalog {
                     dq_json,
                     input.display,
                     viz_json,
+                    if input.is_model { 1i64 } else { 0i64 },
                     creator_id,
                     now,
                     now
@@ -1461,7 +1586,7 @@ impl Catalog {
         self.conn
             .query_row(
                 "SELECT id, name, description, collection_id, database_id, dataset_query_json,
-                        display, visualization_settings_json, creator_id, created_at, updated_at
+                        display, visualization_settings_json, is_model, creator_id, created_at, updated_at
                  FROM cards WHERE id = ?1",
                 params![id],
                 |r| {
@@ -1477,15 +1602,31 @@ impl Catalog {
                         display: r.get(6)?,
                         visualization_settings: serde_json::from_str(&viz_str)
                             .unwrap_or_else(|_| json!({})),
-                        creator_id: r.get(8)?,
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
+                        is_model: r.get::<_, i64>(8)? != 0,
+                        creator_id: r.get(9)?,
+                        created_at: r.get(10)?,
+                        updated_at: r.get(11)?,
                     })
                 },
             )
             .optional()
             .map_err(|e| QueryError::Database(e.to_string()))?
             .ok_or_else(|| QueryError::NotFound(format!("card {id} not found")))
+    }
+
+    pub fn list_models(&self) -> Result<Vec<CardRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM cards WHERE is_model = 1 ORDER BY id ASC")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(self.get_card(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+        }
+        Ok(out)
     }
 
     pub fn list_cards(&self, collection_id: Option<i64>) -> Result<Vec<CardRecord>, QueryError> {
@@ -1687,6 +1828,648 @@ impl Catalog {
             visualization_settings: input.visualization_settings.clone(),
         })
     }
+
+    // -------------------------------------------------------------------------
+    // User Attributes & Field/Row-Level Sandboxing
+    // -------------------------------------------------------------------------
+
+    pub fn set_user_attribute(
+        &self,
+        user_id: i64,
+        key: &str,
+        value: &str,
+    ) -> Result<(), QueryError> {
+        let norm_key = key.trim();
+        if norm_key.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "user attribute key cannot be empty".to_string(),
+            ));
+        }
+        let _ = self.get_user(user_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO user_attributes (user_id, attr_key, attr_value)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id, attr_key) DO UPDATE SET attr_value = excluded.attr_value",
+                params![user_id, norm_key, value],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_user_attributes(
+        &self,
+        user_id: i64,
+    ) -> Result<BTreeMap<String, String>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT attr_key, attr_value FROM user_attributes
+                 WHERE user_id = ?1 ORDER BY attr_key ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (k, v) = r.map_err(|e| QueryError::Database(e.to_string()))?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn set_table_sandbox(&self, policy: &TableSandboxPolicy) -> Result<(), QueryError> {
+        let norm_table = policy.table_name.trim().to_ascii_lowercase();
+        let col_name = policy.column_name.trim();
+        let attr_key = policy.attribute_key.trim();
+        if norm_table.is_empty() || col_name.is_empty() || attr_key.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "table_name, column_name, and attribute_key are required for sandbox policy"
+                    .to_string(),
+            ));
+        }
+        let allowed_json = match &policy.allowed_fields {
+            Some(fields) => Some(
+                serde_json::to_string(fields)
+                    .map_err(|e| QueryError::Serialization(e.to_string()))?,
+            ),
+            None => None,
+        };
+        self.conn
+            .execute(
+                "INSERT INTO table_sandboxes
+                    (group_id, database_id, table_name, column_name, attribute_key, allowed_fields_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(group_id, database_id, table_name) DO UPDATE SET
+                    column_name = excluded.column_name,
+                    attribute_key = excluded.attribute_key,
+                    allowed_fields_json = excluded.allowed_fields_json",
+                params![
+                    policy.group_id,
+                    policy.database_id,
+                    norm_table,
+                    col_name,
+                    attr_key,
+                    allowed_json
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_table_sandboxes(
+        &self,
+        database_id: Option<i64>,
+    ) -> Result<Vec<TableSandboxPolicy>, QueryError> {
+        let mut out = Vec::new();
+        let mut stmt = if database_id.is_some() {
+            self.conn
+                .prepare(
+                    "SELECT group_id, database_id, table_name, column_name, attribute_key, allowed_fields_json
+                     FROM table_sandboxes WHERE database_id = ?1
+                     ORDER BY group_id ASC, table_name ASC",
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?
+        } else {
+            self.conn
+                .prepare(
+                    "SELECT group_id, database_id, table_name, column_name, attribute_key, allowed_fields_json
+                     FROM table_sandboxes
+                     ORDER BY database_id ASC, group_id ASC, table_name ASC",
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?
+        };
+
+        let parse_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TableSandboxPolicy> {
+            let allowed_str: Option<String> = r.get(5)?;
+            let allowed_fields = allowed_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
+            Ok(TableSandboxPolicy {
+                group_id: r.get(0)?,
+                database_id: r.get(1)?,
+                table_name: r.get(2)?,
+                column_name: r.get(3)?,
+                attribute_key: r.get(4)?,
+                allowed_fields,
+            })
+        };
+
+        if let Some(db_id) = database_id {
+            let rows = stmt
+                .query_map(params![db_id], parse_row)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+            }
+        } else {
+            let rows = stmt
+                .query_map([], parse_row)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve all active row/field-level sandbox predicates for `user` on `database_id` covering
+    /// any of `referenced_tables`. Fails closed (`QueryError::Forbidden`) if a sandbox policy
+    /// applies to the user but the required user attribute is missing.
+    pub fn active_sandboxes_for_user(
+        &self,
+        user: &UserRecord,
+        database_id: i64,
+        referenced_tables: &BTreeSet<String>,
+    ) -> Result<Vec<ActiveSandbox>, QueryError> {
+        if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
+            return Ok(Vec::new());
+        }
+        if user.group_ids.is_empty() || referenced_tables.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let all_policies = self.list_table_sandboxes(Some(database_id))?;
+        let user_groups: BTreeSet<i64> = user.group_ids.iter().copied().collect();
+        let ref_lower: BTreeSet<String> = referenced_tables
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        let matching: Vec<&TableSandboxPolicy> = all_policies
+            .iter()
+            .filter(|p| {
+                user_groups.contains(&p.group_id)
+                    && (p.table_name == "*" || ref_lower.contains(&p.table_name))
+            })
+            .collect();
+
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let attrs = self.get_user_attributes(user.id)?;
+        let mut active = Vec::new();
+        for policy in matching {
+            let Some(raw_val) = attrs.get(&policy.attribute_key) else {
+                return Err(QueryError::Forbidden(format!(
+                    "user '{}' missing required sandbox attribute '{}'",
+                    user.email, policy.attribute_key
+                )));
+            };
+            let sql_val = parse_attribute_sql_value(raw_val);
+            if policy.table_name == "*" {
+                for tbl in &ref_lower {
+                    active.push(ActiveSandbox {
+                        table_name: tbl.clone(),
+                        column_name: policy.column_name.clone(),
+                        attribute_value: sql_val.clone(),
+                        allowed_fields: policy.allowed_fields.clone(),
+                    });
+                }
+            } else {
+                active.push(ActiveSandbox {
+                    table_name: policy.table_name.clone(),
+                    column_name: policy.column_name.clone(),
+                    attribute_value: sql_val,
+                    allowed_fields: policy.allowed_fields.clone(),
+                });
+            }
+        }
+        Ok(active)
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved Model Reference Expansion (`source-table: "card__<id>"`)
+    // -------------------------------------------------------------------------
+
+    /// Expand any Metabase Saved Model / Question references (`"source-table": "card__<id>"`)
+    /// into nested `"source-query"` blocks recursively with cycle detection.
+    pub fn resolve_model_references(&self, query: &Value) -> Result<Value, QueryError> {
+        let mut visiting = BTreeSet::new();
+        self.resolve_model_refs_inner(query, &mut visiting, 0)
+    }
+
+    fn resolve_model_refs_inner(
+        &self,
+        node: &Value,
+        visiting: &mut BTreeSet<i64>,
+        depth: usize,
+    ) -> Result<Value, QueryError> {
+        if depth >= 12 {
+            return Err(QueryError::InvalidMbql(
+                "maximum saved model nesting depth exceeded".to_string(),
+            ));
+        }
+        match node {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if k == "source-table" {
+                        if let Some(s) = v.as_str() {
+                            if let Some(id_str) = s.strip_prefix("card__") {
+                                if let Ok(card_id) = id_str.parse::<i64>() {
+                                    if !visiting.insert(card_id) {
+                                        return Err(QueryError::InvalidMbql(format!(
+                                            "cyclic saved model reference 'card__{card_id}'"
+                                        )));
+                                    }
+                                    let card = self.get_card(card_id)?;
+                                    let inner_q = card
+                                        .dataset_query
+                                        .get("query")
+                                        .cloned()
+                                        .unwrap_or_else(|| card.dataset_query.clone());
+                                    let expanded = self.resolve_model_refs_inner(
+                                        &inner_q,
+                                        visiting,
+                                        depth + 1,
+                                    )?;
+                                    visiting.remove(&card_id);
+                                    out.insert("source-query".to_string(), expanded);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    out.insert(
+                        k.clone(),
+                        self.resolve_model_refs_inner(v, visiting, depth + 1)?,
+                    );
+                }
+                Ok(Value::Object(out))
+            }
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(self.resolve_model_refs_inner(item, visiting, depth + 1)?);
+                }
+                Ok(Value::Array(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Full authorization + model expansion + ID resolution + row/field sandboxing + compilation
+    /// pipeline for executing a query against `database_id` in `dialect`.
+    pub fn authorize_and_prepare_query(
+        &self,
+        user: Option<&UserRecord>,
+        database_id: i64,
+        query_req: &Value,
+        dialect: Dialect,
+    ) -> Result<PreparedQuery, QueryError> {
+        let expanded = self.resolve_model_references(query_req)?;
+        let (table_ids, field_ids) = self.id_maps_for_database(database_id)?;
+        let resolved = resolve_mbql_ids(&expanded, &table_ids, &field_ids);
+
+        let obj = resolved.as_object().ok_or_else(|| {
+            QueryError::InvalidMbql("dataset query payload must be a JSON object".into())
+        })?;
+        let is_native = obj.get("type").and_then(Value::as_str) == Some("native")
+            || obj.contains_key("native")
+            || obj.contains_key("native_sql");
+
+        if is_native {
+            let compiled_base = compile_dataset_request(&resolved, dialect)?;
+            let analysis = analyze_native_sql(&compiled_base.sql);
+
+            if analysis.has_multiple_statements {
+                return Err(QueryError::Forbidden(
+                    "multiple SQL statements are not allowed".to_string(),
+                ));
+            }
+
+            let sandboxes = if let Some(u) = user {
+                if !u.is_superuser && !u.group_ids.contains(&ADMIN_GROUP_ID) {
+                    let native_perm =
+                        self.effective_table_permission(u, database_id, NATIVE_PERMISSION_TARGET)?;
+                    if native_perm == PermissionLevel::Deny {
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' does not have native SQL permission on database {database_id}",
+                            u.email
+                        )));
+                    }
+                    if analysis.is_write_or_ddl && native_perm != PermissionLevel::Write {
+                        return Err(QueryError::Forbidden(
+                            "write/DDL SQL statements require write permission".to_string(),
+                        ));
+                    }
+                    let required = if analysis.is_write_or_ddl {
+                        PermissionLevel::Write
+                    } else {
+                        PermissionLevel::Read
+                    };
+                    for tbl in &analysis.tables {
+                        let perm = self.effective_table_permission(u, database_id, tbl)?;
+                        if perm < required {
+                            return Err(QueryError::Forbidden(format!(
+                                "user '{}' denied {} access to table '{tbl}'",
+                                u.email,
+                                required.as_str()
+                            )));
+                        }
+                    }
+                    self.active_sandboxes_for_user(u, database_id, &analysis.tables)?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let compiled = wrap_native_sql_with_sandboxes(&compiled_base, &sandboxes);
+            let fp = sandbox_cache_fingerprint(&sandboxes);
+            let cache_key = format!(
+                "db:{database_id}|{dialect}|{}{fp}",
+                serde_json::to_string(&resolved).unwrap_or_default()
+            );
+            Ok(PreparedQuery {
+                resolved_query: resolved,
+                compiled,
+                sandboxes,
+                cache_key,
+            })
+        } else {
+            let tables = extract_mbql_tables(&resolved);
+            let sandboxes = if let Some(u) = user {
+                if !u.is_superuser && !u.group_ids.contains(&ADMIN_GROUP_ID) {
+                    if tables.is_empty() {
+                        return Err(QueryError::Forbidden(
+                            "MBQL query does not reference an authorized table".to_string(),
+                        ));
+                    }
+                    for tbl in &tables {
+                        let perm = self.effective_table_permission(u, database_id, tbl)?;
+                        if perm < PermissionLevel::Read {
+                            return Err(QueryError::Forbidden(format!(
+                                "user '{}' denied read access to table '{tbl}'",
+                                u.email
+                            )));
+                        }
+                    }
+                    self.active_sandboxes_for_user(u, database_id, &tables)?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let sandboxed_query = apply_mbql_sandboxes(&resolved, &sandboxes)?;
+            let compiled = compile_dataset_request(&sandboxed_query, dialect)?;
+            let fp = sandbox_cache_fingerprint(&sandboxes);
+            let cache_key = format!(
+                "db:{database_id}|{dialect}|{}{fp}",
+                serde_json::to_string(&sandboxed_query).unwrap_or_default()
+            );
+            Ok(PreparedQuery {
+                resolved_query: sandboxed_query,
+                compiled,
+                sandboxes,
+                cache_key,
+            })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Alerts / Pulses
+    // -------------------------------------------------------------------------
+
+    pub fn create_alert(
+        &self,
+        input: &CreateAlertInput,
+        creator_id: Option<i64>,
+    ) -> Result<AlertRecord, QueryError> {
+        let name = input.name.trim();
+        let target = input.channel_target.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "alert name cannot be empty".to_string(),
+            ));
+        }
+        if target.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "alert channel_target cannot be empty".to_string(),
+            ));
+        }
+        if input.condition == AlertConditionType::Goal && input.goal_value.is_none() {
+            return Err(QueryError::InvalidMbql(
+                "goal alert requires 'goal_value'".to_string(),
+            ));
+        }
+        let _ = self.get_card(input.card_id)?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO alerts
+                    (name, card_id, condition_type, goal_value, goal_comparison, channel_type, channel_target, enabled, creator_id, created_at, last_triggered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+                params![
+                    name,
+                    input.card_id,
+                    input.condition.as_str(),
+                    input.goal_value,
+                    input.goal_comparison.as_str(),
+                    input.channel_type.as_str(),
+                    target,
+                    if input.enabled { 1i64 } else { 0i64 },
+                    creator_id,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_alert(id)
+    }
+
+    pub fn get_alert(&self, id: i64) -> Result<AlertRecord, QueryError> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT id, name, card_id, condition_type, goal_value, goal_comparison,
+                        channel_type, channel_target, enabled, creator_id, created_at, last_triggered_at
+                 FROM alerts WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<f64>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<i64>>(11)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let Some((
+            id,
+            name,
+            card_id,
+            cond_str,
+            goal_value,
+            cmp_str,
+            chan_str,
+            channel_target,
+            enabled,
+            creator_id,
+            created_at,
+            last_triggered_at,
+        )) = row_opt
+        else {
+            return Err(QueryError::NotFound(format!("alert {id} not found")));
+        };
+
+        Ok(AlertRecord {
+            id,
+            name,
+            card_id,
+            condition: AlertConditionType::from_str_kind(&cond_str)?,
+            goal_value,
+            goal_comparison: GoalComparison::from_str_cmp(&cmp_str)?,
+            channel_type: AlertChannelType::from_str_channel(&chan_str)?,
+            channel_target,
+            enabled: enabled != 0,
+            creator_id,
+            created_at,
+            last_triggered_at,
+        })
+    }
+
+    pub fn list_alerts(&self) -> Result<Vec<AlertRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM alerts ORDER BY id ASC")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(self.get_alert(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_alert(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM alerts WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("alert {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn mark_alert_triggered(&self, id: i64) -> Result<(), QueryError> {
+        let now = now_unix_secs();
+        self.conn
+            .execute(
+                "UPDATE alerts SET last_triggered_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Audit Log
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_event(
+        &self,
+        user_id: Option<i64>,
+        action: &str,
+        database_id: Option<i64>,
+        target_type: Option<&str>,
+        target_id: Option<&str>,
+        detail: &Value,
+        status: &str,
+        duration_ms: i64,
+    ) -> Result<AuditLogEntry, QueryError> {
+        let detail_json =
+            serde_json::to_string(detail).map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+        self.conn
+            .execute(
+                "INSERT INTO audit_log
+                    (user_id, action, database_id, target_type, target_id, detail_json, status, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    user_id,
+                    action,
+                    database_id,
+                    target_type,
+                    target_id,
+                    detail_json,
+                    status,
+                    duration_ms,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        Ok(AuditLogEntry {
+            id,
+            user_id,
+            action: action.to_string(),
+            database_id,
+            target_type: target_type.map(ToString::to_string),
+            target_id: target_id.map(ToString::to_string),
+            detail: detail.clone(),
+            status: status.to_string(),
+            duration_ms,
+            created_at: now,
+        })
+    }
+
+    pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>, QueryError> {
+        let capped = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, user_id, action, database_id, target_type, target_id, detail_json, status, duration_ms, created_at
+                 FROM audit_log ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![capped], |r| {
+                let detail_str: String = r.get(6)?;
+                Ok(AuditLogEntry {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    action: r.get(2)?,
+                    database_id: r.get(3)?,
+                    target_type: r.get(4)?,
+                    target_id: r.get(5)?,
+                    detail: serde_json::from_str(&detail_str).unwrap_or_else(|_| json!({})),
+                    status: r.get(7)?,
+                    duration_ms: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
 }
 
 /// Apply dashboard-level or card-execution `parameters` onto a card's `dataset_query`, honoring
@@ -1785,30 +2568,6 @@ pub fn apply_parameters_to_dataset_query(
 // Schema Introspection Type & Semantic Type Heuristics
 // -----------------------------------------------------------------------------
 
-fn sqlite_decl_to_base_type(decl: &str) -> &'static str {
-    let upper = decl.to_ascii_uppercase();
-    if upper.contains("INT") {
-        "type/Integer"
-    } else if upper.contains("REAL")
-        || upper.contains("FLOA")
-        || upper.contains("DOUB")
-        || upper.contains("DEC")
-        || upper.contains("NUM")
-    {
-        "type/Float"
-    } else if upper.contains("BOOL") {
-        "type/Boolean"
-    } else if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
-        "type/DateTime"
-    } else if upper.contains("DATE") {
-        "type/Date"
-    } else if upper.contains("CHAR") || upper.contains("TEXT") || upper.contains("CLOB") {
-        "type/Text"
-    } else {
-        "type/*"
-    }
-}
-
 fn infer_implicit_fk(col_name: &str, tables_lower: &BTreeSet<String>) -> Option<(String, String)> {
     let lower = col_name.to_ascii_lowercase();
     let stem = lower.strip_suffix("_id")?;
@@ -1833,23 +2592,13 @@ struct TextSampleStats {
     all_iso_dates: bool,
 }
 
-fn sample_text_column(conn: &Connection, quoted_table: &str, col_name: &str) -> TextSampleStats {
-    let quoted_col = Dialect::Sqlite.quote_ident(col_name);
-    let sql =
-        format!("SELECT {quoted_col} FROM {quoted_table} WHERE {quoted_col} IS NOT NULL LIMIT 100");
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return TextSampleStats::default();
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return TextSampleStats::default();
-    };
-
+fn compute_text_sample_stats(samples: &[String]) -> TextSampleStats {
     let mut distinct = BTreeSet::new();
     let mut non_null_count = 0usize;
     let mut email_hits = 0usize;
     let mut date_hits = 0usize;
 
-    for val in rows.flatten() {
+    for val in samples {
         let trimmed = val.trim();
         if trimmed.is_empty() {
             continue;
@@ -1944,7 +2693,7 @@ fn infer_semantic_type(
     }
 
     // Currency detection (numeric columns with financial names)
-    let is_numeric = matches!(base_type, "type/Float" | "type/Integer");
+    let is_numeric = matches!(base_type, "type/Float" | "type/Integer" | "type/Decimal");
     if is_numeric
         && (lower.contains("price")
             || lower.contains("cost")

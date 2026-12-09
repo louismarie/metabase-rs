@@ -1,0 +1,14 @@
+{
+  "kind": "alerts_eval",
+  "setup_sql": "CREATE TABLE daily_sales (id INTEGER PRIMARY KEY, region TEXT NOT NULL, revenue REAL NOT NULL); INSERT INTO daily_sales VALUES (1, 'EU', 4200.0), (2, 'US', 6800.0);",
+  "mode": "goal",
+  "trigger_query": {
+    "type": "query",
+    "query": {
+      "source-table": "daily_sales",
+      "aggregation": [["sum", ["field", "revenue"]]]
+    }
+  },
+  "goal_value": 10000.0,
+  "expected_observed": 11000.0
+}

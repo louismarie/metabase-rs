@@ -1,0 +1,19 @@
+{
+  "kind": "alerts_eval",
+  "setup_sql": "CREATE TABLE incidents (id INTEGER PRIMARY KEY, severity TEXT NOT NULL, resolved INTEGER NOT NULL); INSERT INTO incidents VALUES (1, 'critical', 0), (2, 'warning', 1);",
+  "mode": "rows",
+  "trigger_query": {
+    "type": "query",
+    "query": {
+      "source-table": "incidents",
+      "filter": ["and", ["=", ["field", "severity"], "critical"], ["=", ["field", "resolved"], 0]]
+    }
+  },
+  "quiet_query": {
+    "type": "query",
+    "query": {
+      "source-table": "incidents",
+      "filter": ["=", ["field", "severity"], "nonexistent"]
+    }
+  }
+}

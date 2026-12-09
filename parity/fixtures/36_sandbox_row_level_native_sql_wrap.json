@@ -1,0 +1,16 @@
+{
+  "kind": "sandbox_native",
+  "setup_sql": "CREATE TABLE invoices (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL, amount REAL NOT NULL); INSERT INTO invoices VALUES (1, 'acme', 'paid', 120.0), (2, 'acme', 'open', 80.0), (3, 'globex', 'paid', 500.0);",
+  "native_sql": "SELECT id, tenant_id, amount FROM invoices WHERE status = {{status}} OR 1 = 1",
+  "params": { "status": "paid" },
+  "expected_pg_sql_contains": [
+    "SELECT * FROM (SELECT id, tenant_id, amount FROM invoices WHERE status = $1 OR 1 = 1) AS \"_mb_sandbox\" WHERE \"tenant_id\" = $2"
+  ],
+  "expected_acme_rows": [
+    [1, "acme", 120.0],
+    [2, "acme", 80.0]
+  ],
+  "expected_globex_rows": [
+    [3, "globex", 500.0]
+  ]
+}

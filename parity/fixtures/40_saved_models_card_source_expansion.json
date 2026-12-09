@@ -1,0 +1,17 @@
+{
+  "kind": "saved_models",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, country TEXT NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL, cost REAL NOT NULL); INSERT INTO orders VALUES (1, 'FR', 'paid', 300.0, 100.0), (2, 'FR', 'refunded', 50.0, 20.0), (3, 'US', 'paid', 500.0, 150.0), (4, 'DE', 'paid', 200.0, 80.0);",
+  "model_query": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "fields": [["field", "country"], ["field", "revenue"], ["field", "cost"]],
+      "filter": ["=", ["field", "status"], "paid"]
+    }
+  },
+  "expected_rows": [
+    ["US", 500.0],
+    ["FR", 300.0],
+    ["DE", 200.0]
+  ]
+}

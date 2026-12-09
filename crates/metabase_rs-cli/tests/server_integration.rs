@@ -739,3 +739,449 @@ fn live_server_full_bi_lifecycle_rbac_exports_and_sqli_defense() {
         );
     }
 }
+
+#[test]
+fn live_server_pass3_sandboxing_alerts_models_validate_and_audit() {
+    use std::net::TcpListener;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_path = std::env::temp_dir().join(format!("metabase_rs_p3_db_{nanos}.sqlite"));
+    let meta_path = std::env::temp_dir().join(format!("metabase_rs_p3_meta_{nanos}.sqlite"));
+
+    let engine = SqliteEngine::open(&db_path).expect("create db");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mrr REAL NOT NULL,
+                secret_margin REAL NOT NULL
+            );
+            INSERT INTO accounts VALUES
+                (1, 'acme', 'Acme Core', 1500.0, 0.72),
+                (2, 'acme', 'Acme EU',   1000.0, 0.68),
+                (3, 'globex', 'Globex Prime', 4000.0, 0.81);
+            "#,
+        )
+        .expect("seed");
+    drop(engine);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db str"),
+            "--meta-db",
+            meta_path.to_str().expect("meta str"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@pass3.local",
+            "--admin-password",
+            "pass3-secret",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path],
+    };
+
+    // 1. Login as admin
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@pass3.local", "password": "pass3-secret"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 2. Validate SQLite & invalid Postgres connections via POST /api/database/validate
+    let val_ok = http_call(
+        port,
+        "POST",
+        "/api/database/validate",
+        Some(&admin_tok),
+        Some(&json!({"engine": "sqlite", "details": {"db": db_path.to_string_lossy()}})),
+    );
+    assert_eq!(val_ok.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&val_ok.body).expect("json")["valid"],
+        json!(true)
+    );
+
+    let val_bad_pg = http_call(
+        port,
+        "POST",
+        "/api/database/validate",
+        Some(&admin_tok),
+        Some(&json!({
+            "engine": "postgres",
+            "details": {"host": "127.0.0.1", "port": 1, "dbname": "x", "user": "x", "password": "x"}
+        })),
+    );
+    assert_eq!(val_bad_pg.status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&val_bad_pg.body).expect("json")["valid"],
+        json!(false)
+    );
+
+    // 3. Configure multi-tenant group, 2 users with tenant_id attributes, and row+field sandbox
+    let grp = http_call(
+        port,
+        "POST",
+        "/api/permissions/group",
+        Some(&admin_tok),
+        Some(&json!({"name": "SaaS Tenants"})),
+    );
+    assert_eq!(grp.status, 200);
+    let grp_id = serde_json::from_slice::<Value>(&grp.body).expect("grp")["id"]
+        .as_i64()
+        .expect("id");
+
+    let u_acme = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(
+            &json!({"email": "acme@pass3.local", "first_name": "Acme", "password": "pw1", "group_ids": [grp_id]}),
+        ),
+    );
+    assert_eq!(u_acme.status, 200);
+    let acme_id = serde_json::from_slice::<Value>(&u_acme.body).expect("u")["id"]
+        .as_i64()
+        .expect("id");
+
+    let u_globex = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(
+            &json!({"email": "globex@pass3.local", "first_name": "Globex", "password": "pw2", "group_ids": [grp_id]}),
+        ),
+    );
+    assert_eq!(u_globex.status, 200);
+    let globex_id = serde_json::from_slice::<Value>(&u_globex.body).expect("u")["id"]
+        .as_i64()
+        .expect("id");
+
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{acme_id}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "acme"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{globex_id}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "globex"})),
+        )
+        .status,
+        200
+    );
+
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "accounts", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "__native__", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "accounts",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id",
+                "allowed_fields": ["id", "name", "mrr", "tenant_id"]
+            })),
+        )
+        .status,
+        200
+    );
+
+    let acme_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "acme@pass3.local", "password": "pw1"})),
+        )
+        .body,
+    )
+    .expect("acme login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    let globex_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "globex@pass3.local", "password": "pw2"})),
+        )
+        .body,
+    )
+    .expect("globex login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Same query returns distinct tenant results (cache-key isolated!)
+    let sum_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {"source-table": "accounts", "aggregation": [["sum", ["field", "mrr"]]]}
+    });
+    let r_acme = http_call(port, "POST", "/api/dataset", Some(&acme_tok), Some(&sum_q));
+    assert_eq!(r_acme.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_acme.body).expect("json")["data"]["rows"],
+        json!([[2500.0]])
+    );
+    let r_globex = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&globex_tok),
+        Some(&sum_q),
+    );
+    assert_eq!(r_globex.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_globex.body).expect("json")["data"]["rows"],
+        json!([[4000.0]])
+    );
+
+    // Restricted column blocked by field-level sandbox
+    let forbidden = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&acme_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {"source-table": "accounts", "fields": [["field", "secret_margin"]]}
+        })),
+    );
+    assert_eq!(forbidden.status, 403);
+
+    // Wrapped Native SQL sandbox resists OR 1=1
+    let nat_globex = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&globex_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "native",
+            "native": {"query": "SELECT id, tenant_id, mrr FROM accounts WHERE 1=1"}
+        })),
+    );
+    assert_eq!(nat_globex.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&nat_globex.body).expect("json")["data"]["rows"],
+        json!([[3, "globex", 4000.0]])
+    );
+
+    // 4. Saved Model (`is_model: true`) + derived card + Alert webhook delivery to live TCP sink
+    let model_resp = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "High MRR Model",
+            "database_id": 1,
+            "is_model": true,
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "accounts",
+                    "fields": [["field", "name"], ["field", "mrr"]],
+                    "filter": [">=", ["field", "mrr"], 1500.0]
+                }
+            }
+        })),
+    );
+    assert_eq!(model_resp.status, 200);
+    let model_id = serde_json::from_slice::<Value>(&model_resp.body).expect("model")["id"]
+        .as_i64()
+        .expect("id");
+
+    let models_list = http_call(port, "GET", "/api/model", Some(&admin_tok), None);
+    assert_eq!(models_list.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&models_list.body)
+            .expect("models")
+            .as_array()
+            .expect("arr")
+            .len(),
+        1
+    );
+
+    let kpi_card = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "High MRR Sum",
+            "database_id": 1,
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{model_id}"),
+                    "aggregation": [["sum", ["field", "mrr"]]]
+                }
+            }
+        })),
+    );
+    assert_eq!(kpi_card.status, 200);
+    let kpi_id = serde_json::from_slice::<Value>(&kpi_card.body).expect("card")["id"]
+        .as_i64()
+        .expect("id");
+
+    // Start local recording webhook server
+    let hook_listener = TcpListener::bind("127.0.0.1:0").expect("bind webhook");
+    let hook_port = hook_listener.local_addr().expect("addr").port();
+    let hook_thread = std::thread::spawn(move || {
+        let (mut stream, _) = hook_listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut raw = String::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read line");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                raw.push_str(&line);
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            raw.push_str(&line);
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).expect("read body");
+            raw.push_str(&String::from_utf8_lossy(&body));
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("write");
+        raw
+    });
+
+    let alert_resp = http_call(
+        port,
+        "POST",
+        "/api/alert",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "High MRR Goal",
+            "card_id": kpi_id,
+            "condition": "goal",
+            "goal_value": 5000.0,
+            "goal_comparison": "above_or_equal",
+            "channel_type": "webhook",
+            "channel_target": format!("http://127.0.0.1:{hook_port}/notify")
+        })),
+    );
+    assert_eq!(alert_resp.status, 200);
+    let alert_id = serde_json::from_slice::<Value>(&alert_resp.body).expect("alert")["id"]
+        .as_i64()
+        .expect("id");
+
+    let eval_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/alert/{alert_id}/evaluate"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(eval_resp.status, 200);
+    let eval_json: Value = serde_json::from_slice(&eval_resp.body).expect("eval");
+    assert_eq!(eval_json["triggered"], json!(true));
+    assert_eq!(eval_json["delivered"], json!(true));
+    assert_eq!(eval_json["observed_value"], json!(5500.0));
+
+    let webhook_req = hook_thread.join().expect("hook");
+    assert!(webhook_req.contains("\"alert_name\":\"High MRR Goal\""));
+    assert!(webhook_req.contains("5500"));
+
+    // 5. Audit log contains logins, queries, RBAC denial, and alert trigger
+    let audit_resp = http_call(port, "GET", "/api/audit", Some(&admin_tok), None);
+    assert_eq!(audit_resp.status, 200);
+    let audit_json: Value = serde_json::from_slice(&audit_resp.body).expect("audit");
+    let total_audit = audit_json["total"].as_u64().unwrap_or(0);
+    assert!(
+        total_audit >= 5,
+        "expected >= 5 audit events, got {total_audit}"
+    );
+}

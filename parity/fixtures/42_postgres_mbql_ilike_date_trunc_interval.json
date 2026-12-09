@@ -1,0 +1,31 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "filter": [
+        "and",
+        ["contains", ["field", "customer_email"], "ACME", { "case-sensitive": false }],
+        ["time-interval", ["field", "created_at"], -30, "day", { "as-of": "2025-03-15" }]
+      ],
+      "breakout": [
+        ["field", "created_at", { "temporal-unit": "month" }]
+      ],
+      "aggregation": [
+        ["count"],
+        ["sum", ["field", "revenue"]]
+      ],
+      "order-by": [["asc", ["field", "created_at", { "temporal-unit": "month" }]]]
+    }
+  },
+  "expected_sql_contains": [
+    "DATE_TRUNC('month', \"created_at\") AS \"created_at\"",
+    "\"customer_email\" ILIKE $1",
+    "INTERVAL '30 day'",
+    "CAST($2 AS DATE)",
+    "GROUP BY DATE_TRUNC('month', \"created_at\")"
+  ],
+  "expected_params": ["%ACME%", "2025-03-15", "2025-03-15"]
+}

@@ -6,7 +6,7 @@ mod ui;
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
     compile_dataset_request, dataset_to_csv, dataset_to_json, dataset_to_xlsx, Dialect,
-    SqliteEngine,
+    PostgresDriver, QueryDriver, SqliteEngine,
 };
 use serde_json::Value;
 use server::ServerConfig;
@@ -69,11 +69,14 @@ enum Command {
         #[arg(long, value_enum, default_value_t = DialectArg::Postgres)]
         dialect: DialectArg,
     },
-    /// Execute an MBQL or native query against a SQLite database
+    /// Execute an MBQL or native query against a SQLite or PostgreSQL database
     Query {
         /// Path to SQLite database file
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
+        /// PostgreSQL connection URI (e.g. postgres://user:pass@127.0.0.1:5432/analytics)
+        #[arg(long)]
+        pg_url: Option<String>,
         /// Path to an MBQL or native query JSON file
         #[arg(long)]
         mbql: PathBuf,
@@ -88,7 +91,10 @@ enum Command {
     Serve {
         /// Path to SQLite analytics database file
         #[arg(long)]
-        db: PathBuf,
+        db: Option<PathBuf>,
+        /// Optional PostgreSQL connection URI to attach at startup (can be combined with --db)
+        #[arg(long)]
+        pg_url: Option<String>,
         /// Optional path to internal metadata catalog SQLite DB (use ':memory:' for ephemeral)
         #[arg(long)]
         meta_db: Option<PathBuf>,
@@ -131,14 +137,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Query {
             db,
+            pg_url,
             mbql,
             format,
             out,
         }) => {
             let raw = fs::read_to_string(&mbql)?;
             let query_json: Value = serde_json::from_str(&raw)?;
-            let engine = SqliteEngine::open(&db)?;
-            let dataset = engine.execute_dataset_request(&query_json)?;
+            let dataset = if let Some(url) = pg_url {
+                let driver = PostgresDriver::connect(&url)?;
+                QueryDriver::execute_dataset_request(&driver, &query_json)?
+            } else if let Some(db_path) = db {
+                let engine = SqliteEngine::open(&db_path)?;
+                QueryDriver::execute_dataset_request(&engine, &query_json)?
+            } else {
+                return Err("specify either --db <sqlite_path> or --pg-url <postgres_uri>".into());
+            };
             let bytes = match format {
                 OutputFormat::Json => {
                     let mut s = serde_json::to_string_pretty(&dataset)?;
@@ -163,6 +177,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Serve {
             db,
+            pg_url,
             meta_db,
             host,
             port,
@@ -171,8 +186,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cache_ttl,
             no_auth,
         }) => {
+            if db.is_none() && pg_url.is_none() {
+                return Err(
+                    "specify at least one analytics database via --db <sqlite> or --pg-url <postgres_uri>"
+                        .into(),
+                );
+            }
             let config = ServerConfig {
                 db_path: db,
+                pg_url,
                 meta_db_path: meta_db,
                 host,
                 port,

@@ -41,6 +41,57 @@ pub struct DatasetResponse {
     pub running_time: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntrospectedColumn {
+    pub name: String,
+    pub database_type: String,
+    pub base_type: String,
+    pub is_pk: bool,
+    pub fk_target: Option<(String, String)>,
+    pub position: i64,
+    pub sample_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntrospectedTable {
+    pub schema: Option<String>,
+    pub name: String,
+    pub row_count: i64,
+    pub columns: Vec<IntrospectedColumn>,
+}
+
+/// Unified database execution and schema introspection driver interface implemented by
+/// `SqliteEngine` and `PostgresDriver`.
+pub trait QueryDriver {
+    fn dialect(&self) -> Dialect;
+
+    fn execute_compiled(&self, compiled: &CompiledSql) -> Result<DatasetResponse, QueryError>;
+
+    fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError>;
+
+    fn ping(&self) -> Result<(), QueryError>;
+
+    fn execute_mbql(&self, mbql: &Value) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_mbql(mbql, self.dialect())?;
+        self.execute_compiled(&compiled)
+    }
+
+    fn execute_native(
+        &self,
+        template: &str,
+        vars: &BTreeMap<String, Value>,
+        tags: &BTreeMap<String, TemplateTag>,
+    ) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_native_sql(template, vars, tags, self.dialect())?;
+        self.execute_compiled(&compiled)
+    }
+
+    fn execute_dataset_request(&self, req: &Value) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_dataset_request(req, self.dialect())?;
+        self.execute_compiled(&compiled)
+    }
+}
+
 /// SQLite-backed live query execution engine returning Metabase `/api/dataset` contracts.
 pub struct SqliteEngine {
     conn: Connection,
@@ -183,6 +234,140 @@ impl SqliteEngine {
         let compiled = compile_dataset_request(req, Dialect::Sqlite)?;
         self.execute_compiled(&compiled)
     }
+
+    pub fn ping(&self) -> Result<(), QueryError> {
+        let _: i64 = self
+            .conn
+            .query_row("SELECT 1", [], |r| r.get(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
+        introspect_sqlite_connection(&self.conn)
+    }
+}
+
+impl QueryDriver for SqliteEngine {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn execute_compiled(&self, compiled: &CompiledSql) -> Result<DatasetResponse, QueryError> {
+        SqliteEngine::execute_compiled(self, compiled)
+    }
+
+    fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
+        SqliteEngine::introspect_tables(self)
+    }
+
+    fn ping(&self) -> Result<(), QueryError> {
+        SqliteEngine::ping(self)
+    }
+}
+
+/// Introspect all user tables and views from an open SQLite connection into the unified
+/// `IntrospectedTable` representation.
+pub fn introspect_sqlite_connection(
+    conn: &Connection,
+) -> Result<Vec<IntrospectedTable>, QueryError> {
+    let mut tbl_stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+             ORDER BY name ASC",
+        )
+        .map_err(|e| QueryError::Database(e.to_string()))?;
+    let table_names_iter = tbl_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| QueryError::Database(e.to_string()))?;
+    let mut discovered_tables = Vec::new();
+    for t in table_names_iter {
+        discovered_tables.push(t.map_err(|e| QueryError::Database(e.to_string()))?);
+    }
+
+    let mut tables = Vec::with_capacity(discovered_tables.len());
+    for table_name in discovered_tables {
+        let quoted_table = Dialect::Sqlite.quote_ident(&table_name);
+        let row_count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {quoted_table}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+
+        let mut explicit_fks: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Ok(mut fk_stmt) = conn.prepare(&format!("PRAGMA foreign_key_list({quoted_table})")) {
+            if let Ok(rows) = fk_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for item in rows.flatten() {
+                    let (from_col, ref_table, ref_col) = item;
+                    explicit_fks.insert(from_col, (ref_table, ref_col));
+                }
+            }
+        }
+
+        let mut col_stmt = conn
+            .prepare(&format!("PRAGMA table_info({quoted_table})"))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let col_rows = col_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let mut columns = Vec::new();
+        for col_res in col_rows {
+            let (position, col_name, decl_type, pk_flag) =
+                col_res.map_err(|e| QueryError::Database(e.to_string()))?;
+            let base_type = resolve_metabase_type(Some(&decl_type), None).to_string();
+            let sample_values = if base_type == "type/Text" {
+                sample_sqlite_text_values(conn, &quoted_table, &col_name)
+            } else {
+                Vec::new()
+            };
+            columns.push(IntrospectedColumn {
+                fk_target: explicit_fks.get(&col_name).cloned(),
+                name: col_name,
+                database_type: decl_type,
+                base_type,
+                is_pk: pk_flag > 0,
+                position,
+                sample_values,
+            });
+        }
+
+        tables.push(IntrospectedTable {
+            schema: Some("main".to_string()),
+            name: table_name,
+            row_count,
+            columns,
+        });
+    }
+
+    Ok(tables)
+}
+
+fn sample_sqlite_text_values(conn: &Connection, quoted_table: &str, col_name: &str) -> Vec<String> {
+    let quoted_col = Dialect::Sqlite.quote_ident(col_name);
+    let sql =
+        format!("SELECT {quoted_col} FROM {quoted_table} WHERE {quoted_col} IS NOT NULL LIMIT 100");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
 }
 
 /// Compile any Metabase `/api/dataset` request payload (`type: "query"` or `type: "native"`).

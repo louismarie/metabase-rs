@@ -1,14 +1,21 @@
 #![forbid(unsafe_code)]
 
+mod pg_oracle;
+
 use clap::{Parser, Subcommand};
 use metabase_rs_core::{
     apply_drill_through, apply_parameters_to_dataset_query, compile_mbql, compile_native_sql,
-    dataset_to_csv, dataset_to_json, dataset_to_xlsx, hash_password, resolve_mbql_ids,
-    verify_password, AddDashcardInput, Catalog, CreateCardInput, CreateDashboardInput, Dialect,
-    PermissionLevel, QueryCache, QueryError, SqlValue, SqliteEngine, TemplateTag,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, decode_pg_date, decode_pg_numeric,
+    decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date, encode_pg_numeric,
+    encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert, hash_password,
+    pg_type_name_to_base_type, resolve_mbql_ids, verify_password, AddDashcardInput,
+    AlertChannelType, AlertConditionType, Catalog, CreateAlertInput, CreateCardInput,
+    CreateDashboardInput, Dialect, GoalComparison, IntrospectedColumn, IntrospectedTable,
+    ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError, RecordingSink,
+    SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -793,6 +800,948 @@ fn eval_cache_and_ids_fixture(
     ))
 }
 
+fn eval_pg_codecs_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let mut checks = 0usize;
+    if let Some(mappings) = fixture.get("type_mappings").and_then(Value::as_array) {
+        for m in mappings {
+            let pg_t = m.get("pg_type").and_then(Value::as_str).unwrap_or("");
+            let exp = m
+                .get("expected_base_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let actual = pg_type_name_to_base_type(pg_t);
+            if actual != exp {
+                return Ok((
+                    false,
+                    format!("pg type '{pg_t}': expected '{exp}', got '{actual}'"),
+                ));
+            }
+            checks += 1;
+        }
+    }
+    if let Some(nums) = fixture.get("numeric_roundtrips").and_then(Value::as_array) {
+        for n in nums {
+            let input = n.get("input").and_then(Value::as_str).unwrap_or("0");
+            let exp = n.get("expected").ok_or("missing expected numeric")?;
+            let encoded = encode_pg_numeric(input)?;
+            let decoded = decode_pg_numeric(&encoded)?;
+            if &decoded != exp {
+                return Ok((
+                    false,
+                    format!("numeric '{input}': expected {exp}, got {decoded}"),
+                ));
+            }
+            checks += 1;
+        }
+    }
+    if let Some(dates) = fixture.get("date_roundtrips").and_then(Value::as_array) {
+        for d in dates.iter().filter_map(Value::as_str) {
+            let days = encode_pg_date(d)?;
+            let decoded = decode_pg_date(days);
+            if decoded != d {
+                return Ok((false, format!("date '{d}': roundtrip gave '{decoded}'")));
+            }
+            checks += 1;
+        }
+    }
+    if let Some(ts_list) = fixture
+        .get("timestamp_roundtrips")
+        .and_then(Value::as_array)
+    {
+        for ts in ts_list.iter().filter_map(Value::as_str) {
+            let micros = encode_pg_timestamp_micros(ts)?;
+            let decoded = decode_pg_timestamp_micros(micros);
+            if decoded != ts {
+                return Ok((
+                    false,
+                    format!("timestamp '{ts}': roundtrip gave '{decoded}'"),
+                ));
+            }
+            checks += 1;
+        }
+    }
+    if let Some(uuids) = fixture.get("uuid_roundtrips").and_then(Value::as_array) {
+        for u in uuids.iter().filter_map(Value::as_str) {
+            let raw = encode_pg_uuid(u)?;
+            let decoded = decode_pg_uuid(&raw)?;
+            if decoded != u {
+                return Ok((false, format!("uuid '{u}': roundtrip gave '{decoded}'")));
+            }
+            checks += 1;
+        }
+    }
+    Ok((
+        true,
+        format!("{checks} PostgreSQL type mappings & binary wire codecs verified"),
+    ))
+}
+
+fn eval_pg_config_multidb_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let uri = fixture
+        .get("pg_uri")
+        .and_then(Value::as_str)
+        .ok_or("missing pg_uri")?;
+    let cfg = PostgresConfig::from_uri(uri)?;
+    if cfg.host
+        != fixture
+            .get("expected_host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+        || cfg.port
+            != fixture
+                .get("expected_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u16
+        || cfg.dbname
+            != fixture
+                .get("expected_dbname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        || cfg.user
+            != fixture
+                .get("expected_user")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+    {
+        return Ok((false, format!("PostgresConfig URI parse mismatch: {cfg:?}")));
+    }
+    let from_details = PostgresConfig::from_details(&cfg.to_details_json())?;
+    if from_details != cfg {
+        return Ok((
+            false,
+            "PostgresConfig details JSON roundtrip mismatch".into(),
+        ));
+    }
+    let conn_str = cfg.to_connection_string();
+    if !conn_str.contains("host='127.0.0.1'") || !conn_str.contains("port=5433") {
+        return Ok((false, format!("unexpected libpq connstr: {conn_str}")));
+    }
+
+    let sqlite_engine = SqliteEngine::in_memory()?;
+    sqlite_engine.execute_batch(
+        fixture
+            .get("sqlite_setup_sql")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
+
+    let catalog = Catalog::in_memory()?;
+    let db1 = catalog.register_sqlite_database("Local SQLite", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db1.id, sqlite_engine.connection())?;
+    let db2 = catalog.register_postgres_database("Warehouse PG", &cfg)?;
+    let _ = catalog.sync_introspected_tables(
+        db2.id,
+        &[IntrospectedTable {
+            schema: Some("public".into()),
+            name: "pg_orders".into(),
+            row_count: 10,
+            columns: vec![
+                IntrospectedColumn {
+                    name: "id".into(),
+                    database_type: "int4".into(),
+                    base_type: "type/Integer".into(),
+                    is_pk: true,
+                    fk_target: None,
+                    position: 0,
+                    sample_values: Vec::new(),
+                },
+                IntrospectedColumn {
+                    name: "revenue".into(),
+                    database_type: "numeric".into(),
+                    base_type: "type/Decimal".into(),
+                    is_pk: false,
+                    fk_target: None,
+                    position: 1,
+                    sample_values: Vec::new(),
+                },
+            ],
+        }],
+    )?;
+
+    let dbs = catalog.list_databases()?;
+    if dbs.len() != 2 || dbs[0].engine != "sqlite" || dbs[1].engine != "postgres" {
+        return Ok((false, format!("multi-DB catalog mismatch: {dbs:?}")));
+    }
+    let pg_meta = catalog.get_database_metadata(db2.id)?;
+    let rev_fld = pg_meta
+        .tables
+        .first()
+        .and_then(|t| t.fields.iter().find(|f| f.name == "revenue"))
+        .ok_or("missing pg revenue field")?;
+    if rev_fld.base_type != "type/Decimal"
+        || rev_fld.semantic_type.as_deref() != Some("type/Currency")
+    {
+        return Ok((false, format!("pg revenue metadata mismatch: {rev_fld:?}")));
+    }
+    Ok((
+        true,
+        "PostgresConfig URI/details + SQLite/Postgres multi-DB catalog verified".into(),
+    ))
+}
+
+fn eval_sandbox_mbql_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Tenant DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@sb.local", "pw")?;
+    let grp = catalog.create_group("Tenants")?;
+    let acme = catalog.create_user("acme@sb.local", "Acme", "U", "pw", false)?;
+    let globex = catalog.create_user("globex@sb.local", "Globex", "U", "pw", false)?;
+    let no_attr = catalog.create_user("noattr@sb.local", "No", "Attr", "pw", false)?;
+    for u in [&acme, &globex, &no_attr] {
+        catalog.add_user_to_group(u.id, grp.id)?;
+    }
+    catalog.set_user_attribute(acme.id, "tenant_id", "acme")?;
+    catalog.set_user_attribute(globex.id, "tenant_id", "globex")?;
+    let acme = catalog.get_user(acme.id)?;
+    let globex = catalog.get_user(globex.id)?;
+    let no_attr = catalog.get_user(no_attr.id)?;
+
+    catalog.set_table_permission(grp.id, db.id, "*", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: None,
+    })?;
+
+    let q = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "aggregation": [["count"], ["sum", ["field", "revenue"]]]
+        }
+    });
+
+    let p_acme = catalog.authorize_and_prepare_query(Some(&acme), db.id, &q, Dialect::Sqlite)?;
+    let p_globex =
+        catalog.authorize_and_prepare_query(Some(&globex), db.id, &q, Dialect::Sqlite)?;
+    let p_admin = catalog.authorize_and_prepare_query(Some(&admin), db.id, &q, Dialect::Sqlite)?;
+
+    if p_acme.cache_key == p_globex.cache_key || p_acme.cache_key == p_admin.cache_key {
+        return Ok((false, "sandbox cache keys were not tenant-isolated".into()));
+    }
+
+    let r_acme = engine.execute_compiled(&p_acme.compiled)?;
+    let r_globex = engine.execute_compiled(&p_globex.compiled)?;
+    let r_admin = engine.execute_compiled(&p_admin.compiled)?;
+
+    let to_val =
+        |rows: &[Vec<Value>]| Value::Array(rows.iter().cloned().map(Value::Array).collect());
+    if &to_val(&r_acme.data.rows) != fixture.get("expected_acme_rows").ok_or("missing exp")?
+        || &to_val(&r_globex.data.rows)
+            != fixture.get("expected_globex_rows").ok_or("missing exp")?
+        || &to_val(&r_admin.data.rows) != fixture.get("expected_admin_rows").ok_or("missing exp")?
+    {
+        return Ok((
+            false,
+            format!(
+                "row-level MBQL mismatch: acme={:?}, globex={:?}, admin={:?}",
+                r_acme.data.rows, r_globex.data.rows, r_admin.data.rows
+            ),
+        ));
+    }
+
+    // Missing user attribute must fail closed.
+    if !matches!(
+        catalog.authorize_and_prepare_query(Some(&no_attr), db.id, &q, Dialect::Sqlite),
+        Err(QueryError::Forbidden(_))
+    ) {
+        return Ok((
+            false,
+            "missing sandbox attribute did not fail closed".into(),
+        ));
+    }
+
+    Ok((
+        true,
+        "MBQL row-level sandboxing isolated acme/globex/admin + fail-closed missing attribute"
+            .into(),
+    ))
+}
+
+fn eval_sandbox_native_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Native SB DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("Native Tenants")?;
+    let acme = catalog.create_user("acme@nsb.local", "Acme", "U", "pw", false)?;
+    let globex = catalog.create_user("globex@nsb.local", "Globex", "U", "pw", false)?;
+    catalog.add_user_to_group(acme.id, grp.id)?;
+    catalog.add_user_to_group(globex.id, grp.id)?;
+    catalog.set_user_attribute(acme.id, "tenant_id", "acme")?;
+    catalog.set_user_attribute(globex.id, "tenant_id", "globex")?;
+    let acme = catalog.get_user(acme.id)?;
+    let globex = catalog.get_user(globex.id)?;
+
+    catalog.set_table_permission(grp.id, db.id, "invoices", PermissionLevel::Read)?;
+    catalog.set_native_permission(grp.id, db.id, PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "invoices".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: None,
+    })?;
+
+    let req = json!({
+        "type": "native",
+        "native": {
+            "query": fixture.get("native_sql").and_then(Value::as_str).unwrap_or(""),
+            "params": fixture.get("params").cloned().unwrap_or_else(|| json!({}))
+        }
+    });
+
+    // Verify PostgreSQL wrapped $N SQL
+    let pg_prep =
+        catalog.authorize_and_prepare_query(Some(&acme), db.id, &req, Dialect::Postgres)?;
+    if let Some(tokens) = fixture
+        .get("expected_pg_sql_contains")
+        .and_then(Value::as_array)
+    {
+        for tok in tokens.iter().filter_map(Value::as_str) {
+            if !pg_prep.compiled.sql.contains(tok) {
+                return Ok((
+                    false,
+                    format!(
+                        "wrapped PG native SQL missing `{tok}` (got `{}`)",
+                        pg_prep.compiled.sql
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Verify live SQLite execution resists OR 1=1 inside inner native SQL
+    let sq_acme = catalog.authorize_and_prepare_query(Some(&acme), db.id, &req, Dialect::Sqlite)?;
+    let sq_globex =
+        catalog.authorize_and_prepare_query(Some(&globex), db.id, &req, Dialect::Sqlite)?;
+    let r_acme = engine.execute_compiled(&sq_acme.compiled)?;
+    let r_globex = engine.execute_compiled(&sq_globex.compiled)?;
+    let to_val =
+        |rows: &[Vec<Value>]| Value::Array(rows.iter().cloned().map(Value::Array).collect());
+    if &to_val(&r_acme.data.rows) != fixture.get("expected_acme_rows").ok_or("missing exp")?
+        || &to_val(&r_globex.data.rows)
+            != fixture.get("expected_globex_rows").ok_or("missing exp")?
+    {
+        return Ok((false, "wrapped native SQL execution leaked rows".into()));
+    }
+    Ok((
+        true,
+        "Wrapped Native SQL ($N & ?) blocked OR 1=1 bypass across tenants".into(),
+    ))
+}
+
+fn eval_sandbox_fields_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Field SB DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("Restricted HR")?;
+    let u = catalog.create_user("hr@fsb.local", "HR", "View", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, "employees", PermissionLevel::Read)?;
+
+    let allowed: Vec<String> = fixture
+        .get("allowed_fields")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "employees".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(allowed),
+    })?;
+
+    // Disallowed column in fields -> Forbidden
+    let bad1 = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": "employees", "fields": [["field", "name"], ["field", "salary"]]}}),
+        Dialect::Sqlite,
+    );
+    if !matches!(bad1, Err(QueryError::Forbidden(_))) {
+        return Ok((false, "restricted column 'salary' was not blocked".into()));
+    }
+
+    // Disallowed column in filter -> Forbidden
+    let bad2 = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": "employees", "fields": [["field", "name"]], "filter": ["=", ["field", "ssn"], "111-11-1111"]}}),
+        Dialect::Sqlite,
+    );
+    if !matches!(bad2, Err(QueryError::Forbidden(_))) {
+        return Ok((
+            false,
+            "restricted column 'ssn' in filter was not blocked".into(),
+        ));
+    }
+
+    // Implicit SELECT * narrows to allowed_fields only + applies tenant_id row filter
+    let wildcard = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": "employees", "order-by": [["asc", ["field", "id"]]]}}),
+        Dialect::Sqlite,
+    )?;
+    let resp = engine.execute_compiled(&wildcard.compiled)?;
+    let actual_cols: Vec<Value> = resp
+        .data
+        .cols
+        .iter()
+        .map(|c| Value::String(c.name.clone()))
+        .collect();
+    if Some(&Value::Array(actual_cols.clone())) != fixture.get("expected_wildcard_cols") {
+        return Ok((false, format!("wildcard cols mismatch: {actual_cols:?}")));
+    }
+    let actual_rows = Value::Array(resp.data.rows.iter().cloned().map(Value::Array).collect());
+    if Some(&actual_rows) != fixture.get("expected_wildcard_rows") {
+        return Ok((false, format!("wildcard rows mismatch: {actual_rows:?}")));
+    }
+    Ok((
+        true,
+        "Field-level sandbox blocked salary/ssn and narrowed SELECT * to 3 allowed columns".into(),
+    ))
+}
+
+fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Alerts DB", ":memory:")?;
+    let admin = catalog.ensure_admin_user("admin@alerts.local", "pw")?;
+    let mode = fixture
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("rows");
+    let sink = RecordingSink::new();
+
+    if mode == "rows" {
+        let c_trig = catalog.create_card(
+            &CreateCardInput {
+                name: "Open Critical Incidents".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: fixture
+                    .get("trigger_query")
+                    .cloned()
+                    .ok_or("missing trigger_query")?,
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )?;
+        let c_quiet = catalog.create_card(
+            &CreateCardInput {
+                name: "Empty Incidents".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: fixture
+                    .get("quiet_query")
+                    .cloned()
+                    .ok_or("missing quiet_query")?,
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )?;
+
+        let a1 = catalog.create_alert(
+            &CreateAlertInput {
+                name: "Critical Incident Pulse".into(),
+                card_id: c_trig.id,
+                condition: AlertConditionType::Rows,
+                goal_value: None,
+                goal_comparison: GoalComparison::AboveOrEqual,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://ops-webhook".into(),
+                enabled: true,
+            },
+            Some(admin.id),
+        )?;
+        let a2 = catalog.create_alert(
+            &CreateAlertInput {
+                name: "Quiet Pulse".into(),
+                card_id: c_quiet.id,
+                condition: AlertConditionType::Rows,
+                goal_value: None,
+                goal_comparison: GoalComparison::AboveOrEqual,
+                channel_type: AlertChannelType::Email,
+                channel_target: "oncall@example.com".into(),
+                enabled: true,
+            },
+            Some(admin.id),
+        )?;
+
+        let r1 = engine.execute_dataset_request(&c_trig.dataset_query)?;
+        let r2 = engine.execute_dataset_request(&c_quiet.dataset_query)?;
+        let ev1 = evaluate_alert(&a1, &c_trig.name, &r1, &sink)?;
+        let ev2 = evaluate_alert(&a2, &c_quiet.name, &r2, &sink)?;
+        if !ev1.triggered || !ev1.delivered || ev2.triggered || sink.recorded().len() != 1 {
+            return Ok((false, "rows alert trigger/suppression mismatch".into()));
+        }
+        Ok((
+            true,
+            "rows > 0 alert triggered & delivered (1 notification), 0-row alert suppressed".into(),
+        ))
+    } else {
+        let c = catalog.create_card(
+            &CreateCardInput {
+                name: "Total Revenue".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: fixture
+                    .get("trigger_query")
+                    .cloned()
+                    .ok_or("missing trigger_query")?,
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )?;
+        let goal = fixture
+            .get("goal_value")
+            .and_then(Value::as_f64)
+            .unwrap_or(10000.0);
+        let resp = engine.execute_dataset_request(&c.dataset_query)?;
+
+        let a_above = catalog.create_alert(
+            &CreateAlertInput {
+                name: "Revenue Above Goal".into(),
+                card_id: c.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(goal),
+                goal_comparison: GoalComparison::Above,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://rev-hook".into(),
+                enabled: true,
+            },
+            Some(admin.id),
+        )?;
+        let a_below = catalog.create_alert(
+            &CreateAlertInput {
+                name: "Revenue Below Goal".into(),
+                card_id: c.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(goal),
+                goal_comparison: GoalComparison::Below,
+                channel_type: AlertChannelType::Email,
+                channel_target: "cfo@example.com".into(),
+                enabled: true,
+            },
+            Some(admin.id),
+        )?;
+
+        let ev_above = evaluate_alert(&a_above, &c.name, &resp, &sink)?;
+        let ev_below = evaluate_alert(&a_below, &c.name, &resp, &sink)?;
+        let exp_obs = fixture.get("expected_observed").and_then(Value::as_f64);
+        if !ev_above.triggered
+            || ev_below.triggered
+            || ev_above.observed_value != exp_obs
+            || sink.recorded().len() != 1
+        {
+            return Ok((false, "goal alert evaluation mismatch".into()));
+        }
+        Ok((
+            true,
+            format!(
+                "goal_value alert verified (observed={:?}, above=triggered, below=suppressed)",
+                ev_above.observed_value
+            ),
+        ))
+    }
+}
+
+fn eval_saved_models_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Models DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@models.local", "pw")?;
+
+    let model = catalog.create_card(
+        &CreateCardInput {
+            name: "Paid Orders Model".into(),
+            description: Some("Filtered paid orders".into()),
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: fixture
+                .get("model_query")
+                .cloned()
+                .ok_or("missing model_query")?,
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(admin.id),
+    )?;
+    if !model.is_model || catalog.list_models()?.len() != 1 {
+        return Ok((false, "saved model persistence mismatch".into()));
+    }
+
+    let derived = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", model.id),
+            "breakout": [["field", "country"]],
+            "aggregation": [["sum", ["field", "revenue"]]],
+            "order-by": [["desc", ["aggregation", 0]]]
+        }
+    });
+    let prep =
+        catalog.authorize_and_prepare_query(Some(&admin), db.id, &derived, Dialect::Sqlite)?;
+    let resp = engine.execute_compiled(&prep.compiled)?;
+    let actual = Value::Array(resp.data.rows.iter().cloned().map(Value::Array).collect());
+    if Some(&actual) != fixture.get("expected_rows") {
+        return Ok((
+            false,
+            format!("saved model derived rows mismatch: {actual:?}"),
+        ));
+    }
+    Ok((
+        true,
+        format!(
+            "Saved Model card__{} expanded to nested source-query ({} rows exact)",
+            model.id, resp.row_count
+        ),
+    ))
+}
+
+fn eval_audit_log_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Audit DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@audit.local", "pw")?;
+
+    catalog.record_audit_event(
+        Some(admin.id),
+        "login",
+        None,
+        Some("user"),
+        Some(&admin.id.to_string()),
+        &json!({"email": admin.email}),
+        "ok",
+        1,
+    )?;
+    catalog.record_audit_event(
+        Some(admin.id),
+        "dataset_query",
+        Some(db.id),
+        Some("database"),
+        Some(&db.id.to_string()),
+        &json!({"row_count": 1}),
+        "ok",
+        2,
+    )?;
+    catalog.record_audit_event(
+        Some(admin.id),
+        "dataset_query",
+        Some(db.id),
+        Some("database"),
+        Some(&db.id.to_string()),
+        &json!({"error": "denied access to secret_payroll"}),
+        "denied",
+        0,
+    )?;
+
+    let entries = catalog.list_audit_logs(10)?;
+    if entries.len() != 3 || entries[0].status != "denied" || entries[2].action != "login" {
+        return Ok((
+            false,
+            format!("audit log order/content mismatch: {entries:?}"),
+        ));
+    }
+    Ok((
+        true,
+        "3 persistent audit events recorded & retrieved in reverse-chronological order".into(),
+    ))
+}
+
+fn eval_sandbox_exports_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Export SB DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let grp = catalog.create_group("Export Tenants")?;
+    let u = catalog.create_user("acme@exp.local", "Acme", "Exp", "pw", false)?;
+    catalog.add_user_to_group(u.id, grp.id)?;
+    catalog.set_user_attribute(u.id, "tenant_id", "acme")?;
+    let u = catalog.get_user(u.id)?;
+    catalog.set_table_permission(grp.id, db.id, "accounts", PermissionLevel::Read)?;
+
+    let allowed: Vec<String> = fixture
+        .get("allowed_fields")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "accounts".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(allowed),
+    })?;
+
+    let prep = catalog.authorize_and_prepare_query(
+        Some(&u),
+        db.id,
+        &json!({"type": "query", "query": {"source-table": "accounts", "order-by": [["asc", ["field", "id"]]]}}),
+        Dialect::Sqlite,
+    )?;
+    let resp = engine.execute_compiled(&prep.compiled)?;
+    let csv = dataset_to_csv(&resp)?;
+    let json_str = dataset_to_json(&resp)?;
+    let xlsx = dataset_to_xlsx(&resp)?;
+    let xlsx_txt = String::from_utf8_lossy(&xlsx);
+
+    for (fmt, text) in [
+        ("CSV", csv.as_str()),
+        ("JSON", json_str.as_str()),
+        ("XLSX", xlsx_txt.as_ref()),
+    ] {
+        if text.contains("Globex") || text.contains("secret-") {
+            return Ok((
+                false,
+                format!("{fmt} export leaked foreign tenant or restricted field!"),
+            ));
+        }
+        if !text.contains("Acme Core") || !text.contains("Acme EU") {
+            return Ok((false, format!("{fmt} export missing expected acme rows")));
+        }
+    }
+    Ok((
+        true,
+        "Sandboxed CSV, JSON, and XLSX exports strictly isolated to acme allowed fields".into(),
+    ))
+}
+
+fn eval_e2e_bi_pipeline_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Primary BI", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@e2e.local", "pw")?;
+
+    let model = catalog.create_card(
+        &CreateCardInput {
+            name: "Product Sales Model".into(),
+            description: None,
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: json!({
+                "database": db.id,
+                "type": "query",
+                "query": {
+                    "source-table": "sales",
+                    "joins": [{
+                        "strategy": "inner-join",
+                        "source-table": "products",
+                        "alias": "p",
+                        "condition": ["=", ["field", "product_id"], ["field", "id", {"join-alias": "p"}]]
+                    }],
+                    "fields": [
+                        ["field", "region"],
+                        ["field", "category", {"join-alias": "p"}],
+                        ["field", "total"]
+                    ]
+                }
+            }),
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(admin.id),
+    )?;
+
+    let card = catalog.create_card(
+        &CreateCardInput {
+            name: "Regional Sales KPI".into(),
+            description: None,
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: json!({
+                "database": db.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", model.id),
+                    "aggregation": [["sum", ["field", "total"]]]
+                }
+            }),
+            display: "scalar".into(),
+            visualization_settings: json!({}),
+            is_model: false,
+        },
+        Some(admin.id),
+    )?;
+
+    let dash = catalog.create_dashboard(
+        &CreateDashboardInput {
+            name: "Revenue Command".into(),
+            description: None,
+            collection_id: None,
+            parameters: vec![json!({"id": "p_reg", "type": "category"})],
+        },
+        Some(admin.id),
+    )?;
+    let dc = catalog.add_card_to_dashboard(
+        dash.id,
+        &AddDashcardInput {
+            card_id: card.id,
+            row: 0,
+            col: 0,
+            size_x: 6,
+            size_y: 4,
+            parameter_mappings: vec![ParameterMapping {
+                parameter_id: "p_reg".into(),
+                card_id: Some(card.id),
+                target: json!(["dimension", ["field", "region"]]),
+            }],
+            visualization_settings: json!({}),
+        },
+    )?;
+
+    let eff = apply_parameters_to_dataset_query(
+        &card.dataset_query,
+        &dc.parameter_mappings,
+        &[json!({"id": "p_reg", "value": "US"})],
+    )?;
+    let prep = catalog.authorize_and_prepare_query(Some(&admin), db.id, &eff, Dialect::Sqlite)?;
+    let resp = engine.execute_compiled(&prep.compiled)?;
+    if resp.data.rows != vec![vec![json!(2200.0)]] {
+        return Ok((
+            false,
+            format!("e2e US total mismatch: {:?}", resp.data.rows),
+        ));
+    }
+
+    let alert = catalog.create_alert(
+        &CreateAlertInput {
+            name: "US Sales Milestone".into(),
+            card_id: card.id,
+            condition: AlertConditionType::Goal,
+            goal_value: Some(2000.0),
+            goal_comparison: GoalComparison::AboveOrEqual,
+            channel_type: AlertChannelType::Webhook,
+            channel_target: "mock://bi-hook".into(),
+            enabled: true,
+        },
+        Some(admin.id),
+    )?;
+    let sink = RecordingSink::new();
+    let eval = evaluate_alert(&alert, &card.name, &resp, &sink)?;
+    if !eval.triggered || sink.recorded().len() != 1 {
+        return Ok((false, "e2e alert failed to trigger".into()));
+    }
+    catalog.mark_alert_triggered(alert.id)?;
+    catalog.record_audit_event(
+        Some(admin.id),
+        "alert_triggered",
+        Some(db.id),
+        Some("alert"),
+        Some(&alert.id.to_string()),
+        &json!({"observed": 2200.0}),
+        "ok",
+        0,
+    )?;
+
+    Ok((
+        true,
+        "Model -> Card -> Dashboard param (US=2200.0) -> Goal Alert -> Audit Log verified".into(),
+    ))
+}
+
 fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
     let kind = fixture
         .get("kind")
@@ -816,6 +1765,16 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "rbac_enforcement" => eval_rbac_enforcement_fixture(fixture),
         "cards_dashboards" => eval_cards_dashboards_fixture(fixture),
         "cache_and_ids" => eval_cache_and_ids_fixture(fixture),
+        "pg_codecs" => eval_pg_codecs_fixture(fixture),
+        "pg_config_multidb" => eval_pg_config_multidb_fixture(fixture),
+        "sandbox_mbql" => eval_sandbox_mbql_fixture(fixture),
+        "sandbox_native" => eval_sandbox_native_fixture(fixture),
+        "sandbox_fields" => eval_sandbox_fields_fixture(fixture),
+        "alerts_eval" => eval_alerts_fixture(fixture),
+        "saved_models" => eval_saved_models_fixture(fixture),
+        "audit_log" => eval_audit_log_fixture(fixture),
+        "sandbox_exports" => eval_sandbox_exports_fixture(fixture),
+        "e2e_bi_pipeline" => eval_e2e_bi_pipeline_fixture(fixture),
         other => Err(format!("unknown fixture kind: {other}").into()),
     }
 }
@@ -858,6 +1817,24 @@ fn run_verify(
             elapsed_us,
             detail,
         });
+    }
+
+    if live_oracle {
+        let oracle_cases = pg_oracle::run_live_postgres_oracle_suite()?;
+        for oc in oracle_cases {
+            total_elapsed_us += oc.elapsed_us;
+            if oc.passed {
+                passed += 1;
+            }
+            results.push(CaseReport {
+                id: oc.id,
+                category: oc.category,
+                description: oc.description,
+                passed: oc.passed,
+                elapsed_us: oc.elapsed_us,
+                detail: oc.detail,
+            });
+        }
     }
 
     let total = results.len();

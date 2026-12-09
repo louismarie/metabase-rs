@@ -1,25 +1,28 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, dataset_to_csv, dataset_to_json, dataset_to_xlsx,
-    AddDashcardInput, Catalog, CreateCardInput, CreateDashboardInput, DatasetResponse,
-    PermissionLevel, QueryCache, QueryError, SqliteEngine, UserRecord, ADMIN_GROUP_ID,
-    DEFAULT_SESSION_TTL_SECS,
+    evaluate_alert, notification_audit_summary, AddDashcardInput, AlertChannelType, Catalog,
+    CreateAlertInput, CreateCardInput, CreateDashboardInput, DatabaseRecord, DatasetResponse,
+    Dialect, HttpWebhookSink, NotificationSink, PermissionLevel, PostgresConfig, PostgresDriver,
+    PreparedQuery, QueryCache, QueryError, RecordingSink, SqliteEngine, TableSandboxPolicy,
+    UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub db_path: PathBuf,
+    pub db_path: Option<PathBuf>,
+    pub pg_url: Option<String>,
     pub meta_db_path: Option<PathBuf>,
     pub host: String,
     pub port: u16,
@@ -34,7 +37,8 @@ pub struct ServerConfig {
 impl ServerConfig {
     pub fn for_db(db_path: PathBuf) -> Self {
         Self {
-            db_path,
+            db_path: Some(db_path),
+            pg_url: None,
             meta_db_path: None,
             host: "127.0.0.1".to_string(),
             port: 3000,
@@ -50,34 +54,77 @@ impl ServerConfig {
 pub struct ServerState {
     pub catalog: Mutex<Catalog>,
     pub cache: Mutex<QueryCache>,
+    pub session_cache: RwLock<BTreeMap<String, (UserRecord, Instant)>>,
+    pub dashboard_cache: RwLock<BTreeMap<i64, metabase_rs_core::DashboardRecord>>,
+    pub alert_sink: RecordingSink,
     pub default_db_id: i64,
     pub require_auth: bool,
 }
 
 impl ServerState {
+    fn invalidate_auth_and_query_caches(&self) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut s) = self.session_cache.write() {
+            s.clear();
+        }
+    }
+
+    fn invalidate_dashboard_cache(&self) {
+        if let Ok(mut d) = self.dashboard_cache.write() {
+            d.clear();
+        }
+    }
     pub fn initialize(config: &ServerConfig) -> Result<Self, Box<dyn std::error::Error>> {
-        // Verify primary analytics DB is readable.
-        let _ = SqliteEngine::open(&config.db_path)?;
+        if config.db_path.is_none() && config.pg_url.is_none() {
+            return Err("ServerConfig requires at least db_path or pg_url".into());
+        }
+
+        if let Some(path) = &config.db_path {
+            // Verify primary SQLite analytics DB is readable.
+            let _ = SqliteEngine::open(path)?;
+        }
 
         let catalog = match &config.meta_db_path {
             Some(path) if path.to_string_lossy() == ":memory:" => Catalog::in_memory()?,
             Some(path) => Catalog::open(path)?,
             None => {
-                let mut meta_path = config.db_path.clone();
-                let file_name = config
-                    .db_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("analytics.sqlite");
-                meta_path.set_file_name(format!("{file_name}.metabase.sqlite"));
-                Catalog::open(meta_path)?
+                if let Some(db_path) = &config.db_path {
+                    let mut meta_path = db_path.clone();
+                    let file_name = db_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("analytics.sqlite");
+                    meta_path.set_file_name(format!("{file_name}.metabase.sqlite"));
+                    Catalog::open(meta_path)?
+                } else {
+                    Catalog::open("metabase_rs.catalog.sqlite")?
+                }
             }
         };
 
         let _ = catalog.ensure_admin_user(&config.admin_email, &config.admin_password)?;
-        let db_path_str = config.db_path.to_string_lossy().into_owned();
-        let db_rec = catalog.register_sqlite_database("Analytics DB", &db_path_str)?;
-        let _ = catalog.sync_database_schema(db_rec.id)?;
+
+        let mut default_db_id: Option<i64> = None;
+
+        if let Some(path) = &config.db_path {
+            let db_path_str = path.to_string_lossy().into_owned();
+            let db_rec = catalog.register_sqlite_database("Analytics DB", &db_path_str)?;
+            let _ = catalog.sync_database_schema(db_rec.id)?;
+            default_db_id = Some(db_rec.id);
+        }
+
+        if let Some(pg_url) = &config.pg_url {
+            let pg_cfg = PostgresConfig::from_uri(pg_url)?;
+            let driver = PostgresDriver::connect_config(&pg_cfg)?;
+            driver.ping()?;
+            let pg_rec = catalog.register_postgres_database("PostgreSQL DB", &pg_cfg)?;
+            let _ = catalog.sync_postgres_driver(pg_rec.id, &driver)?;
+            if default_db_id.is_none() {
+                default_db_id = Some(pg_rec.id);
+            }
+        }
 
         Ok(Self {
             catalog: Mutex::new(catalog),
@@ -85,7 +132,10 @@ impl ServerState {
                 config.cache_max_entries,
                 Duration::from_secs(config.cache_ttl_secs),
             )),
-            default_db_id: db_rec.id,
+            session_cache: RwLock::new(BTreeMap::new()),
+            dashboard_cache: RwLock::new(BTreeMap::new()),
+            alert_sink: RecordingSink::new(),
+            default_db_id: default_db_id.unwrap_or(1),
             require_auth: config.require_auth,
         })
     }
@@ -226,9 +276,14 @@ pub fn serve(config: &ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&addr)?;
     let bound_addr = listener.local_addr()?;
+    let db_summary = match (&config.db_path, &config.pg_url) {
+        (Some(p), Some(_)) => format!("{}, postgres", p.display()),
+        (Some(p), None) => p.display().to_string(),
+        (None, Some(_)) => "postgres".to_string(),
+        (None, None) => "none".to_string(),
+    };
     eprintln!(
-        "metabase-rs listening on http://{bound_addr} (db: {}, auth: {})",
-        config.db_path.display(),
+        "metabase-rs listening on http://{bound_addr} (db: {db_summary}, auth: {})",
         if config.require_auth {
             "required"
         } else {
@@ -242,13 +297,42 @@ pub fn serve_listener(
     listener: TcpListener,
     state: Arc<ServerState>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)> =
+        Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8);
+
+    for _ in 0..worker_count {
+        let q = Arc::clone(&queue);
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            let stream = {
+                let Ok(mut guard) = q.0.lock() else {
+                    break;
+                };
+                while guard.is_empty() {
+                    match q.1.wait(guard) {
+                        Ok(g) => guard = g,
+                        Err(_) => return,
+                    }
+                }
+                guard.pop_front()
+            };
+            if let Some(s) = stream {
+                let _ = handle_connection(s, &st);
+            }
+        });
+    }
+
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let state_clone = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &state_clone);
-                });
+                let _ = stream.set_nodelay(true);
+                if let Ok(mut guard) = queue.0.lock() {
+                    guard.push_back(stream);
+                    queue.1.notify_one();
+                }
             }
             Err(err) => {
                 eprintln!("accept error: {err}");
@@ -376,8 +460,14 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         // Users (admin)
         ("GET", ["api", "user"]) => handle_list_users(current_user.as_ref(), state),
         ("POST", ["api", "user"]) => handle_create_user(current_user.as_ref(), &req.body, state),
+        ("GET", ["api", "user", id_str, "attributes"]) => {
+            handle_get_user_attributes(current_user.as_ref(), id_str, state)
+        }
+        ("PUT" | "POST", ["api", "user", id_str, "attributes"]) => {
+            handle_set_user_attributes(current_user.as_ref(), id_str, &req.body, state)
+        }
 
-        // RBAC permissions (admin)
+        // RBAC permissions & sandboxing (admin)
         ("GET", ["api", "permissions", "group"]) => handle_list_groups(state),
         ("POST", ["api", "permissions", "group"]) => {
             handle_create_group(current_user.as_ref(), &req.body, state)
@@ -388,23 +478,33 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("PUT" | "POST", ["api", "permissions", "table"]) => {
             handle_set_table_permission(current_user.as_ref(), &req.body, state)
         }
+        ("GET", ["api", "permissions", "sandbox"]) => {
+            handle_list_sandboxes(current_user.as_ref(), state)
+        }
+        ("PUT" | "POST", ["api", "permissions", "sandbox"]) => {
+            handle_set_sandbox(current_user.as_ref(), &req.body, state)
+        }
 
         // Collections
         ("GET", ["api", "collection"]) => handle_list_collections(state),
         ("POST", ["api", "collection"]) => handle_create_collection(&req.body, state),
 
-        // Databases & schema introspection
+        // Databases & schema introspection (SQLite + PostgreSQL)
         ("GET", ["api", "database"]) => handle_list_databases(state),
         ("POST", ["api", "database"]) => {
             handle_register_database(current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "database", "validate"]) => {
+            handle_validate_database(current_user.as_ref(), &req.body, state)
         }
         ("GET", ["api", "database", id_str, "metadata"]) => handle_database_metadata(id_str, state),
         ("POST", ["api", "database", id_str, "sync_schema"]) => {
             handle_sync_database_schema(id_str, state)
         }
 
-        // Cards (Saved Questions)
+        // Cards (Saved Questions) & Models
         ("GET", ["api", "card"]) => handle_list_cards(state),
+        ("GET", ["api", "model"]) => handle_list_models(state),
         ("POST", ["api", "card"]) => handle_create_card(current_user.as_ref(), &req.body, state),
         ("GET", ["api", "card", id_str]) => handle_get_card(id_str, state),
         ("DELETE", ["api", "card", id_str]) => handle_delete_card(id_str, state),
@@ -436,6 +536,18 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             state,
             DatasetExport::Xlsx,
         ),
+
+        // Alerts / Pulses
+        ("GET", ["api", "alert"]) => handle_list_alerts(state),
+        ("POST", ["api", "alert"]) => handle_create_alert(current_user.as_ref(), &req.body, state),
+        ("GET", ["api", "alert", "deliveries"]) => handle_list_alert_deliveries(state),
+        ("DELETE", ["api", "alert", id_str]) => handle_delete_alert(id_str, state),
+        ("POST", ["api", "alert", id_str, "evaluate"]) => {
+            handle_evaluate_alert(id_str, current_user.as_ref(), state)
+        }
+
+        // Audit Log (admin)
+        ("GET", ["api", "audit"]) => handle_list_audit_logs(current_user.as_ref(), state),
 
         // Dashboards
         ("GET", ["api", "dashboard"]) => handle_list_dashboards(state),
@@ -500,12 +612,27 @@ fn authenticate_request(
     required: bool,
 ) -> Result<Option<UserRecord>, HttpResponse> {
     if let Some(token) = req.session_token() {
+        if let Ok(sc) = state.session_cache.read() {
+            if let Some((cached_user, expires_at)) = sc.get(&token) {
+                if Instant::now() < *expires_at {
+                    return Ok(Some(cached_user.clone()));
+                }
+            }
+        }
         let catalog = state
             .catalog
             .lock()
             .map_err(|_| internal_error("catalog lock poisoned"))?;
         match catalog.get_user_by_session(&token) {
-            Ok(user) => Ok(Some(user)),
+            Ok(user) => {
+                if let Ok(mut sc) = state.session_cache.write() {
+                    sc.insert(
+                        token,
+                        (user.clone(), Instant::now() + Duration::from_secs(5)),
+                    );
+                }
+                Ok(Some(user))
+            }
             Err(err) => Err(HttpResponse::from_error(err)),
         }
     } else if required {
@@ -558,19 +685,34 @@ fn handle_login(body: &[u8], state: &ServerState) -> HttpResponse {
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.authenticate(username, password, DEFAULT_SESSION_TTL_SECS) {
-        Ok(session) => HttpResponse::json(200, "OK", &json!({"id": session.id})).with_header(
-            "Set-Cookie",
-            format!(
-                "metabase.SESSION={}; Path=/; HttpOnly; SameSite=Lax",
-                session.id
-            ),
-        ),
+        Ok(session) => {
+            let _ = catalog.record_audit_event(
+                Some(session.user_id),
+                "login",
+                None,
+                Some("user"),
+                Some(&session.user_id.to_string()),
+                &json!({"email": username}),
+                "ok",
+                0,
+            );
+            HttpResponse::json(200, "OK", &json!({"id": session.id})).with_header(
+                "Set-Cookie",
+                format!(
+                    "metabase.SESSION={}; Path=/; HttpOnly; SameSite=Lax",
+                    session.id
+                ),
+            )
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
 fn handle_logout(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     if let Some(tok) = req.session_token() {
+        if let Ok(mut sc) = state.session_cache.write() {
+            sc.remove(&tok);
+        }
         if let Ok(catalog) = state.catalog.lock() {
             let _ = catalog.revoke_session(&tok);
         }
@@ -694,11 +836,14 @@ fn handle_add_membership(
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.add_user_to_group(user_id, group_id) {
-        Ok(()) => HttpResponse::json(
-            200,
-            "OK",
-            &json!({"user_id": user_id, "group_id": group_id}),
-        ),
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({"user_id": user_id, "group_id": group_id}),
+            )
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -739,16 +884,19 @@ fn handle_set_table_permission(
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.set_table_permission(group_id, database_id, table_name, level) {
-        Ok(()) => HttpResponse::json(
-            200,
-            "OK",
-            &json!({
-                "group_id": group_id,
-                "database_id": database_id,
-                "table_name": table_name,
-                "access": level.as_str()
-            }),
-        ),
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "group_id": group_id,
+                    "database_id": database_id,
+                    "table_name": table_name,
+                    "access": level.as_str()
+                }),
+            )
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -807,27 +955,439 @@ fn handle_register_database(
         Err(resp) => return resp,
     };
     let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
-    let path = payload
-        .get("path")
+    let engine = payload
+        .get("engine")
         .and_then(Value::as_str)
-        .or_else(|| {
-            payload
-                .get("details")
-                .and_then(|d| d.get("db"))
+        .unwrap_or("sqlite")
+        .trim()
+        .to_ascii_lowercase();
+
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+
+    let registered = match engine.as_str() {
+        "postgres" | "postgresql" | "pg" => {
+            let details_val = payload.get("details").unwrap_or(&payload);
+            let pg_cfg = match PostgresConfig::from_details(details_val) {
+                Ok(c) => c,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            catalog.register_postgres_database(name, &pg_cfg)
+        }
+        "sqlite" | "sqlite3" => {
+            let path = payload
+                .get("path")
                 .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    if path.trim().is_empty() {
-        return bad_request("missing 'path' or 'details.db'");
+                .or_else(|| {
+                    payload
+                        .get("details")
+                        .and_then(|d| d.get("db"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            if path.trim().is_empty() {
+                return bad_request("missing 'path' or 'details.db'");
+            }
+            catalog.register_sqlite_database(name, path)
+        }
+        other => {
+            return bad_request(&format!("unsupported database engine: {other}"));
+        }
+    };
+
+    match registered {
+        Ok(db) => {
+            let _ = catalog.sync_database_schema(db.id);
+            let _ = catalog.record_audit_event(
+                user.map(|u| u.id),
+                "database_register",
+                Some(db.id),
+                Some("database"),
+                Some(&db.id.to_string()),
+                &json!({"name": db.name, "engine": db.engine}),
+                "ok",
+                0,
+            );
+            json_ok(&db)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_validate_database(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let details = payload.get("details").unwrap_or(&payload);
+    let engine = payload
+        .get("engine")
+        .and_then(Value::as_str)
+        .or_else(|| details.get("engine").and_then(Value::as_str))
+        .unwrap_or("sqlite")
+        .trim()
+        .to_ascii_lowercase();
+
+    match engine.as_str() {
+        "postgres" | "postgresql" | "pg" => {
+            let cfg = match PostgresConfig::from_details(details) {
+                Ok(c) => c,
+                Err(err) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"valid": false, "engine": "postgres", "error": err.to_string()}),
+                    );
+                }
+            };
+            match PostgresDriver::connect_config(&cfg).and_then(|d| d.ping()) {
+                Ok(()) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({"valid": true, "engine": "postgres", "host": cfg.host, "port": cfg.port, "dbname": cfg.dbname}),
+                ),
+                Err(err) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"valid": false, "engine": "postgres", "error": err.to_string()}),
+                ),
+            }
+        }
+        "sqlite" | "sqlite3" => {
+            let path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| details.get("db").and_then(Value::as_str))
+                .unwrap_or("");
+            if path.trim().is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"valid": false, "engine": "sqlite", "error": "missing 'path' or 'details.db'"}),
+                );
+            }
+            match SqliteEngine::open(path).and_then(|e| e.ping()) {
+                Ok(()) => {
+                    HttpResponse::json(200, "OK", &json!({"valid": true, "engine": "sqlite"}))
+                }
+                Err(err) => HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"valid": false, "engine": "sqlite", "error": err.to_string()}),
+                ),
+            }
+        }
+        other => HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"valid": false, "error": format!("unsupported engine: {other}")}),
+        ),
+    }
+}
+
+fn handle_get_user_attributes(
+    user: Option<&UserRecord>,
+    id_str: &str,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(uid) = id_str.parse::<i64>() else {
+        return bad_request("invalid user id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.get_user_attributes(uid) {
+        Ok(attrs) => json_ok(&attrs),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_set_user_attributes(
+    user: Option<&UserRecord>,
+    id_str: &str,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(uid) = id_str.parse::<i64>() else {
+        return bad_request("invalid user id");
+    };
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(obj) = payload
+        .get("attributes")
+        .and_then(Value::as_object)
+        .or_else(|| payload.as_object())
+    else {
+        return bad_request("expected JSON object of user attributes");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    for (k, v) in obj {
+        let val_str = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        if let Err(err) = catalog.set_user_attribute(uid, k, &val_str) {
+            return HttpResponse::from_error(err);
+        }
+    }
+    state.invalidate_auth_and_query_caches();
+    match catalog.get_user_attributes(uid) {
+        Ok(attrs) => json_ok(&attrs),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_sandboxes(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
     }
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
-    match catalog.register_sqlite_database(name, path) {
-        Ok(db) => {
-            let _ = catalog.sync_database_schema(db.id);
-            json_ok(&db)
+    match catalog.list_table_sandboxes(None) {
+        Ok(policies) => json_ok(&policies),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_set_sandbox(user: Option<&UserRecord>, body: &[u8], state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(group_id) = payload.get("group_id").and_then(Value::as_i64) else {
+        return bad_request("missing 'group_id'");
+    };
+    let database_id = payload
+        .get("database_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+    let table_name = payload
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let column_name = payload
+        .get("column_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let attribute_key = payload
+        .get("attribute_key")
+        .and_then(Value::as_str)
+        .unwrap_or(&column_name)
+        .to_string();
+    let allowed_fields = payload
+        .get("allowed_fields")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        });
+    let policy = TableSandboxPolicy {
+        group_id,
+        database_id,
+        table_name,
+        column_name,
+        attribute_key,
+        allowed_fields,
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.set_table_sandbox(&policy) {
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            json_ok(&policy)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_models(state: &ServerState) -> HttpResponse {
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_models() {
+        Ok(models) => json_ok(&models),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_alerts(state: &ServerState) -> HttpResponse {
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_alerts() {
+        Ok(alerts) => json_ok(&alerts),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_create_alert(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let input: CreateAlertInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid alert payload: {err}")),
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.create_alert(&input, user.map(|u| u.id)) {
+        Ok(alert) => json_ok(&alert),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_delete_alert(id_str: &str, state: &ServerState) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid alert id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.delete_alert(id) {
+        Ok(()) => HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new()),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_alert_deliveries(state: &ServerState) -> HttpResponse {
+    let deliveries = state.alert_sink.recorded();
+    json_ok(&deliveries)
+}
+
+fn handle_evaluate_alert(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(alert_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid alert id");
+    };
+
+    let (alert, card, db, prepared) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let alert = match catalog.get_alert(alert_id) {
+            Ok(a) => a,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let card = match catalog.get_card(alert.card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(card.database_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let dialect = match Dialect::from_name(&db.engine) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let prepared =
+            match catalog.authorize_and_prepare_query(user, db.id, &card.dataset_query, dialect) {
+                Ok(p) => p,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+        (alert, card, db, prepared)
+    };
+
+    let dataset = match execute_prepared_on_db(&db, &prepared) {
+        Ok(ds) => ds,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    let eval_res = if alert.channel_type == AlertChannelType::Webhook
+        && alert.channel_target.starts_with("http://")
+    {
+        let http_sink = HttpWebhookSink::default();
+        let res = evaluate_alert(&alert, &card.name, &dataset, &http_sink);
+        if let Ok(ref ok_res) = res {
+            if let Some(ref notif) = ok_res.notification {
+                let _ = state.alert_sink.deliver(notif);
+            }
+        }
+        res
+    } else {
+        evaluate_alert(&alert, &card.name, &dataset, &state.alert_sink)
+    };
+
+    match eval_res {
+        Ok(res) => {
+            if res.triggered {
+                if let Ok(catalog) = state.catalog.lock() {
+                    let _ = catalog.mark_alert_triggered(alert.id);
+                    if let Some(ref notif) = res.notification {
+                        let _ = catalog.record_audit_event(
+                            user.map(|u| u.id),
+                            "alert_triggered",
+                            Some(db.id),
+                            Some("alert"),
+                            Some(&alert.id.to_string()),
+                            &notification_audit_summary(notif),
+                            "ok",
+                            i64::try_from(dataset.running_time).unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            json_ok(&res)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_audit_logs(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_audit_logs(100) {
+        Ok(entries) => {
+            HttpResponse::json(200, "OK", &json!({"data": entries, "total": entries.len()}))
         }
         Err(err) => HttpResponse::from_error(err),
     }
@@ -1013,12 +1573,22 @@ fn handle_get_dashboard(id_str: &str, state: &ServerState) -> HttpResponse {
     let Ok(id) = id_str.parse::<i64>() else {
         return bad_request("invalid dashboard id");
     };
+    if let Ok(dc) = state.dashboard_cache.read() {
+        if let Some(dash) = dc.get(&id) {
+            return json_ok(dash);
+        }
+    }
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.get_dashboard(id) {
-        Ok(dash) => json_ok(&dash),
+        Ok(dash) => {
+            if let Ok(mut dc) = state.dashboard_cache.write() {
+                dc.insert(id, dash.clone());
+            }
+            json_ok(&dash)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -1036,7 +1606,10 @@ fn handle_add_dashboard_card(id_str: &str, body: &[u8], state: &ServerState) -> 
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.add_card_to_dashboard(dash_id, &input) {
-        Ok(dc) => json_ok(&dc),
+        Ok(dc) => {
+            state.invalidate_dashboard_cache();
+            json_ok(&dc)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -1066,6 +1639,26 @@ fn execute_http_dataset(
     execute_dataset_value(user, db_id, &req_json, state, export)
 }
 
+fn execute_prepared_on_db(
+    db: &DatabaseRecord,
+    prepared: &PreparedQuery,
+) -> Result<DatasetResponse, QueryError> {
+    match db.engine.to_ascii_lowercase().as_str() {
+        "sqlite" | "sqlite3" => {
+            let engine = SqliteEngine::open(&db.path)?;
+            engine.execute_compiled(&prepared.compiled)
+        }
+        "postgres" | "postgresql" | "pg" => {
+            let pg_cfg = PostgresConfig::from_details(&db.details)?;
+            let driver = PostgresDriver::connect_config(&pg_cfg)?;
+            driver.execute_compiled(&prepared.compiled)
+        }
+        other => Err(QueryError::UnsupportedDialect(format!(
+            "unsupported execution engine: {other}"
+        ))),
+    }
+}
+
 fn execute_dataset_value(
     user: Option<&UserRecord>,
     db_id: i64,
@@ -1073,8 +1666,21 @@ fn execute_dataset_value(
     state: &ServerState,
     export: DatasetExport,
 ) -> HttpResponse {
-    // 1. Resolve database path + enforce RBAC BEFORE checking cache or executing query.
-    let (db_path, resolved_query) = {
+    // 0. Fast-path per-user cache lookup (strictly keyed by user_id + db_id + canonical request;
+    //    entries are only inserted AFTER RBAC & sandbox authorization, and any permission,
+    //    membership, attribute, sandbox, or schema mutation clears the cache).
+    let fast_key = format!(
+        "u:{}|db:{db_id}|{}",
+        user.map(|u| u.id).unwrap_or(0),
+        serde_json::to_string(req_json).unwrap_or_default()
+    );
+    if let Some(hit) = state.cache.lock().ok().and_then(|mut c| c.get(&fast_key)) {
+        return format_dataset_response(&hit, export).with_header("X-Metabase-Cache", "HIT");
+    }
+
+    let t0 = Instant::now();
+    // 1. Resolve database engine + enforce RBAC, saved models & row/field sandboxing BEFORE execution.
+    let (db, prepared) = {
         let catalog = match state.catalog.lock() {
             Ok(c) => c,
             Err(_) => return internal_error("catalog lock poisoned"),
@@ -1083,38 +1689,67 @@ fn execute_dataset_value(
             Ok(d) => d,
             Err(err) => return HttpResponse::from_error(err),
         };
-        let resolved = if let Some(u) = user {
-            match catalog.authorize_and_resolve_query(u, db_id, req_json) {
-                Ok(q) => q,
-                Err(err) => return HttpResponse::from_error(err),
-            }
-        } else {
-            let (t_map, f_map) = catalog.id_maps_for_database(db_id).unwrap_or_default();
-            metabase_rs_core::resolve_mbql_ids(req_json, &t_map, &f_map)
+        let dialect = match Dialect::from_name(&db.engine) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
         };
-        (db.path, resolved)
+        let prepared = match catalog.authorize_and_prepare_query(user, db_id, req_json, dialect) {
+            Ok(p) => p,
+            Err(err) => {
+                if matches!(err, QueryError::Forbidden(_)) {
+                    let _ = catalog.record_audit_event(
+                        user.map(|u| u.id),
+                        "dataset_query",
+                        Some(db_id),
+                        Some("database"),
+                        Some(&db_id.to_string()),
+                        &json!({"error": err.to_string()}),
+                        "denied",
+                        i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+                    );
+                }
+                return HttpResponse::from_error(err);
+            }
+        };
+        (db, prepared)
     };
 
-    // 2. Check in-memory LRU TTL cache.
-    let cache_key = format!(
-        "db:{db_id}|{}",
-        serde_json::to_string(&resolved_query).unwrap_or_default()
-    );
-    let cached = state.cache.lock().ok().and_then(|mut c| c.get(&cache_key));
+    // 2. Check tenant-isolated canonical LRU TTL cache (shares hits across same-sandbox users).
+    let cached = state
+        .cache
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(&prepared.cache_key));
 
     let (dataset, cache_status) = if let Some(hit) = cached {
+        if let Ok(mut cache) = state.cache.lock() {
+            cache.put(fast_key, hit.clone());
+        }
         (hit, "HIT")
     } else {
-        let engine = match SqliteEngine::open(&db_path) {
-            Ok(e) => e,
-            Err(err) => return internal_error(&err.to_string()),
-        };
-        let fresh = match engine.execute_dataset_request(&resolved_query) {
+        let fresh = match execute_prepared_on_db(&db, &prepared) {
             Ok(res) => res,
             Err(err) => return HttpResponse::from_error(err),
         };
         if let Ok(mut cache) = state.cache.lock() {
-            cache.put(cache_key, fresh.clone());
+            cache.put(prepared.cache_key.clone(), fresh.clone());
+            cache.put(fast_key, fresh.clone());
+        }
+        if let Ok(catalog) = state.catalog.lock() {
+            let _ = catalog.record_audit_event(
+                user.map(|u| u.id),
+                "dataset_query",
+                Some(db_id),
+                Some("database"),
+                Some(&db_id.to_string()),
+                &json!({
+                    "engine": db.engine,
+                    "row_count": fresh.row_count,
+                    "sandboxed": !prepared.sandboxes.is_empty(),
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
         }
         (fresh, "MISS")
     };

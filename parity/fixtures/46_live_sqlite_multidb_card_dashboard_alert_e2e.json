@@ -1,0 +1,4 @@
+{
+  "kind": "e2e_bi_pipeline",
+  "setup_sql": "CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, category TEXT NOT NULL, unit_price REAL NOT NULL); CREATE TABLE sales (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), region TEXT NOT NULL, qty INTEGER NOT NULL, total REAL NOT NULL); INSERT INTO products VALUES (1, 'PRO-1', 'SaaS', 100.0), (2, 'ENT-1', 'Enterprise', 500.0); INSERT INTO sales VALUES (1, 1, 'EU', 3, 300.0), (2, 2, 'US', 4, 2000.0), (3, 1, 'US', 2, 200.0);"
+}

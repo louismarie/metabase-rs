@@ -1,0 +1,10 @@
+{
+  "kind": "sandbox_fields",
+  "setup_sql": "CREATE TABLE employees (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, department TEXT NOT NULL, salary REAL NOT NULL, ssn TEXT NOT NULL); INSERT INTO employees VALUES (1, 'acme', 'Alice', 'Engineering', 145000.0, '111-11-1111'), (2, 'acme', 'Bob', 'Sales', 110000.0, '222-22-2222'), (3, 'globex', 'Eve', 'Engineering', 160000.0, '333-33-3333');",
+  "allowed_fields": ["id", "name", "department"],
+  "expected_wildcard_cols": ["id", "name", "department"],
+  "expected_wildcard_rows": [
+    [1, "Alice", "Engineering"],
+    [2, "Bob", "Sales"]
+  ]
+}

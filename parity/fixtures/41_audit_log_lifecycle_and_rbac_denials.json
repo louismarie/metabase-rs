@@ -1,0 +1,4 @@
+{
+  "kind": "audit_log",
+  "setup_sql": "CREATE TABLE public_metrics (id INTEGER PRIMARY KEY, metric TEXT, val REAL); CREATE TABLE secret_payroll (id INTEGER PRIMARY KEY, salary REAL); INSERT INTO public_metrics VALUES (1, 'mrr', 50000.0); INSERT INTO secret_payroll VALUES (1, 180000.0);"
+}

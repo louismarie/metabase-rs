@@ -1,0 +1,5 @@
+{
+  "kind": "sandbox_exports",
+  "setup_sql": "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, account_name TEXT NOT NULL, mrr REAL NOT NULL, internal_note TEXT NOT NULL); INSERT INTO accounts VALUES (1, 'acme', 'Acme Core', 2500.0, 'secret-acme'), (2, 'acme', 'Acme EU', 1500.0, 'secret-eu'), (3, 'globex', 'Globex Prime', 9900.0, 'secret-globex');",
+  "allowed_fields": ["id", "account_name", "mrr"]
+}

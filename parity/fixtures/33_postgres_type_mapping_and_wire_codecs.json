@@ -1,0 +1,43 @@
+{
+  "kind": "pg_codecs",
+  "type_mappings": [
+    { "pg_type": "int2", "expected_base_type": "type/Integer" },
+    { "pg_type": "integer", "expected_base_type": "type/Integer" },
+    { "pg_type": "bigint", "expected_base_type": "type/Integer" },
+    { "pg_type": "numeric", "expected_base_type": "type/Decimal" },
+    { "pg_type": "decimal", "expected_base_type": "type/Decimal" },
+    { "pg_type": "double precision", "expected_base_type": "type/Float" },
+    { "pg_type": "real", "expected_base_type": "type/Float" },
+    { "pg_type": "boolean", "expected_base_type": "type/Boolean" },
+    { "pg_type": "uuid", "expected_base_type": "type/UUID" },
+    { "pg_type": "timestamp without time zone", "expected_base_type": "type/DateTime" },
+    { "pg_type": "timestamp with time zone", "expected_base_type": "type/DateTime" },
+    { "pg_type": "date", "expected_base_type": "type/Date" },
+    { "pg_type": "character varying", "expected_base_type": "type/Text" },
+    { "pg_type": "text", "expected_base_type": "type/Text" },
+    { "pg_type": "jsonb", "expected_base_type": "type/JSON" }
+  ],
+  "numeric_roundtrips": [
+    { "input": "0", "expected": 0 },
+    { "input": "42", "expected": 42 },
+    { "input": "-12345.67", "expected": -12345.67 },
+    { "input": "0.005", "expected": 0.005 },
+    { "input": "987654321.12", "expected": 987654321.12 }
+  ],
+  "date_roundtrips": [
+    "1970-01-01",
+    "2000-01-01",
+    "2024-02-29",
+    "2025-12-31"
+  ],
+  "timestamp_roundtrips": [
+    "2000-01-01T00:00:00Z",
+    "2025-03-15T14:30:45Z",
+    "2025-06-01T09:15:00.25Z"
+  ],
+  "uuid_roundtrips": [
+    "550e8400-e29b-41d4-a716-446655440000",
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff"
+  ]
+}

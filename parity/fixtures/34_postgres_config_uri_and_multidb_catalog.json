@@ -1,0 +1,9 @@
+{
+  "kind": "pg_config_multidb",
+  "pg_uri": "postgres://analyst:s3cr3t@127.0.0.1:5433/b2b_warehouse?sslmode=disable",
+  "expected_host": "127.0.0.1",
+  "expected_port": 5433,
+  "expected_dbname": "b2b_warehouse",
+  "expected_user": "analyst",
+  "sqlite_setup_sql": "CREATE TABLE local_events (id INTEGER PRIMARY KEY, kind TEXT, amount REAL); INSERT INTO local_events VALUES (1, 'click', 10.5);"
+}

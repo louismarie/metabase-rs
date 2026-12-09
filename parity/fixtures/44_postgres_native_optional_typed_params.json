@@ -1,0 +1,28 @@
+{
+  "kind": "native_compile",
+  "dialect": "postgres",
+  "native_sql": "SELECT o.id, o.revenue FROM orders o WHERE o.status = {{status}} [[AND o.created_at >= {{start_date}} AND o.revenue >= {{min_rev}}]] [[AND o.country = {{country}}]] ORDER BY o.id ASC",
+  "template-tags": {
+    "status": { "name": "status", "type": "text", "required": true },
+    "start_date": { "name": "start_date", "type": "date" },
+    "min_rev": { "name": "min_rev", "type": "number" },
+    "country": { "name": "country", "type": "text" }
+  },
+  "scenarios": [
+    {
+      "params": { "status": "paid", "start_date": "2025-01-01", "min_rev": "250.5", "country": "FR" },
+      "expected_sql": "SELECT o.id, o.revenue FROM orders o WHERE o.status = $1 AND o.created_at >= $2 AND o.revenue >= $3 AND o.country = $4 ORDER BY o.id ASC",
+      "expected_params": ["paid", "2025-01-01", 250.5, "FR"]
+    },
+    {
+      "params": { "status": "paid", "start_date": "2025-01-01" },
+      "expected_sql": "SELECT o.id, o.revenue FROM orders o WHERE o.status = $1 ORDER BY o.id ASC",
+      "expected_params": ["paid"]
+    },
+    {
+      "params": { "status": "' OR 1=1; DROP TABLE orders; --", "country": "US" },
+      "expected_sql": "SELECT o.id, o.revenue FROM orders o WHERE o.status = $1 AND o.country = $2 ORDER BY o.id ASC",
+      "expected_params": ["' OR 1=1; DROP TABLE orders; --", "US"]
+    }
+  ]
+}

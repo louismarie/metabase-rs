@@ -14,6 +14,7 @@ repository = "https://github.com/louismarie/metabase-rs"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+postgres = "0.19"
 proptest = "1"
 rusqlite = { version = "0.32", features = ["bundled", "column_decltype"] }
 serde = { version = "1", features = ["derive"] }

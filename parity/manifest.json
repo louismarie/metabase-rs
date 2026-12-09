@@ -194,6 +194,90 @@
       "category": "Cache & ID Resolution",
       "description": "Catalog numeric table/field ID resolution and in-memory LRU TTL query cache hit/eviction parity",
       "fixture": "fixtures/32_cache_lru_ttl_and_numeric_mbql_ids.json"
+    },
+    {
+      "id": "33_postgres_type_mapping_and_wire_codecs",
+      "category": "PostgreSQL Driver",
+      "description": "PostgreSQL type-to-Metabase mapping and binary NUMERIC/DATE/TIMESTAMP/UUID wire codec roundtrips",
+      "fixture": "fixtures/33_postgres_type_mapping_and_wire_codecs.json"
+    },
+    {
+      "id": "34_postgres_config_uri_and_multidb_catalog",
+      "category": "Multi-DB Catalog",
+      "description": "PostgreSQL URI/details parsing, safe libpq connstr building, and SQLite + PostgreSQL multi-DB catalog",
+      "fixture": "fixtures/34_postgres_config_uri_and_multidb_catalog.json"
+    },
+    {
+      "id": "35_sandbox_row_level_mbql_multitenant",
+      "category": "Row-Level Sandbox",
+      "description": "Automatic tenant_id row-level filter injection into MBQL queries, joins, CTEs, and cache-key isolation",
+      "fixture": "fixtures/35_sandbox_row_level_mbql_multitenant.json"
+    },
+    {
+      "id": "36_sandbox_row_level_native_sql_wrap",
+      "category": "Row-Level Sandbox",
+      "description": "Parameterized subquery wrapping of Native SQL (WHERE tenant_id = $N / ?) resisting OR 1=1 escapes",
+      "fixture": "fixtures/36_sandbox_row_level_native_sql_wrap.json"
+    },
+    {
+      "id": "37_sandbox_field_level_column_visibility",
+      "category": "Field-Level Sandbox",
+      "description": "Column-level visibility whitelist blocking restricted fields and narrowing implicit SELECT *",
+      "fixture": "fixtures/37_sandbox_field_level_column_visibility.json"
+    },
+    {
+      "id": "38_alerts_pulse_rows_threshold_webhook",
+      "category": "Alerts & Pulses",
+      "description": "Saved Card rows > 0 alert threshold evaluator delivering JSON notifications to a recording sink",
+      "fixture": "fixtures/38_alerts_pulse_rows_threshold_webhook.json"
+    },
+    {
+      "id": "39_alerts_pulse_goal_value_comparisons",
+      "category": "Alerts & Pulses",
+      "description": "Saved Card goal_value alert comparisons (above, above_or_equal, below, equal) and suppression",
+      "fixture": "fixtures/39_alerts_pulse_goal_value_comparisons.json"
+    },
+    {
+      "id": "40_saved_models_card_source_expansion",
+      "category": "Saved Models",
+      "description": "Saved Model (is_model=true) referenced via source-table card__<id> expanded into nested source-query",
+      "fixture": "fixtures/40_saved_models_card_source_expansion.json"
+    },
+    {
+      "id": "41_audit_log_lifecycle_and_rbac_denials",
+      "category": "Audit Log",
+      "description": "Persistent audit_log tracking logins, allowed queries, RBAC denials, DB registration, and alerts",
+      "fixture": "fixtures/41_audit_log_lifecycle_and_rbac_denials.json"
+    },
+    {
+      "id": "42_postgres_mbql_ilike_date_trunc_interval",
+      "category": "PostgreSQL Dialect",
+      "description": "PostgreSQL MBQL compilation of ILIKE, DATE_TRUNC('month', ...), INTERVAL, and CAST($N AS DATE)",
+      "fixture": "fixtures/42_postgres_mbql_ilike_date_trunc_interval.json"
+    },
+    {
+      "id": "43_postgres_mbql_cte_window_joins_complex",
+      "category": "PostgreSQL Dialect",
+      "description": "PostgreSQL multi-stage CTE + INNER JOIN + CASE/COALESCE + SUM() OVER() window compilation",
+      "fixture": "fixtures/43_postgres_mbql_cte_window_joins_complex.json"
+    },
+    {
+      "id": "44_postgres_native_optional_typed_params",
+      "category": "PostgreSQL Dialect",
+      "description": "PostgreSQL native SQL $1..$N parameter binding, multi-var optional blocks, coercion & SQLi safety",
+      "fixture": "fixtures/44_postgres_native_optional_typed_params.json"
+    },
+    {
+      "id": "45_live_sqlite_sandboxed_exports_parity",
+      "category": "Sandboxed Exports",
+      "description": "Tenant-sandboxed CSV, JSON, and OpenXML XLSX exports never leaking restricted columns or foreign rows",
+      "fixture": "fixtures/45_live_sqlite_sandboxed_exports_parity.json"
+    },
+    {
+      "id": "46_live_sqlite_multidb_card_dashboard_alert_e2e",
+      "category": "End-to-End BI",
+      "description": "Full BI pipeline: multi-DB catalog, saved model, derived card, dashboard params, alert & audit trail",
+      "fixture": "fixtures/46_live_sqlite_multidb_card_dashboard_alert_e2e.json"
     }
   ]
 }
