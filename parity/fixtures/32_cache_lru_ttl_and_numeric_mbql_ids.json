@@ -1,0 +1,4 @@
+{
+  "kind": "cache_and_ids",
+  "setup_sql": "CREATE TABLE metrics (id INTEGER PRIMARY KEY, label TEXT, val REAL); INSERT INTO metrics VALUES (1, 'a', 10.0), (2, 'b', 20.0), (3, 'c', 30.0);"
+}

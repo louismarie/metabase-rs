@@ -2,15 +2,17 @@
 
 use clap::{Parser, Subcommand};
 use metabase_rs_core::{
-    compile_mbql, compile_native_sql, dataset_to_csv, dataset_to_json, Dialect, SqlValue,
-    SqliteEngine, TemplateTag,
+    apply_drill_through, apply_parameters_to_dataset_query, compile_mbql, compile_native_sql,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, hash_password, resolve_mbql_ids,
+    verify_password, AddDashcardInput, Catalog, CreateCardInput, CreateDashboardInput, Dialect,
+    PermissionLevel, QueryCache, QueryError, SqlValue, SqliteEngine, TemplateTag,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(name = "metabase_rs-parity")]
@@ -119,9 +121,22 @@ fn check_sql_assertions(
 }
 
 fn eval_mbql_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
-    let mbql = fixture
+    let raw_mbql = fixture
         .get("mbql")
         .ok_or("mbql fixture missing 'mbql' field")?;
+    let drilled_mbql;
+    let mbql = if let Some(drill) = fixture.get("drill_through").and_then(Value::as_object) {
+        let filters = drill
+            .get("filters")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let breakout = drill.get("breakout").and_then(Value::as_array).cloned();
+        drilled_mbql = apply_drill_through(raw_mbql, &filters, breakout.as_deref())?;
+        &drilled_mbql
+    } else {
+        raw_mbql
+    };
 
     if let Some(dialects_map) = fixture.get("dialects").and_then(Value::as_object) {
         let mut summary = Vec::new();
@@ -416,6 +431,34 @@ fn eval_single_sqlite_check(
             ));
         }
     }
+    if let Some(exp_xlsx) = spec.get("expected_xlsx_contains").and_then(Value::as_array) {
+        let xlsx_bytes = dataset_to_xlsx(&resp)?;
+        if !xlsx_bytes.starts_with(b"PK\x03\x04") {
+            return Ok((
+                false,
+                "XLSX output missing ZIP local file header magic PK\\x03\\x04".to_string(),
+                resp.row_count,
+            ));
+        }
+        let xlsx_bytes_2 = dataset_to_xlsx(&resp)?;
+        if xlsx_bytes != xlsx_bytes_2 {
+            return Ok((
+                false,
+                "XLSX output is not deterministic across repeated runs".to_string(),
+                resp.row_count,
+            ));
+        }
+        let text = String::from_utf8_lossy(&xlsx_bytes);
+        for tok in exp_xlsx.iter().filter_map(Value::as_str) {
+            if !text.contains(tok) {
+                return Ok((
+                    false,
+                    format!("XLSX archive missing expected XML token `{tok}`"),
+                    resp.row_count,
+                ));
+            }
+        }
+    }
 
     Ok((
         true,
@@ -426,6 +469,327 @@ fn eval_single_sqlite_check(
             resp.data.cols.len()
         ),
         resp.row_count,
+    ))
+}
+
+fn eval_catalog_introspection_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("catalog_introspection fixture missing 'setup_sql'")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Parity DB", ":memory:")?;
+    let meta = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+
+    if let Some(exp_tables) = fixture.get("expected_table_count").and_then(Value::as_u64) {
+        if meta.tables.len() != exp_tables as usize {
+            return Ok((
+                false,
+                format!("expected {} tables, got {}", exp_tables, meta.tables.len()),
+            ));
+        }
+    }
+
+    let mut checked_fields = 0usize;
+    if let Some(checks) = fixture.get("expected_semantics").and_then(Value::as_array) {
+        for chk in checks {
+            let tbl_name = chk.get("table").and_then(Value::as_str).unwrap_or("");
+            let col_name = chk.get("column").and_then(Value::as_str).unwrap_or("");
+            let exp_sem = chk.get("semantic_type").and_then(Value::as_str);
+            let exp_has_fk = chk
+                .get("expect_fk_target")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let Some(tbl) = meta.tables.iter().find(|t| t.name == tbl_name) else {
+                return Ok((false, format!("missing introspected table '{tbl_name}'")));
+            };
+            let Some(fld) = tbl.fields.iter().find(|f| f.name == col_name) else {
+                return Ok((
+                    false,
+                    format!("missing introspected field '{tbl_name}.{col_name}'"),
+                ));
+            };
+            if fld.semantic_type.as_deref() != exp_sem {
+                return Ok((
+                    false,
+                    format!(
+                        "{tbl_name}.{col_name}: expected semantic_type {exp_sem:?}, got {:?}",
+                        fld.semantic_type
+                    ),
+                ));
+            }
+            if exp_has_fk && fld.fk_target_field_id.is_none() {
+                return Ok((
+                    false,
+                    format!("{tbl_name}.{col_name}: expected resolved fk_target_field_id"),
+                ));
+            }
+            checked_fields += 1;
+        }
+    }
+
+    Ok((
+        true,
+        format!(
+            "{} tables introspected, {checked_fields} semantic types verified",
+            meta.tables.len()
+        ),
+    ))
+}
+
+fn eval_auth_sessions_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let email = fixture
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or("admin@parity.local");
+    let password = fixture
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("secret-123");
+
+    let h1 = hash_password(password)?;
+    let h2 = hash_password(password)?;
+    if h1 == h2 {
+        return Ok((
+            false,
+            "password hashes must use distinct random salts".into(),
+        ));
+    }
+    if !verify_password(password, &h1) || verify_password("wrong-pass", &h1) {
+        return Ok((false, "PBKDF2 password verification failed".into()));
+    }
+
+    let catalog = Catalog::in_memory()?;
+    let user = catalog.create_user(email, "Parity", "Admin", password, true)?;
+    let sess = catalog.authenticate(email, password, 3600)?;
+    let resolved = catalog.get_user_by_session(&sess.id)?;
+    if resolved.id != user.id || !resolved.is_superuser {
+        return Ok((false, "session user lookup mismatch".into()));
+    }
+    if !matches!(
+        catalog.authenticate(email, "bad-password", 3600),
+        Err(QueryError::Unauthorized(_))
+    ) {
+        return Ok((false, "invalid password was not rejected".into()));
+    }
+    catalog.revoke_session(&sess.id)?;
+    if !matches!(
+        catalog.get_user_by_session(&sess.id),
+        Err(QueryError::Unauthorized(_))
+    ) {
+        return Ok((false, "revoked session remained valid".into()));
+    }
+
+    Ok((
+        true,
+        "salted PBKDF2-HMAC-SHA256 + session lifecycle verified".to_string(),
+    ))
+}
+
+fn eval_rbac_enforcement_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("rbac fixture missing 'setup_sql'")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("RBAC DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+
+    let group_name = fixture
+        .get("group")
+        .and_then(Value::as_str)
+        .unwrap_or("Analysts");
+    let group = catalog.create_group(group_name)?;
+    let user = catalog.create_user("analyst@parity.local", "Ana", "Lyst", "pw123", false)?;
+    catalog.add_user_to_group(user.id, group.id)?;
+    let user = catalog.get_user(user.id)?;
+
+    if let Some(grants) = fixture.get("permissions").and_then(Value::as_array) {
+        for g in grants {
+            let table = g.get("table").and_then(Value::as_str).unwrap_or("*");
+            let access = g.get("access").and_then(Value::as_str).unwrap_or("deny");
+            let level = PermissionLevel::from_str_level(access)?;
+            catalog.set_table_permission(group.id, db.id, table, level)?;
+        }
+    }
+
+    let checks = fixture
+        .get("checks")
+        .and_then(Value::as_array)
+        .ok_or("rbac fixture missing 'checks'")?;
+    for (idx, chk) in checks.iter().enumerate() {
+        let query = chk.get("query").ok_or("rbac check missing 'query'")?;
+        let expect_allow = chk
+            .get("expect_allow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let res = catalog.authorize_and_resolve_query(&user, db.id, query);
+        match (expect_allow, res) {
+            (true, Ok(_)) => {}
+            (false, Err(QueryError::Forbidden(_))) => {}
+            (true, Err(err)) => {
+                return Ok((false, format!("check[{idx}]: expected allow, got {err}")));
+            }
+            (false, Ok(_)) => {
+                return Ok((
+                    false,
+                    format!("check[{idx}]: expected Forbidden, but query was allowed"),
+                ));
+            }
+            (false, Err(other)) => {
+                return Ok((
+                    false,
+                    format!("check[{idx}]: expected Forbidden, got {other}"),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        format!("{} RBAC policy checks verified", checks.len()),
+    ))
+}
+
+fn eval_cards_dashboards_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("cards_dashboards fixture missing 'setup_sql'")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("BI DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@bi.local", "pw123")?;
+    let col = catalog.create_collection("Executive", Some("KPIs"), None, None)?;
+
+    let card_input: CreateCardInput = serde_json::from_value(
+        fixture
+            .get("card")
+            .cloned()
+            .ok_or("cards_dashboards fixture missing 'card'")?,
+    )?;
+    let card = catalog.create_card(&card_input, Some(admin.id))?;
+    let dash_input: CreateDashboardInput = serde_json::from_value(
+        fixture
+            .get("dashboard")
+            .cloned()
+            .ok_or("cards_dashboards fixture missing 'dashboard'")?,
+    )?;
+    let dash = catalog.create_dashboard(&dash_input, Some(admin.id))?;
+
+    let mut dc_val = fixture
+        .get("dashcard")
+        .cloned()
+        .ok_or("cards_dashboards fixture missing 'dashcard'")?;
+    if let Some(obj) = dc_val.as_object_mut() {
+        obj.insert("card_id".to_string(), Value::Number(card.id.into()));
+    }
+    let dc_input: AddDashcardInput = serde_json::from_value(dc_val)?;
+    let dc = catalog.add_card_to_dashboard(dash.id, &dc_input)?;
+
+    let fetched_dash = catalog.get_dashboard(dash.id)?;
+    if fetched_dash.dashcards.len() != 1 || col.id <= 0 {
+        return Ok((false, "dashboard card persistence mismatch".into()));
+    }
+
+    let supplied = fixture
+        .get("supplied_parameters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let effective =
+        apply_parameters_to_dataset_query(&card.dataset_query, &dc.parameter_mappings, &supplied)?;
+    let resp = engine.execute_dataset_request(&effective)?;
+
+    if let Some(exp_rows) = fixture.get("expected_rows").and_then(Value::as_array) {
+        let actual: Vec<Value> = resp.data.rows.iter().cloned().map(Value::Array).collect();
+        if actual != *exp_rows {
+            return Ok((
+                false,
+                format!("parameterized card rows mismatch: expected {exp_rows:?}, got {actual:?}"),
+            ));
+        }
+    }
+
+    Ok((
+        true,
+        format!(
+            "collection+card+dashboard persisted, parameterized exec returned {} rows",
+            resp.row_count
+        ),
+    ))
+}
+
+fn eval_cache_and_ids_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("cache_and_ids fixture missing 'setup_sql'")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Cache DB", ":memory:")?;
+    let meta = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let (t_map, f_map) = catalog.id_maps_for_database(db.id)?;
+
+    let first_tbl = meta.tables.first().ok_or("no introspected tables found")?;
+    let first_fld = first_tbl
+        .fields
+        .first()
+        .ok_or("no introspected fields found")?;
+    let id_query = serde_json::json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": first_tbl.id,
+            "fields": [["field", first_fld.id]],
+            "order-by": [["asc", ["field", first_fld.id]]]
+        }
+    });
+    let resolved = resolve_mbql_ids(&id_query, &t_map, &f_map);
+    let resp = engine.execute_dataset_request(&resolved)?;
+
+    let mut cache = QueryCache::new(2, Duration::from_secs(60));
+    cache.put("q1".into(), resp.clone());
+    let hit = cache.get("q1").ok_or("expected cache hit")?;
+    if hit.data.rows != resp.data.rows {
+        return Ok((false, "cached dataset response mismatch".into()));
+    }
+    cache.put("q2".into(), resp.clone());
+    let _ = cache.get("q1");
+    cache.put("q3".into(), resp.clone());
+    if cache.get("q2").is_some() {
+        return Ok((false, "LRU failed to evict least recently used key".into()));
+    }
+    let stats = cache.stats();
+
+    Ok((
+        true,
+        format!(
+            "numeric IDs resolved ({} rows), LRU cache hits={} evictions={}",
+            resp.row_count, stats.hits, stats.evictions
+        ),
     ))
 }
 
@@ -447,6 +811,11 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "mbql_compile" => eval_mbql_fixture(fixture),
         "native_compile" => eval_native_fixture(fixture),
         "sqlite_execute" => eval_sqlite_execute_fixture(fixture),
+        "catalog_introspection" => eval_catalog_introspection_fixture(fixture),
+        "auth_sessions" => eval_auth_sessions_fixture(fixture),
+        "rbac_enforcement" => eval_rbac_enforcement_fixture(fixture),
+        "cards_dashboards" => eval_cards_dashboards_fixture(fixture),
+        "cache_and_ids" => eval_cache_and_ids_fixture(fixture),
         other => Err(format!("unknown fixture kind: {other}").into()),
     }
 }

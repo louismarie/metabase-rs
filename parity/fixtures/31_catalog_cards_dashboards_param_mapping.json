@@ -1,0 +1,43 @@
+{
+  "kind": "cards_dashboards",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, country TEXT, status TEXT, revenue REAL); INSERT INTO orders VALUES (1, 'FR', 'paid', 200.0), (2, 'FR', 'refunded', 50.0), (3, 'US', 'paid', 350.0);",
+  "card": {
+    "name": "Revenue by Country",
+    "database_id": 1,
+    "display": "bar",
+    "dataset_query": {
+      "database": 1,
+      "type": "query",
+      "query": {
+        "source-table": "orders",
+        "breakout": [["field", "country"]],
+        "aggregation": [["sum", ["field", "revenue"]]],
+        "order-by": [["asc", ["field", "country"]]]
+      }
+    }
+  },
+  "dashboard": {
+    "name": "Global Sales",
+    "parameters": [{"id": "status_filter", "name": "Status", "type": "category"}]
+  },
+  "dashcard": {
+    "card_id": 1,
+    "row": 0,
+    "col": 0,
+    "size_x": 8,
+    "size_y": 5,
+    "parameter_mappings": [
+      {
+        "parameter_id": "status_filter",
+        "target": ["dimension", ["field", "status"]]
+      }
+    ]
+  },
+  "supplied_parameters": [
+    {"id": "status_filter", "value": "paid"}
+  ],
+  "expected_rows": [
+    ["FR", 200.0],
+    ["US", 350.0]
+  ]
+}

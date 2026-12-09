@@ -1,0 +1,38 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "breakout": [["field", "created_at", {"temporal-unit": "month"}]],
+      "aggregation": [
+        ["aggregation-options", ["cum-sum", ["field", "revenue"]], {"display-name": "Running Revenue"}],
+        ["aggregation-options", ["cum-count"], {"display-name": "Running Orders"}]
+      ],
+      "order-by": [["asc", ["field", "created_at", {"temporal-unit": "month"}]]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "SUM(SUM(\"revenue\")) OVER (ORDER BY DATE_TRUNC('month', \"created_at\") ROWS UNBOUNDED PRECEDING) AS \"Running Revenue\"",
+        "SUM(COUNT(*)) OVER (ORDER BY DATE_TRUNC('month', \"created_at\") ROWS UNBOUNDED PRECEDING) AS \"Running Orders\""
+      ],
+      "expected_bind_count": 0
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "SUM(SUM(\"revenue\")) OVER (ORDER BY strftime('%Y-%m-01', \"created_at\") ROWS UNBOUNDED PRECEDING) AS \"Running Revenue\"",
+        "SUM(COUNT(*)) OVER (ORDER BY strftime('%Y-%m-01', \"created_at\") ROWS UNBOUNDED PRECEDING) AS \"Running Orders\""
+      ],
+      "expected_bind_count": 0
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "SUM(SUM(`revenue`)) OVER (ORDER BY DATE_FORMAT(`created_at`, '%Y-%m-01') ROWS UNBOUNDED PRECEDING) AS `Running Revenue`",
+        "SUM(COUNT(*)) OVER (ORDER BY DATE_FORMAT(`created_at`, '%Y-%m-01') ROWS UNBOUNDED PRECEDING) AS `Running Orders`"
+      ],
+      "expected_bind_count": 0
+    }
+  }
+}

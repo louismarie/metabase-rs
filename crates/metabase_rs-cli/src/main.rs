@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
 mod server;
+mod ui;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
-    compile_dataset_request, dataset_to_csv, dataset_to_json, Dialect, SqliteEngine,
+    compile_dataset_request, dataset_to_csv, dataset_to_json, dataset_to_xlsx, Dialect,
+    SqliteEngine,
 };
 use serde_json::Value;
+use server::ServerConfig;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "metabase-rs",
     version,
-    about = "Low-memory Rust BI engine compatible with Metabase MBQL queries, native SQL templates, and REST API contracts."
+    about = "Low-memory Rust BI server & query engine compatible with Metabase MBQL, native SQL, RBAC, Cards/Dashboards, and REST APIs."
 )]
 struct Cli {
     /// Print target upstream compatibility info
@@ -50,6 +54,8 @@ enum OutputFormat {
     Csv,
     /// Row-object JSON array matching /api/dataset/json
     RowsJson,
+    /// OpenXML .xlsx spreadsheet export matching /api/dataset/xlsx
+    Xlsx,
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,18 +80,36 @@ enum Command {
         /// Output format
         #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
         format: OutputFormat,
+        /// Optional output file path (useful for binary formats like xlsx)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
-    /// Run a lightweight HTTP server exposing /api/health and /api/dataset
+    /// Run the Metabase-compatible HTTP BI server with embedded UI, RBAC, catalog & caching
     Serve {
-        /// Path to SQLite database file
+        /// Path to SQLite analytics database file
         #[arg(long)]
         db: PathBuf,
+        /// Optional path to internal metadata catalog SQLite DB (use ':memory:' for ephemeral)
+        #[arg(long)]
+        meta_db: Option<PathBuf>,
         /// Bind host address
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// Bind TCP port
+        /// Bind TCP port (pass 0 for ephemeral OS-assigned port)
         #[arg(long, default_value_t = 3000)]
         port: u16,
+        /// Initial admin user email
+        #[arg(long, default_value = "admin@metabase.local")]
+        admin_email: String,
+        /// Initial admin user password
+        #[arg(long, default_value = "metabase")]
+        admin_password: String,
+        /// In-memory query result cache TTL in seconds
+        #[arg(long, default_value_t = 60)]
+        cache_ttl: u64,
+        /// Disable authentication requirement on /api/* endpoints (for local open sandboxes)
+        #[arg(long)]
+        no_auth: bool,
     },
 }
 
@@ -105,25 +129,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let compiled = compile_dataset_request(target, dialect.into())?;
             println!("{}", serde_json::to_string_pretty(&compiled)?);
         }
-        Some(Command::Query { db, mbql, format }) => {
+        Some(Command::Query {
+            db,
+            mbql,
+            format,
+            out,
+        }) => {
             let raw = fs::read_to_string(&mbql)?;
             let query_json: Value = serde_json::from_str(&raw)?;
             let engine = SqliteEngine::open(&db)?;
             let dataset = engine.execute_dataset_request(&query_json)?;
-            match format {
+            let bytes = match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&dataset)?);
+                    let mut s = serde_json::to_string_pretty(&dataset)?;
+                    s.push('\n');
+                    s.into_bytes()
                 }
-                OutputFormat::Csv => {
-                    print!("{}", dataset_to_csv(&dataset)?);
-                }
+                OutputFormat::Csv => dataset_to_csv(&dataset)?.into_bytes(),
                 OutputFormat::RowsJson => {
-                    println!("{}", dataset_to_json(&dataset)?);
+                    let mut s = dataset_to_json(&dataset)?;
+                    s.push('\n');
+                    s.into_bytes()
                 }
+                OutputFormat::Xlsx => dataset_to_xlsx(&dataset)?,
+            };
+            if let Some(out_path) = out {
+                fs::write(out_path, bytes)?;
+            } else {
+                let mut stdout = std::io::stdout();
+                stdout.write_all(&bytes)?;
+                stdout.flush()?;
             }
         }
-        Some(Command::Serve { db, host, port }) => {
-            server::serve(&db, &host, port)?;
+        Some(Command::Serve {
+            db,
+            meta_db,
+            host,
+            port,
+            admin_email,
+            admin_password,
+            cache_ttl,
+            no_auth,
+        }) => {
+            let config = ServerConfig {
+                db_path: db,
+                meta_db_path: meta_db,
+                host,
+                port,
+                admin_email,
+                admin_password,
+                cache_ttl_secs: cache_ttl,
+                cache_max_entries: 512,
+                require_auth: !no_auth,
+            };
+            server::serve(&config)?;
         }
         None => {
             println!(
@@ -145,11 +204,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::server::{handle_connection, route_request};
+    use super::server::{handle_connection, route_request, HttpRequest, ServerState};
     use metabase_rs_core::SqliteEngine;
     use serde_json::{json, Value};
+    use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_sqlite_db(suffix: &str) -> std::path::PathBuf {
@@ -168,11 +229,31 @@ mod tests {
         path
     }
 
-    #[test]
-    fn http_server_routes_health_and_dataset_contract() {
-        let db_path = temp_sqlite_db("routes");
+    fn make_req(method: &str, path: &str, body: &[u8], token: Option<&str>) -> HttpRequest {
+        let mut headers = BTreeMap::new();
+        if let Some(t) = token {
+            headers.insert("x-metabase-session".to_string(), t.to_string());
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
 
-        let health = route_request("GET", "/api/health", b"", &db_path);
+    #[test]
+    fn http_server_routes_health_ui_and_dataset_contract() {
+        let db_path = temp_sqlite_db("routes");
+        let state = ServerState::in_memory_for_db(&db_path, false).expect("state");
+
+        let ui_resp = route_request(&make_req("GET", "/", b"", None), &state);
+        assert_eq!(ui_resp.status_code, 200);
+        let ui_html = String::from_utf8(ui_resp.body).expect("utf8");
+        assert!(ui_html.contains("metabase-rs"));
+        assert!(ui_html.contains("<svg") || ui_html.contains("renderSvgChart"));
+
+        let health = route_request(&make_req("GET", "/api/health", b"", None), &state);
         assert_eq!(health.status_code, 200);
         let health_json: Value = serde_json::from_slice(&health.body).expect("health json");
         assert_eq!(health_json, json!({"status": "ok"}));
@@ -186,21 +267,31 @@ mod tests {
         }))
         .expect("payload");
 
-        let resp = route_request("POST", "/api/dataset", &payload, &db_path);
+        let resp = route_request(&make_req("POST", "/api/dataset", &payload, None), &state);
         assert_eq!(resp.status_code, 200);
         let body: Value = serde_json::from_slice(&resp.body).expect("dataset json");
         assert_eq!(body["status"], "completed");
         assert_eq!(body["row_count"], 1);
         assert_eq!(body["data"]["rows"], json!([[2, 65.5]]));
 
-        let csv_resp = route_request("POST", "/api/dataset/csv", &payload, &db_path);
+        let csv_resp = route_request(
+            &make_req("POST", "/api/dataset/csv", &payload, None),
+            &state,
+        );
         assert_eq!(csv_resp.status_code, 200);
         assert_eq!(
             String::from_utf8(csv_resp.body).expect("utf8"),
             "count,sum\n2,65.5\n"
         );
 
-        let not_found = route_request("GET", "/api/missing", b"", &db_path);
+        let xlsx_resp = route_request(
+            &make_req("POST", "/api/dataset/xlsx", &payload, None),
+            &state,
+        );
+        assert_eq!(xlsx_resp.status_code, 200);
+        assert!(xlsx_resp.body.starts_with(b"PK\x03\x04"));
+
+        let not_found = route_request(&make_req("GET", "/api/missing", b"", None), &state);
         assert_eq!(not_found.status_code, 404);
 
         let _ = std::fs::remove_file(&db_path);
@@ -209,13 +300,14 @@ mod tests {
     #[test]
     fn http_server_tcp_roundtrip() {
         let db_path = temp_sqlite_db("tcp");
+        let state = Arc::new(ServerState::in_memory_for_db(&db_path, false).expect("state"));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
         let addr = listener.local_addr().expect("addr");
-        let db_clone = db_path.clone();
+        let state_clone = Arc::clone(&state);
 
         let handle = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            handle_connection(stream, &db_clone).expect("handle");
+            handle_connection(stream, &state_clone).expect("handle");
         });
 
         let body = r#"{"type":"query","query":{"source-table":"items","fields":[["field","name"]],"order-by":[["asc",["field","id"]]]}}"#;

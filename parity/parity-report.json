@@ -1,18 +1,18 @@
 {
   "repo": "metabase-rs",
   "upstream": "metabase/metabase (Clojure/JVM)",
-  "passed": 16,
-  "total": 16,
+  "passed": 32,
+  "total": 32,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
-  "total_elapsed_us": 106189,
+  "total_elapsed_us": 877201,
   "cases": [
     {
       "id": "01_mbql_aggregation",
       "category": "MBQL Compile",
       "description": "MBQL parameterized filter + group-by + count/sum + order-by + limit -> PostgreSQL",
       "passed": true,
-      "elapsed_us": 125,
+      "elapsed_us": 156,
       "detail": "SELECT \"country\", COUNT(*) AS \"count\", SUM(\"total\") AS \"sum\" FROM \"orders\" WHERE \"status\" = $... [params: 1]"
     },
     {
@@ -20,7 +20,7 @@
       "category": "Native SQL",
       "description": "Native SQL optional clauses [[...]] with bound vs unbound variables",
       "passed": true,
-      "elapsed_us": 42,
+      "elapsed_us": 56,
       "detail": "SELECT id, amount FROM invoices WHERE 1=1 AND status = $1 [params: 1]"
     },
     {
@@ -28,7 +28,7 @@
       "category": "Multi-Dialect",
       "description": "Multi-dialect MBQL compilation (PostgreSQL $1, SQLite ?, MySQL backticks + ?)",
       "passed": true,
-      "elapsed_us": 119,
+      "elapsed_us": 140,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -36,7 +36,7 @@
       "category": "MBQL Joins",
       "description": "All join strategies (left/inner/right/full), join aliases, and compound conditions",
       "passed": true,
-      "elapsed_us": 26178,
+      "elapsed_us": 184,
       "detail": "SELECT \"orders\".\"id\", \"u\".\"email\", \"sub\".\"plan\", \"cpn\".\"code\", \"reg\".\"region_name\" FROM \"orde... [params: 2]"
     },
     {
@@ -44,7 +44,7 @@
       "category": "MBQL Subqueries",
       "description": "Multi-level nested source-query pipeline with left-to-right parameter ordering",
       "passed": true,
-      "elapsed_us": 299,
+      "elapsed_us": 117,
       "detail": "dialects OK: postgres(3 params), sqlite(3 params)"
     },
     {
@@ -52,7 +52,7 @@
       "category": "MBQL Filters",
       "description": "All filter operators (=, IN, !=, <, <=, >, >=, between, is-null, not-null, contains/starts/ends, and/or/not)",
       "passed": true,
-      "elapsed_us": 170,
+      "elapsed_us": 192,
       "detail": "SELECT \"id\", \"email\" FROM \"customers\" WHERE (\"tier\" IN ($1, $2) AND \"region\" != $3 AND \"churn... [params: 14]"
     },
     {
@@ -60,7 +60,7 @@
       "category": "Security / SQLi",
       "description": "Adversarial SQL-injection payloads safely bound as parameters across all 3 dialects",
       "passed": true,
-      "elapsed_us": 103,
+      "elapsed_us": 100,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -68,7 +68,7 @@
       "category": "Temporal Bucketing",
       "description": "Temporal breakouts (day, week, month, quarter, year) across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 3821,
+      "elapsed_us": 443,
       "detail": "15 dialect compilations verified"
     },
     {
@@ -76,7 +76,7 @@
       "category": "Aggregations",
       "description": "count, sum, avg, min, max, distinct, cum-sum, cum-count, and aggregation-options display names",
       "passed": true,
-      "elapsed_us": 99,
+      "elapsed_us": 131,
       "detail": "SELECT \"country\", COUNT(*) AS \"Orders\", SUM(\"revenue\") AS \"Total Revenue\", AVG(\"revenue\") AS ... [params: 0]"
     },
     {
@@ -84,7 +84,7 @@
       "category": "Expressions",
       "description": "Custom calculated expressions (+, -, *, /) in fields, filters, and order-by across 3 dialects",
       "passed": true,
-      "elapsed_us": 310,
+      "elapsed_us": 425,
       "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
     },
     {
@@ -92,7 +92,7 @@
       "category": "Native SQL",
       "description": "Multi-variable optional clauses (drop if any var missing), type coercion (number/text/date), SQLi safety",
       "passed": true,
-      "elapsed_us": 222,
+      "elapsed_us": 286,
       "detail": "4 native template scenarios verified"
     },
     {
@@ -100,7 +100,7 @@
       "category": "Live Execution",
       "description": "Live SQLite MBQL rollup verifying exact /api/dataset rows, cols, types, row_count, status",
       "passed": true,
-      "elapsed_us": 29931,
+      "elapsed_us": 855,
       "detail": "status=completed, rows=2, cols=4"
     },
     {
@@ -108,7 +108,7 @@
       "category": "Live Execution",
       "description": "Live SQLite join + calculated profit expression + custom display name totals",
       "passed": true,
-      "elapsed_us": 9387,
+      "elapsed_us": 685,
       "detail": "status=completed, rows=2, cols=3"
     },
     {
@@ -116,7 +116,7 @@
       "category": "Live Execution",
       "description": "Live SQLite nested source-query + month breakout + cum-sum & cum-count running totals",
       "passed": true,
-      "elapsed_us": 4966,
+      "elapsed_us": 467,
       "detail": "status=completed, rows=3, cols=4"
     },
     {
@@ -124,7 +124,7 @@
       "category": "Live Execution",
       "description": "Live SQLite native SQL optional multi-var clauses, type coercion, and SQLi defense",
       "passed": true,
-      "elapsed_us": 808,
+      "elapsed_us": 474,
       "detail": "2 live SQLite checks verified (2 rows)"
     },
     {
@@ -132,8 +132,136 @@
       "category": "Export Parity",
       "description": "Live SQLite RFC 4180 CSV (/api/dataset/csv) and row-object JSON (/api/dataset/json) export parity",
       "passed": true,
-      "elapsed_us": 29609,
+      "elapsed_us": 361,
       "detail": "status=completed, rows=2, cols=4"
+    },
+    {
+      "id": "17_mbql_case_coalesce_expressions",
+      "category": "Expressions",
+      "description": "MBQL case (multi-branch + default) and coalesce expressions across PostgreSQL, SQLite, MySQL",
+      "passed": true,
+      "elapsed_us": 113,
+      "detail": "dialects OK: mysql(6 params), postgres(6 params), sqlite(6 params)"
+    },
+    {
+      "id": "18_mbql_string_expressions_concat_substring",
+      "category": "Expressions",
+      "description": "MBQL concat, substring, upper, lower, trim expressions across PostgreSQL, SQLite, MySQL",
+      "passed": true,
+      "elapsed_us": 71,
+      "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
+    },
+    {
+      "id": "19_mbql_datetime_diff_all_dialects",
+      "category": "Temporal Math",
+      "description": "MBQL datetime-diff (day, month) across PostgreSQL, SQLite, and MySQL TIMESTAMPDIFF",
+      "passed": true,
+      "elapsed_us": 150,
+      "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
+    },
+    {
+      "id": "20_mbql_time_interval_relative_dates",
+      "category": "Relative Dates",
+      "description": "MBQL time-interval relative date filters (-30 day, current month) across PostgreSQL, SQLite, MySQL",
+      "passed": true,
+      "elapsed_us": 75,
+      "detail": "6 dialect compilations verified"
+    },
+    {
+      "id": "21_mbql_multistage_cte_pipeline",
+      "category": "Multi-Stage CTE",
+      "description": "3-stage MBQL pipeline compiling to SQL WITH stage_0, stage_1 CTEs across all 3 dialects",
+      "passed": true,
+      "elapsed_us": 282,
+      "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
+    },
+    {
+      "id": "22_mbql_window_cum_sum_cum_count_dialects",
+      "category": "Window Functions",
+      "description": "Window functions (cum-sum, cum-count) with monthly temporal breakouts across PostgreSQL, SQLite, MySQL",
+      "passed": true,
+      "elapsed_us": 160,
+      "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
+    },
+    {
+      "id": "23_mbql_drill_through_filters",
+      "category": "Drill-Through",
+      "description": "Drill-through filter composition + does-not-contain and not-empty operators",
+      "passed": true,
+      "elapsed_us": 106,
+      "detail": "SELECT \"plan\", COUNT(*) AS \"count\" FROM \"customers\" WHERE ((\"email\" IS NOT NULL AND \"email\" !... [params: 2]"
+    },
+    {
+      "id": "24_live_sqlite_case_coalesce_concat_substring",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of case, coalesce, concat, substring, and datetime-diff expressions",
+      "passed": true,
+      "elapsed_us": 685,
+      "detail": "status=completed, rows=3, cols=5"
+    },
+    {
+      "id": "25_live_sqlite_time_interval_relative_dates",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of time-interval (current month, last 30 days) relative date filters",
+      "passed": true,
+      "elapsed_us": 425,
+      "detail": "2 live SQLite checks verified (4 rows)"
+    },
+    {
+      "id": "26_live_sqlite_multistage_cte_pipeline",
+      "category": "Live Execution",
+      "description": "Live SQLite 2-stage MBQL CTE pipeline combining aggregation, filtering, and cum-sum windowing",
+      "passed": true,
+      "elapsed_us": 515,
+      "detail": "status=completed, rows=2, cols=3"
+    },
+    {
+      "id": "27_live_sqlite_xlsx_export_parity",
+      "category": "Export Parity",
+      "description": "Live SQLite deterministic OpenXML .xlsx ZIP export with XML escaping and typed cells",
+      "passed": true,
+      "elapsed_us": 1374,
+      "detail": "status=completed, rows=2, cols=3"
+    },
+    {
+      "id": "28_catalog_schema_introspection_semantics",
+      "category": "Catalog & Schema",
+      "description": "Auto-introspection of SQLite schema verifying PK, FK target, Currency, CreationTimestamp, Category, Email",
+      "passed": true,
+      "elapsed_us": 3935,
+      "detail": "2 tables introspected, 9 semantic types verified"
+    },
+    {
+      "id": "29_catalog_auth_sessions_pbkdf2",
+      "category": "Auth & Sessions",
+      "description": "Salted PBKDF2-HMAC-SHA256 password hashing, login auth, X-Metabase-Session lookup, and revocation",
+      "passed": true,
+      "elapsed_us": 695784,
+      "detail": "salted PBKDF2-HMAC-SHA256 + session lifecycle verified"
+    },
+    {
+      "id": "30_rbac_table_level_enforcement",
+      "category": "RBAC Security",
+      "description": "Table-level read/write/deny RBAC enforcement on MBQL, JOINs, native SQL, DDL, and stacked queries",
+      "passed": true,
+      "elapsed_us": 81416,
+      "detail": "7 RBAC policy checks verified"
+    },
+    {
+      "id": "31_catalog_cards_dashboards_param_mapping",
+      "category": "Cards & Dashboards",
+      "description": "Collections, Cards, Dashboards, layout grid, and dashboard parameter mappings on live SQLite queries",
+      "passed": true,
+      "elapsed_us": 84617,
+      "detail": "collection+card+dashboard persisted, parameterized exec returned 2 rows"
+    },
+    {
+      "id": "32_cache_lru_ttl_and_numeric_mbql_ids",
+      "category": "Cache & ID Resolution",
+      "description": "Catalog numeric table/field ID resolution and in-memory LRU TTL query cache hit/eviction parity",
+      "passed": true,
+      "elapsed_us": 2421,
+      "detail": "numeric IDs resolved (3 rows), LRU cache hits=2 evictions=1"
     }
   ]
 }

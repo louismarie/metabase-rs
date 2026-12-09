@@ -1,0 +1,28 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "customers",
+      "filter": ["not-empty", ["field", "email"]],
+      "aggregation": [["count"]],
+      "breakout": [["field", "country"]]
+    }
+  },
+  "drill_through": {
+    "filters": [
+      ["=", ["field", "country"], "FR"],
+      ["does-not-contain", ["field", "email"], "spam", {"case-sensitive": false}]
+    ],
+    "breakout": [["field", "plan"]]
+  },
+  "dialect": "postgres",
+  "expected_sql_contains": [
+    "SELECT \"plan\", COUNT(*) AS \"count\" FROM \"customers\"",
+    "(\"email\" IS NOT NULL AND \"email\" != '')",
+    "\"country\" = $1",
+    "NOT (\"email\" ILIKE $2)",
+    "GROUP BY \"plan\""
+  ],
+  "expected_params": ["FR", "%spam%"]
+}

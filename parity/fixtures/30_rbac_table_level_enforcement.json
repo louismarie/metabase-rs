@@ -1,0 +1,51 @@
+{
+  "kind": "rbac_enforcement",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL); CREATE TABLE salaries (id INTEGER PRIMARY KEY, amount REAL); INSERT INTO orders VALUES (1, 99.0); INSERT INTO salaries VALUES (1, 150000.0);",
+  "group": "Support",
+  "permissions": [
+    {"table": "orders", "access": "read"},
+    {"table": "salaries", "access": "deny"},
+    {"table": "__native__", "access": "read"}
+  ],
+  "checks": [
+    {
+      "query": {"type": "query", "query": {"source-table": "orders", "aggregation": [["count"]]}},
+      "expect_allow": true
+    },
+    {
+      "query": {"type": "query", "query": {"source-table": "salaries", "aggregation": [["count"]]}},
+      "expect_allow": false
+    },
+    {
+      "query": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "joins": [{
+            "strategy": "inner-join",
+            "source-table": "salaries",
+            "alias": "s",
+            "condition": ["=", ["field", "id"], ["field", "id", {"join-alias": "s"}]]
+          }]
+        }
+      },
+      "expect_allow": false
+    },
+    {
+      "query": {"type": "native", "native": {"query": "SELECT * FROM orders"}},
+      "expect_allow": true
+    },
+    {
+      "query": {"type": "native", "native": {"query": "SELECT * FROM salaries"}},
+      "expect_allow": false
+    },
+    {
+      "query": {"type": "native", "native": {"query": "DELETE FROM orders"}},
+      "expect_allow": false
+    },
+    {
+      "query": {"type": "native", "native": {"query": "SELECT * FROM orders; DROP TABLE orders"}},
+      "expect_allow": false
+    }
+  ]
+}

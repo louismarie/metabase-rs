@@ -63,6 +63,10 @@ impl SqliteEngine {
             .map_err(|e| QueryError::Database(e.to_string()))
     }
 
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Execute a compiled SQLite query and return an exact Metabase `/api/dataset` JSON response.
     pub fn execute_compiled(&self, compiled: &CompiledSql) -> Result<DatasetResponse, QueryError> {
         if compiled.dialect != Dialect::Sqlite {

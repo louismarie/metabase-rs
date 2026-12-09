@@ -1,0 +1,26 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL, in_stock INTEGER); INSERT INTO products VALUES (1, 'A & B <Pro>', 49.5, 1), (2, 'Widget \"Max\"', 120.0, 0);",
+  "request": {
+    "type": "query",
+    "query": {
+      "source-table": "products",
+      "fields": [["field", "id"], ["field", "name"], ["field", "price"]],
+      "order-by": [["asc", ["field", "id"]]]
+    }
+  },
+  "expected_status": "completed",
+  "expected_row_count": 2,
+  "expected_xlsx_contains": [
+    "[Content_Types].xml",
+    "_rels/.rels",
+    "xl/workbook.xml",
+    "xl/styles.xml",
+    "xl/worksheets/sheet1.xml",
+    "<c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><t>id</t></is></c>",
+    "A &amp; B &lt;Pro&gt;",
+    "Widget &quot;Max&quot;",
+    "<v>49.5</v>",
+    "<v>120.0</v>"
+  ]
+}

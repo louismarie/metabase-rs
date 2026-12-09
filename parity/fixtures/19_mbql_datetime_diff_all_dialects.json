@@ -1,0 +1,37 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "subscriptions",
+      "expressions": {
+        "tenure_days": ["datetime-diff", ["field", "started_at"], ["field", "ended_at"], "day"],
+        "tenure_months": ["datetime-diff", ["field", "started_at"], ["field", "ended_at"], "month"]
+      },
+      "fields": [["field", "id"], ["expression", "tenure_days"], ["expression", "tenure_months"]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "(CAST(\"ended_at\" AS DATE) - CAST(\"started_at\" AS DATE)) AS \"tenure_days\"",
+        "EXTRACT(YEAR FROM CAST(\"ended_at\" AS TIMESTAMP))"
+      ],
+      "expected_bind_count": 0
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "CAST(julianday(\"ended_at\") - julianday(\"started_at\") AS INTEGER) AS \"tenure_days\"",
+        "strftime('%Y', \"ended_at\")"
+      ],
+      "expected_bind_count": 0
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "TIMESTAMPDIFF(DAY, `started_at`, `ended_at`) AS `tenure_days`",
+        "TIMESTAMPDIFF(MONTH, `started_at`, `ended_at`) AS `tenure_months`"
+      ],
+      "expected_bind_count": 0
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "stages": [
+      {
+        "source-table": "orders",
+        "filter": ["=", ["field", "status"], "paid"],
+        "breakout": [["field", "country"]],
+        "aggregation": [
+          ["aggregation-options", ["sum", ["field", "total"]], {"display-name": "country_rev"}]
+        ]
+      },
+      {
+        "filter": [">=", ["field", "country_rev"], 200],
+        "fields": [["field", "country"], ["field", "country_rev"]],
+        "order-by": [["desc", ["field", "country_rev"]]]
+      },
+      {
+        "fields": [["field", "country"], ["field", "country_rev"]],
+        "limit": 5
+      }
+    ]
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "WITH \"stage_0\" AS (SELECT \"country\", SUM(\"total\") AS \"country_rev\" FROM \"orders\" WHERE \"status\" = $1 GROUP BY \"country\")",
+        "\"stage_1\" AS (SELECT \"country\", \"country_rev\" FROM \"stage_0\" WHERE \"country_rev\" >= $2 ORDER BY \"country_rev\" DESC)",
+        "SELECT \"country\", \"country_rev\" FROM \"stage_1\" LIMIT 5"
+      ],
+      "expected_params": ["paid", 200]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "WITH \"stage_0\" AS (",
+        "\"stage_1\" AS (",
+        "FROM \"stage_1\" LIMIT 5"
+      ],
+      "expected_params": ["paid", 200]
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "WITH `stage_0` AS (",
+        "`stage_1` AS (",
+        "FROM `stage_1` LIMIT 5"
+      ],
+      "expected_params": ["paid", 200]
+    }
+  }
+}

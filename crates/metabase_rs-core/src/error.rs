@@ -29,4 +29,16 @@ pub enum QueryError {
 
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
 }

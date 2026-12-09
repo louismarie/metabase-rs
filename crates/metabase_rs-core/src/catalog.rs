@@ -1,0 +1,2018 @@
+use crate::dialect::Dialect;
+use crate::engine::compile_dataset_request;
+use crate::error::QueryError;
+use crate::mbql::{apply_drill_through, extract_mbql_tables, resolve_mbql_ids};
+use crate::security::{analyze_native_sql, generate_session_token, hash_password, verify_password};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ALL_USERS_GROUP_ID: i64 = 1;
+pub const ADMIN_GROUP_ID: i64 = 2;
+pub const NATIVE_PERMISSION_TARGET: &str = "__native__";
+pub const DEFAULT_SESSION_TTL_SECS: i64 = 14 * 24 * 3600;
+
+pub type IdNameMaps = (BTreeMap<i64, String>, BTreeMap<i64, String>);
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn title_case_ident(name: &str) -> String {
+    name.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(chars.as_str());
+                    s
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionLevel {
+    Deny,
+    Read,
+    Write,
+}
+
+impl PermissionLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+
+    pub fn from_str_level(s: &str) -> Result<Self, QueryError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deny" | "none" | "block" => Ok(Self::Deny),
+            "read" | "all" | "query" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            other => Err(QueryError::InvalidMbql(format!(
+                "unsupported permission level: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseRecord {
+    pub id: i64,
+    pub name: String,
+    pub engine: String,
+    pub details: Value,
+    pub path: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldMetadata {
+    pub id: i64,
+    pub table_id: i64,
+    pub name: String,
+    pub display_name: String,
+    pub database_type: String,
+    pub base_type: String,
+    pub effective_type: String,
+    pub semantic_type: Option<String>,
+    pub fk_target_field_id: Option<i64>,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableMetadata {
+    pub id: i64,
+    pub db_id: i64,
+    pub schema: Option<String>,
+    pub name: String,
+    pub display_name: String,
+    pub active: bool,
+    pub row_count: i64,
+    pub fields: Vec<FieldMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseMetadata {
+    pub id: i64,
+    pub name: String,
+    pub engine: String,
+    pub tables: Vec<TableMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserRecord {
+    pub id: i64,
+    pub email: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub common_name: String,
+    pub is_superuser: bool,
+    pub is_active: bool,
+    pub group_ids: Vec<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub id: String,
+    pub user_id: i64,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionGroup {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectionRecord {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub color: String,
+    pub parent_id: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CardRecord {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub collection_id: Option<i64>,
+    pub database_id: i64,
+    pub dataset_query: Value,
+    pub display: String,
+    pub visualization_settings: Value,
+    pub creator_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateCardInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub collection_id: Option<i64>,
+    #[serde(default)]
+    pub database_id: Option<i64>,
+    pub dataset_query: Value,
+    #[serde(default = "default_display")]
+    pub display: String,
+    #[serde(default = "default_empty_obj")]
+    pub visualization_settings: Value,
+}
+
+fn default_display() -> String {
+    "table".to_string()
+}
+
+fn default_empty_obj() -> Value {
+    json!({})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ParameterMapping {
+    pub parameter_id: String,
+    #[serde(default)]
+    pub card_id: Option<i64>,
+    pub target: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DashcardRecord {
+    pub id: i64,
+    pub dashboard_id: i64,
+    pub card_id: i64,
+    pub row: i64,
+    pub col: i64,
+    pub size_x: i64,
+    pub size_y: i64,
+    pub parameter_mappings: Vec<ParameterMapping>,
+    pub visualization_settings: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AddDashcardInput {
+    #[serde(alias = "cardId")]
+    pub card_id: i64,
+    #[serde(default)]
+    pub row: i64,
+    #[serde(default)]
+    pub col: i64,
+    #[serde(default = "default_size_x", alias = "sizeX")]
+    pub size_x: i64,
+    #[serde(default = "default_size_y", alias = "sizeY")]
+    pub size_y: i64,
+    #[serde(default)]
+    pub parameter_mappings: Vec<ParameterMapping>,
+    #[serde(default = "default_empty_obj")]
+    pub visualization_settings: Value,
+}
+
+fn default_size_x() -> i64 {
+    6
+}
+
+fn default_size_y() -> i64 {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DashboardRecord {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub collection_id: Option<i64>,
+    pub parameters: Vec<Value>,
+    pub creator_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub dashcards: Vec<DashcardRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CreateDashboardInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub collection_id: Option<i64>,
+    #[serde(default)]
+    pub parameters: Vec<Value>,
+}
+
+/// SQLite-backed Metabase metadata catalog storing attached databases, introspected schemas,
+/// users, sessions, RBAC permission groups, collections, cards, and dashboards.
+pub struct Catalog {
+    conn: Connection,
+}
+
+impl Catalog {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, QueryError> {
+        let conn = Connection::open(path).map_err(|e| QueryError::Database(e.to_string()))?;
+        let catalog = Self { conn };
+        catalog.init_schema()?;
+        Ok(catalog)
+    }
+
+    pub fn in_memory() -> Result<Self, QueryError> {
+        let conn = Connection::open_in_memory().map_err(|e| QueryError::Database(e.to_string()))?;
+        let catalog = Self { conn };
+        catalog.init_schema()?;
+        Ok(catalog)
+    }
+
+    fn init_schema(&self) -> Result<(), QueryError> {
+        self.conn
+            .execute_batch(
+                r#"
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA foreign_keys = ON;
+
+                BEGIN IMMEDIATE;
+
+                CREATE TABLE IF NOT EXISTS databases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    engine TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tables (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    db_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    schema_name TEXT,
+                    name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(db_id, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS fields (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    table_id INTEGER NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    database_type TEXT NOT NULL,
+                    base_type TEXT NOT NULL,
+                    effective_type TEXT NOT NULL,
+                    semantic_type TEXT,
+                    fk_target_field_id INTEGER,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(table_id, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    first_name TEXT NOT NULL,
+                    last_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    is_superuser INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS permission_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_group_memberships (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    group_id INTEGER NOT NULL REFERENCES permission_groups(id) ON DELETE CASCADE,
+                    PRIMARY KEY (user_id, group_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS table_permissions (
+                    group_id INTEGER NOT NULL REFERENCES permission_groups(id) ON DELETE CASCADE,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    table_name TEXT NOT NULL,
+                    access TEXT NOT NULL,
+                    PRIMARY KEY (group_id, database_id, table_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS collections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    slug TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    color TEXT NOT NULL DEFAULT '#509EE3',
+                    parent_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    collection_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    dataset_query_json TEXT NOT NULL,
+                    display TEXT NOT NULL DEFAULT 'table',
+                    visualization_settings_json TEXT NOT NULL DEFAULT '{}',
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dashboards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    collection_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                    parameters_json TEXT NOT NULL DEFAULT '[]',
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dashboard_cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dashboard_id INTEGER NOT NULL REFERENCES dashboards(id) ON DELETE CASCADE,
+                    card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                    row INTEGER NOT NULL DEFAULT 0,
+                    col INTEGER NOT NULL DEFAULT 0,
+                    size_x INTEGER NOT NULL DEFAULT 6,
+                    size_y INTEGER NOT NULL DEFAULT 4,
+                    parameter_mappings_json TEXT NOT NULL DEFAULT '[]',
+                    visualization_settings_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                INSERT OR IGNORE INTO permission_groups (id, name) VALUES (1, 'All Users');
+                INSERT OR IGNORE INTO permission_groups (id, name) VALUES (2, 'Administrators');
+
+                COMMIT;
+                "#,
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Databases & Schema Introspection
+    // -------------------------------------------------------------------------
+
+    pub fn register_sqlite_database(
+        &self,
+        name: &str,
+        path: &str,
+    ) -> Result<DatabaseRecord, QueryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "database name cannot be empty".to_string(),
+            ));
+        }
+        let now = now_unix_secs();
+        let details = json!({ "db": path });
+        let details_json = serde_json::to_string(&details)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM databases WHERE name = ?1",
+                params![trimmed],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            self.conn
+                .execute(
+                    "UPDATE databases SET path = ?1, details_json = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![path, details_json, now, existing_id],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return self.get_database(existing_id);
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO databases (name, engine, details_json, path, created_at, updated_at)
+                 VALUES (?1, 'sqlite', ?2, ?3, ?4, ?5)",
+                params![trimmed, details_json, path, now, now],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_database(id)
+    }
+
+    pub fn get_database(&self, db_id: i64) -> Result<DatabaseRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, engine, details_json, path, created_at, updated_at
+                 FROM databases WHERE id = ?1",
+                params![db_id],
+                |row| {
+                    let details_str: String = row.get(3)?;
+                    let details = serde_json::from_str(&details_str).unwrap_or_else(|_| json!({}));
+                    Ok(DatabaseRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        engine: row.get(2)?,
+                        details,
+                        path: row.get(4)?,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("database {db_id} not found")))
+    }
+
+    pub fn list_databases(&self) -> Result<Vec<DatabaseRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, engine, details_json, path, created_at, updated_at
+                 FROM databases ORDER BY id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let details_str: String = row.get(3)?;
+                let details = serde_json::from_str(&details_str).unwrap_or_else(|_| json!({}));
+                Ok(DatabaseRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    engine: row.get(2)?,
+                    details,
+                    path: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Auto-introspect an attached SQLite database file on disk into the metadata catalog.
+    pub fn sync_database_schema(&self, db_id: i64) -> Result<DatabaseMetadata, QueryError> {
+        let db = self.get_database(db_id)?;
+        let target_conn =
+            Connection::open(&db.path).map_err(|e| QueryError::Database(e.to_string()))?;
+        self.sync_sqlite_connection(db_id, &target_conn)
+    }
+
+    /// Auto-introspect an open SQLite `Connection` (file or in-memory) into the catalog.
+    pub fn sync_sqlite_connection(
+        &self,
+        db_id: i64,
+        target_conn: &Connection,
+    ) -> Result<DatabaseMetadata, QueryError> {
+        let _ = self.get_database(db_id)?;
+
+        // 1. Discover all user tables and views in deterministic name order.
+        let mut tbl_stmt = target_conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let table_names_iter = tbl_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut discovered_tables = Vec::new();
+        for t in table_names_iter {
+            discovered_tables.push(t.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        let table_name_set: BTreeSet<String> = discovered_tables
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        // Track (table_name, col_name) -> field_id and deferred FK links.
+        let mut field_lookup: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut fk_links: Vec<(i64, String, String)> = Vec::new();
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let sync_res: Result<(), QueryError> = (|| {
+            for table_name in &discovered_tables {
+                let quoted_table = Dialect::Sqlite.quote_ident(table_name);
+                let row_count: i64 = target_conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {quoted_table}"), [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                let display_name = title_case_ident(table_name);
+
+                self.conn
+                    .execute(
+                        "INSERT INTO tables (db_id, schema_name, name, display_name, active, row_count)
+                         VALUES (?1, 'main', ?2, ?3, 1, ?4)
+                         ON CONFLICT(db_id, name) DO UPDATE SET
+                            display_name = excluded.display_name,
+                            active = 1,
+                            row_count = excluded.row_count",
+                        params![db_id, table_name, display_name, row_count],
+                    )
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+
+                let table_id: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM tables WHERE db_id = ?1 AND name = ?2",
+                        params![db_id, table_name],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+
+                // Collect explicit foreign keys via PRAGMA foreign_key_list.
+                let mut explicit_fks: BTreeMap<String, (String, String)> = BTreeMap::new();
+                if let Ok(mut fk_stmt) =
+                    target_conn.prepare(&format!("PRAGMA foreign_key_list({quoted_table})"))
+                {
+                    if let Ok(rows) = fk_stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    }) {
+                        for item in rows.flatten() {
+                            let (from_col, ref_table, ref_col) = item;
+                            explicit_fks.insert(from_col, (ref_table, ref_col));
+                        }
+                    }
+                }
+
+                // Introspect columns via PRAGMA table_info.
+                let mut col_stmt = target_conn
+                    .prepare(&format!("PRAGMA table_info({quoted_table})"))
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+                let col_rows = col_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+
+                for col_res in col_rows {
+                    let (position, col_name, decl_type, pk_flag) =
+                        col_res.map_err(|e| QueryError::Database(e.to_string()))?;
+                    let base_type = sqlite_decl_to_base_type(&decl_type);
+                    let col_display = title_case_ident(&col_name);
+                    let is_pk = pk_flag > 0;
+                    let fk_target = explicit_fks
+                        .get(&col_name)
+                        .cloned()
+                        .or_else(|| infer_implicit_fk(&col_name, &table_name_set));
+
+                    let sample_stats = if base_type == "type/Text" {
+                        sample_text_column(target_conn, &quoted_table, &col_name)
+                    } else {
+                        TextSampleStats::default()
+                    };
+
+                    let semantic_type = infer_semantic_type(
+                        &col_name,
+                        base_type,
+                        is_pk,
+                        fk_target.is_some(),
+                        &sample_stats,
+                    );
+
+                    self.conn
+                        .execute(
+                            "INSERT INTO fields
+                                (table_id, name, display_name, database_type, base_type, effective_type, semantic_type, fk_target_field_id, position)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
+                             ON CONFLICT(table_id, name) DO UPDATE SET
+                                display_name = excluded.display_name,
+                                database_type = excluded.database_type,
+                                base_type = excluded.base_type,
+                                effective_type = excluded.effective_type,
+                                semantic_type = excluded.semantic_type,
+                                position = excluded.position",
+                            params![
+                                table_id,
+                                col_name,
+                                col_display,
+                                decl_type,
+                                base_type,
+                                base_type,
+                                semantic_type,
+                                position
+                            ],
+                        )
+                        .map_err(|e| QueryError::Database(e.to_string()))?;
+
+                    let field_id: i64 = self
+                        .conn
+                        .query_row(
+                            "SELECT id FROM fields WHERE table_id = ?1 AND name = ?2",
+                            params![table_id, col_name],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| QueryError::Database(e.to_string()))?;
+
+                    field_lookup.insert(
+                        (
+                            table_name.to_ascii_lowercase(),
+                            col_name.to_ascii_lowercase(),
+                        ),
+                        field_id,
+                    );
+                    if let Some((ref_tbl, ref_col)) = fk_target {
+                        fk_links.push((
+                            field_id,
+                            ref_tbl.to_ascii_lowercase(),
+                            ref_col.to_ascii_lowercase(),
+                        ));
+                    }
+                }
+            }
+
+            // Resolve foreign key target field IDs.
+            for (field_id, ref_tbl, ref_col) in fk_links {
+                if let Some(target_id) = field_lookup.get(&(ref_tbl, ref_col)) {
+                    self.conn
+                        .execute(
+                            "UPDATE fields SET fk_target_field_id = ?1 WHERE id = ?2",
+                            params![target_id, field_id],
+                        )
+                        .map_err(|e| QueryError::Database(e.to_string()))?;
+                }
+            }
+            Ok(())
+        })();
+
+        match sync_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+
+        self.get_database_metadata(db_id)
+    }
+
+    pub fn get_database_metadata(&self, db_id: i64) -> Result<DatabaseMetadata, QueryError> {
+        let db = self.get_database(db_id)?;
+        let mut tbl_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, db_id, schema_name, name, display_name, active, row_count
+                 FROM tables WHERE db_id = ?1 AND active = 1 ORDER BY name ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let tbl_rows = tbl_stmt
+            .query_map(params![db_id], |r| {
+                Ok(TableMetadata {
+                    id: r.get(0)?,
+                    db_id: r.get(1)?,
+                    schema: r.get(2)?,
+                    name: r.get(3)?,
+                    display_name: r.get(4)?,
+                    active: r.get::<_, i64>(5)? != 0,
+                    row_count: r.get(6)?,
+                    fields: Vec::new(),
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let mut tables = Vec::new();
+        for tbl_res in tbl_rows {
+            let mut tbl = tbl_res.map_err(|e| QueryError::Database(e.to_string()))?;
+            let mut fld_stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, table_id, name, display_name, database_type, base_type, effective_type,
+                            semantic_type, fk_target_field_id, position
+                     FROM fields WHERE table_id = ?1 ORDER BY position ASC, id ASC",
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let fld_rows = fld_stmt
+                .query_map(params![tbl.id], |r| {
+                    Ok(FieldMetadata {
+                        id: r.get(0)?,
+                        table_id: r.get(1)?,
+                        name: r.get(2)?,
+                        display_name: r.get(3)?,
+                        database_type: r.get(4)?,
+                        base_type: r.get(5)?,
+                        effective_type: r.get(6)?,
+                        semantic_type: r.get(7)?,
+                        fk_target_field_id: r.get(8)?,
+                        position: r.get(9)?,
+                    })
+                })
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for f in fld_rows {
+                tbl.fields
+                    .push(f.map_err(|e| QueryError::Database(e.to_string()))?);
+            }
+            tables.push(tbl);
+        }
+
+        Ok(DatabaseMetadata {
+            id: db.id,
+            name: db.name,
+            engine: db.engine,
+            tables,
+        })
+    }
+
+    /// Return `(table_id -> table_name, field_id -> field_name)` lookup maps for resolving numeric
+    /// Metabase MBQL IDs against the introspected catalog.
+    pub fn id_maps_for_database(&self, db_id: i64) -> Result<IdNameMaps, QueryError> {
+        let meta = self.get_database_metadata(db_id)?;
+        let mut table_names = BTreeMap::new();
+        let mut field_names = BTreeMap::new();
+        for t in meta.tables {
+            table_names.insert(t.id, t.name);
+            for f in t.fields {
+                field_names.insert(f.id, f.name);
+            }
+        }
+        Ok((table_names, field_names))
+    }
+
+    // -------------------------------------------------------------------------
+    // Users & Sessions
+    // -------------------------------------------------------------------------
+
+    pub fn create_user(
+        &self,
+        email: &str,
+        first_name: &str,
+        last_name: &str,
+        password: &str,
+        is_superuser: bool,
+    ) -> Result<UserRecord, QueryError> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        if norm_email.is_empty() || !norm_email.contains('@') {
+            return Err(QueryError::InvalidMbql(
+                "valid email address is required".to_string(),
+            ));
+        }
+        let hash = hash_password(password)?;
+        let now = now_unix_secs();
+
+        let insert_res = self.conn.execute(
+            "INSERT INTO users (email, first_name, last_name, password_hash, is_superuser, is_active, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![
+                norm_email,
+                first_name.trim(),
+                last_name.trim(),
+                hash,
+                if is_superuser { 1i64 } else { 0i64 },
+                now
+            ],
+        );
+        if let Err(err) = insert_res {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE") {
+                return Err(QueryError::Conflict(format!(
+                    "user '{norm_email}' already exists"
+                )));
+            }
+            return Err(QueryError::Database(msg));
+        }
+
+        let user_id = self.conn.last_insert_rowid();
+        self.add_user_to_group(user_id, ALL_USERS_GROUP_ID)?;
+        if is_superuser {
+            self.add_user_to_group(user_id, ADMIN_GROUP_ID)?;
+        }
+        self.get_user(user_id)
+    }
+
+    pub fn ensure_admin_user(&self, email: &str, password: &str) -> Result<UserRecord, QueryError> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        if let Some(id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM users WHERE email = ?1",
+                params![norm_email],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            return self.get_user(id);
+        }
+        self.create_user(&norm_email, "Admin", "User", password, true)
+    }
+
+    pub fn get_user(&self, user_id: i64) -> Result<UserRecord, QueryError> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT id, email, first_name, last_name, is_superuser, is_active, created_at
+                 FROM users WHERE id = ?1",
+                params![user_id],
+                |r| {
+                    let first: String = r.get(2)?;
+                    let last: String = r.get(3)?;
+                    let common = format!("{first} {last}").trim().to_string();
+                    Ok(UserRecord {
+                        id: r.get(0)?,
+                        email: r.get(1)?,
+                        first_name: first,
+                        last_name: last,
+                        common_name: common,
+                        is_superuser: r.get::<_, i64>(4)? != 0,
+                        is_active: r.get::<_, i64>(5)? != 0,
+                        group_ids: Vec::new(),
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let mut user =
+            row_opt.ok_or_else(|| QueryError::NotFound(format!("user {user_id} not found")))?;
+        user.group_ids = self.get_user_group_ids(user.id)?;
+        Ok(user)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM users ORDER BY id ASC")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let uid = id.map_err(|e| QueryError::Database(e.to_string()))?;
+            out.push(self.get_user(uid)?);
+        }
+        Ok(out)
+    }
+
+    pub fn authenticate(
+        &self,
+        email: &str,
+        password: &str,
+        ttl_secs: i64,
+    ) -> Result<SessionRecord, QueryError> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let found: Option<(i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, password_hash, is_active FROM users WHERE email = ?1",
+                params![norm_email],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let Some((user_id, stored_hash, is_active)) = found else {
+            return Err(QueryError::Unauthorized(
+                "invalid email or password".to_string(),
+            ));
+        };
+        if is_active == 0 || !verify_password(password, &stored_hash) {
+            return Err(QueryError::Unauthorized(
+                "invalid email or password".to_string(),
+            ));
+        }
+
+        let token = generate_session_token();
+        let now = now_unix_secs();
+        let expires_at = now.saturating_add(ttl_secs.max(60));
+        self.conn
+            .execute(
+                "INSERT INTO sessions (id, user_id, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![token, user_id, now, expires_at],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        Ok(SessionRecord {
+            id: token,
+            user_id,
+            created_at: now,
+            expires_at,
+        })
+    }
+
+    pub fn get_user_by_session(&self, token: &str) -> Result<UserRecord, QueryError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::Unauthorized(
+                "missing session token".to_string(),
+            ));
+        }
+        let row_opt: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT user_id, expires_at FROM sessions WHERE id = ?1",
+                params![trimmed],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let Some((user_id, expires_at)) = row_opt else {
+            return Err(QueryError::Unauthorized(
+                "invalid session token".to_string(),
+            ));
+        };
+        if now_unix_secs() > expires_at {
+            let _ = self.revoke_session(trimmed);
+            return Err(QueryError::Unauthorized("session expired".to_string()));
+        }
+        let user = self.get_user(user_id)?;
+        if !user.is_active {
+            return Err(QueryError::Unauthorized(
+                "user account disabled".to_string(),
+            ));
+        }
+        Ok(user)
+    }
+
+    pub fn revoke_session(&self, token: &str) -> Result<(), QueryError> {
+        self.conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![token.trim()])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Permission Groups & RBAC Enforcement
+    // -------------------------------------------------------------------------
+
+    pub fn create_group(&self, name: &str) -> Result<PermissionGroup, QueryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        let res = self.conn.execute(
+            "INSERT INTO permission_groups (name) VALUES (?1)",
+            params![trimmed],
+        );
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE") {
+                return Err(QueryError::Conflict(format!(
+                    "group '{trimmed}' already exists"
+                )));
+            }
+            return Err(QueryError::Database(msg));
+        }
+        let id = self.conn.last_insert_rowid();
+        Ok(PermissionGroup {
+            id,
+            name: trimmed.to_string(),
+        })
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<PermissionGroup>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM permission_groups ORDER BY id ASC")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PermissionGroup {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_user_to_group(&self, user_id: i64, group_id: i64) -> Result<(), QueryError> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO user_group_memberships (user_id, group_id) VALUES (?1, ?2)",
+                params![user_id, group_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn remove_user_from_group(&self, user_id: i64, group_id: i64) -> Result<(), QueryError> {
+        self.conn
+            .execute(
+                "DELETE FROM user_group_memberships WHERE user_id = ?1 AND group_id = ?2",
+                params![user_id, group_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_user_group_ids(&self, user_id: i64) -> Result<Vec<i64>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT group_id FROM user_group_memberships WHERE user_id = ?1 ORDER BY group_id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Grant or deny table-level permission for a group on a database (`table_name` can be `"*"`
+    /// for all tables, a specific table name, or `NATIVE_PERMISSION_TARGET`).
+    pub fn set_table_permission(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        table_name: &str,
+        level: PermissionLevel,
+    ) -> Result<(), QueryError> {
+        let norm_table = table_name.trim().to_ascii_lowercase();
+        self.conn
+            .execute(
+                "INSERT INTO table_permissions (group_id, database_id, table_name, access)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(group_id, database_id, table_name) DO UPDATE SET access = excluded.access",
+                params![group_id, database_id, norm_table, level.as_str()],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_native_permission(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        level: PermissionLevel,
+    ) -> Result<(), QueryError> {
+        self.set_table_permission(group_id, database_id, NATIVE_PERMISSION_TARGET, level)
+    }
+
+    /// Resolve the effective permission of `user` for `(database_id, target_table)`.
+    /// Precedence:
+    /// 1. Superusers / `Administrators` group -> `Write`
+    /// 2. Explicit `Deny` on exact table across any user group -> `Deny`
+    /// 3. Highest explicit permission on exact table (`Write` > `Read`)
+    /// 4. Explicit `Deny` on `"*"` wildcard -> `Deny`
+    /// 5. Highest wildcard permission (`Write` > `Read`)
+    /// 6. Default -> `Deny`
+    pub fn effective_table_permission(
+        &self,
+        user: &UserRecord,
+        database_id: i64,
+        table_name: &str,
+    ) -> Result<PermissionLevel, QueryError> {
+        if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
+            return Ok(PermissionLevel::Write);
+        }
+        if user.group_ids.is_empty() {
+            return Ok(PermissionLevel::Deny);
+        }
+
+        let norm_table = table_name.trim().to_ascii_lowercase();
+        let mut exact_levels = Vec::new();
+        let mut wildcard_levels = Vec::new();
+
+        for &gid in &user.group_ids {
+            if let Some(level_str) = self
+                .conn
+                .query_row(
+                    "SELECT access FROM table_permissions
+                     WHERE group_id = ?1 AND database_id = ?2 AND table_name = ?3",
+                    params![gid, database_id, norm_table],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| QueryError::Database(e.to_string()))?
+            {
+                exact_levels.push(PermissionLevel::from_str_level(&level_str)?);
+            }
+
+            if norm_table != NATIVE_PERMISSION_TARGET {
+                if let Some(level_str) = self
+                    .conn
+                    .query_row(
+                        "SELECT access FROM table_permissions
+                         WHERE group_id = ?1 AND database_id = ?2 AND table_name = '*'",
+                        params![gid, database_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| QueryError::Database(e.to_string()))?
+                {
+                    wildcard_levels.push(PermissionLevel::from_str_level(&level_str)?);
+                }
+            }
+        }
+
+        if !exact_levels.is_empty() {
+            if exact_levels.contains(&PermissionLevel::Deny) {
+                return Ok(PermissionLevel::Deny);
+            }
+            if exact_levels.contains(&PermissionLevel::Write) {
+                return Ok(PermissionLevel::Write);
+            }
+            return Ok(PermissionLevel::Read);
+        }
+
+        if !wildcard_levels.is_empty() {
+            if wildcard_levels.contains(&PermissionLevel::Deny) {
+                return Ok(PermissionLevel::Deny);
+            }
+            if wildcard_levels.contains(&PermissionLevel::Write) {
+                return Ok(PermissionLevel::Write);
+            }
+            return Ok(PermissionLevel::Read);
+        }
+
+        Ok(PermissionLevel::Deny)
+    }
+
+    /// Enforce table-level RBAC (and SQL write/multi-statement safety) BEFORE executing any MBQL
+    /// or native SQL query. Returns the ID-resolved query JSON ready for compilation.
+    pub fn authorize_and_resolve_query(
+        &self,
+        user: &UserRecord,
+        database_id: i64,
+        query_req: &Value,
+    ) -> Result<Value, QueryError> {
+        let (table_ids, field_ids) = self.id_maps_for_database(database_id)?;
+        let resolved = resolve_mbql_ids(query_req, &table_ids, &field_ids);
+
+        let obj = resolved.as_object().ok_or_else(|| {
+            QueryError::InvalidMbql("dataset query payload must be a JSON object".into())
+        })?;
+        let is_native = obj.get("type").and_then(Value::as_str) == Some("native")
+            || obj.contains_key("native")
+            || obj.contains_key("native_sql");
+
+        if is_native {
+            let compiled = compile_dataset_request(&resolved, Dialect::Sqlite)?;
+            let analysis = analyze_native_sql(&compiled.sql);
+
+            if analysis.has_multiple_statements {
+                return Err(QueryError::Forbidden(
+                    "multiple SQL statements are not allowed".to_string(),
+                ));
+            }
+
+            if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
+                return Ok(resolved);
+            }
+
+            let native_perm =
+                self.effective_table_permission(user, database_id, NATIVE_PERMISSION_TARGET)?;
+            if native_perm == PermissionLevel::Deny {
+                return Err(QueryError::Forbidden(format!(
+                    "user '{}' does not have native SQL permission on database {database_id}",
+                    user.email
+                )));
+            }
+            if analysis.is_write_or_ddl && native_perm != PermissionLevel::Write {
+                return Err(QueryError::Forbidden(
+                    "write/DDL SQL statements require write permission".to_string(),
+                ));
+            }
+
+            let required = if analysis.is_write_or_ddl {
+                PermissionLevel::Write
+            } else {
+                PermissionLevel::Read
+            };
+
+            for tbl in &analysis.tables {
+                let perm = self.effective_table_permission(user, database_id, tbl)?;
+                if perm < required {
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' denied {} access to table '{tbl}'",
+                        user.email,
+                        required.as_str()
+                    )));
+                }
+            }
+            Ok(resolved)
+        } else {
+            if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
+                return Ok(resolved);
+            }
+            let tables = extract_mbql_tables(&resolved);
+            if tables.is_empty() {
+                return Err(QueryError::Forbidden(
+                    "MBQL query does not reference an authorized table".to_string(),
+                ));
+            }
+            for tbl in &tables {
+                let perm = self.effective_table_permission(user, database_id, tbl)?;
+                if perm < PermissionLevel::Read {
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' denied read access to table '{tbl}'",
+                        user.email
+                    )));
+                }
+            }
+            Ok(resolved)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collections
+    // -------------------------------------------------------------------------
+
+    pub fn create_collection(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        color: Option<&str>,
+        parent_id: Option<i64>,
+    ) -> Result<CollectionRecord, QueryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "collection name cannot be empty".to_string(),
+            ));
+        }
+        let slug: String = trimmed
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let now = now_unix_secs();
+        let col_color = color.unwrap_or("#509EE3");
+
+        let res = self.conn.execute(
+            "INSERT INTO collections (name, slug, description, color, parent_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![trimmed, slug, description, col_color, parent_id, now],
+        );
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE") {
+                return Err(QueryError::Conflict(format!(
+                    "collection '{trimmed}' already exists"
+                )));
+            }
+            return Err(QueryError::Database(msg));
+        }
+        let id = self.conn.last_insert_rowid();
+        self.get_collection(id)
+    }
+
+    pub fn get_collection(&self, id: i64) -> Result<CollectionRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, slug, description, color, parent_id, created_at
+                 FROM collections WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(CollectionRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        slug: r.get(2)?,
+                        description: r.get(3)?,
+                        color: r.get(4)?,
+                        parent_id: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("collection {id} not found")))
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, slug, description, color, parent_id, created_at
+                 FROM collections ORDER BY id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CollectionRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    slug: r.get(2)?,
+                    description: r.get(3)?,
+                    color: r.get(4)?,
+                    parent_id: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Cards (Saved Questions)
+    // -------------------------------------------------------------------------
+
+    pub fn create_card(
+        &self,
+        input: &CreateCardInput,
+        creator_id: Option<i64>,
+    ) -> Result<CardRecord, QueryError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "card name cannot be empty".to_string(),
+            ));
+        }
+        let database_id = input
+            .database_id
+            .or_else(|| input.dataset_query.get("database").and_then(Value::as_i64))
+            .unwrap_or(1);
+        let _ = self.get_database(database_id)?;
+
+        let dq_json = serde_json::to_string(&input.dataset_query)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let viz_json = serde_json::to_string(&input.visualization_settings)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO cards
+                    (name, description, collection_id, database_id, dataset_query_json, display, visualization_settings_json, creator_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    name,
+                    input.description,
+                    input.collection_id,
+                    database_id,
+                    dq_json,
+                    input.display,
+                    viz_json,
+                    creator_id,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_card(id)
+    }
+
+    pub fn get_card(&self, id: i64) -> Result<CardRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, description, collection_id, database_id, dataset_query_json,
+                        display, visualization_settings_json, creator_id, created_at, updated_at
+                 FROM cards WHERE id = ?1",
+                params![id],
+                |r| {
+                    let dq_str: String = r.get(5)?;
+                    let viz_str: String = r.get(7)?;
+                    Ok(CardRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        collection_id: r.get(3)?,
+                        database_id: r.get(4)?,
+                        dataset_query: serde_json::from_str(&dq_str).unwrap_or_else(|_| json!({})),
+                        display: r.get(6)?,
+                        visualization_settings: serde_json::from_str(&viz_str)
+                            .unwrap_or_else(|_| json!({})),
+                        creator_id: r.get(8)?,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("card {id} not found")))
+    }
+
+    pub fn list_cards(&self, collection_id: Option<i64>) -> Result<Vec<CardRecord>, QueryError> {
+        let mut out = Vec::new();
+        if let Some(cid) = collection_id {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM cards WHERE collection_id = ?1 ORDER BY id ASC")
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let ids = stmt
+                .query_map(params![cid], |r| r.get::<_, i64>(0))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for id in ids {
+                out.push(self.get_card(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM cards ORDER BY id ASC")
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for id in ids {
+                out.push(self.get_card(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_card(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM cards WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("card {id} not found")));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Dashboards & Dashcards
+    // -------------------------------------------------------------------------
+
+    pub fn create_dashboard(
+        &self,
+        input: &CreateDashboardInput,
+        creator_id: Option<i64>,
+    ) -> Result<DashboardRecord, QueryError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "dashboard name cannot be empty".to_string(),
+            ));
+        }
+        let params_json = serde_json::to_string(&input.parameters)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO dashboards (name, description, collection_id, parameters_json, creator_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    name,
+                    input.description,
+                    input.collection_id,
+                    params_json,
+                    creator_id,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_dashboard(id)
+    }
+
+    pub fn get_dashboard(&self, id: i64) -> Result<DashboardRecord, QueryError> {
+        let mut dash = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, collection_id, parameters_json, creator_id, created_at, updated_at
+                 FROM dashboards WHERE id = ?1",
+                params![id],
+                |r| {
+                    let params_str: String = r.get(4)?;
+                    let parameters: Vec<Value> =
+                        serde_json::from_str(&params_str).unwrap_or_default();
+                    Ok(DashboardRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        collection_id: r.get(3)?,
+                        parameters,
+                        creator_id: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                        dashcards: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("dashboard {id} not found")))?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, dashboard_id, card_id, row, col, size_x, size_y,
+                        parameter_mappings_json, visualization_settings_json
+                 FROM dashboard_cards WHERE dashboard_id = ?1
+                 ORDER BY row ASC, col ASC, id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![id], |r| {
+                let mappings_str: String = r.get(7)?;
+                let viz_str: String = r.get(8)?;
+                Ok(DashcardRecord {
+                    id: r.get(0)?,
+                    dashboard_id: r.get(1)?,
+                    card_id: r.get(2)?,
+                    row: r.get(3)?,
+                    col: r.get(4)?,
+                    size_x: r.get(5)?,
+                    size_y: r.get(6)?,
+                    parameter_mappings: serde_json::from_str(&mappings_str).unwrap_or_default(),
+                    visualization_settings: serde_json::from_str(&viz_str)
+                        .unwrap_or_else(|_| json!({})),
+                })
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        for row in rows {
+            dash.dashcards
+                .push(row.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(dash)
+    }
+
+    pub fn list_dashboards(&self) -> Result<Vec<DashboardRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM dashboards ORDER BY id ASC")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(self.get_dashboard(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_card_to_dashboard(
+        &self,
+        dashboard_id: i64,
+        input: &AddDashcardInput,
+    ) -> Result<DashcardRecord, QueryError> {
+        let _ = self.get_dashboard(dashboard_id)?;
+        let _ = self.get_card(input.card_id)?;
+
+        let mappings_json = serde_json::to_string(&input.parameter_mappings)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let viz_json = serde_json::to_string(&input.visualization_settings)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+
+        self.conn
+            .execute(
+                "INSERT INTO dashboard_cards
+                    (dashboard_id, card_id, row, col, size_x, size_y, parameter_mappings_json, visualization_settings_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    dashboard_id,
+                    input.card_id,
+                    input.row,
+                    input.col,
+                    input.size_x,
+                    input.size_y,
+                    mappings_json,
+                    viz_json
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let id = self.conn.last_insert_rowid();
+        Ok(DashcardRecord {
+            id,
+            dashboard_id,
+            card_id: input.card_id,
+            row: input.row,
+            col: input.col,
+            size_x: input.size_x,
+            size_y: input.size_y,
+            parameter_mappings: input.parameter_mappings.clone(),
+            visualization_settings: input.visualization_settings.clone(),
+        })
+    }
+}
+
+/// Apply dashboard-level or card-execution `parameters` onto a card's `dataset_query`, honoring
+/// optional `ParameterMapping` definitions from a dashboard card.
+pub fn apply_parameters_to_dataset_query(
+    dataset_query: &Value,
+    mappings: &[ParameterMapping],
+    supplied_params: &[Value],
+) -> Result<Value, QueryError> {
+    if supplied_params.is_empty() {
+        return Ok(dataset_query.clone());
+    }
+
+    let mut out = dataset_query.clone();
+    let mut native_params: Vec<Value> = out
+        .get("parameters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut mbql_filters: Vec<Value> = Vec::new();
+
+    for supplied in supplied_params {
+        let Some(param_obj) = supplied.as_object() else {
+            continue;
+        };
+        let Some(val) = param_obj.get("value") else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+
+        // Resolve target either from the parameter itself or via dashboard `parameter_mappings`.
+        let resolved_target = param_obj.get("target").cloned().or_else(|| {
+            let pid = param_obj.get("id").and_then(Value::as_str)?;
+            mappings
+                .iter()
+                .find(|m| m.parameter_id == pid)
+                .map(|m| m.target.clone())
+        });
+
+        let Some(target) = resolved_target else {
+            if param_obj.get("name").is_some() {
+                native_params.push(supplied.clone());
+            }
+            continue;
+        };
+
+        if let Some(target_arr) = target.as_array() {
+            match target_arr.first().and_then(Value::as_str) {
+                Some("variable") => {
+                    native_params.push(json!({
+                        "target": target,
+                        "value": val
+                    }));
+                }
+                Some("dimension") => {
+                    if let Some(field_ref) = target_arr.get(1) {
+                        if let Some(arr_vals) = val.as_array() {
+                            if !arr_vals.is_empty() {
+                                let mut eq_clause = Vec::with_capacity(arr_vals.len() + 2);
+                                eq_clause.push(Value::String("=".to_string()));
+                                eq_clause.push(field_ref.clone());
+                                eq_clause.extend(arr_vals.iter().cloned());
+                                mbql_filters.push(Value::Array(eq_clause));
+                            }
+                        } else {
+                            mbql_filters.push(json!(["=", field_ref, val]));
+                        }
+                    }
+                }
+                _ => {
+                    native_params.push(json!({
+                        "target": target,
+                        "value": val
+                    }));
+                }
+            }
+        }
+    }
+
+    if !native_params.is_empty() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("parameters".to_string(), Value::Array(native_params));
+        }
+    }
+
+    if !mbql_filters.is_empty() {
+        out = apply_drill_through(&out, &mbql_filters, None)?;
+    }
+
+    Ok(out)
+}
+
+// -----------------------------------------------------------------------------
+// Schema Introspection Type & Semantic Type Heuristics
+// -----------------------------------------------------------------------------
+
+fn sqlite_decl_to_base_type(decl: &str) -> &'static str {
+    let upper = decl.to_ascii_uppercase();
+    if upper.contains("INT") {
+        "type/Integer"
+    } else if upper.contains("REAL")
+        || upper.contains("FLOA")
+        || upper.contains("DOUB")
+        || upper.contains("DEC")
+        || upper.contains("NUM")
+    {
+        "type/Float"
+    } else if upper.contains("BOOL") {
+        "type/Boolean"
+    } else if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
+        "type/DateTime"
+    } else if upper.contains("DATE") {
+        "type/Date"
+    } else if upper.contains("CHAR") || upper.contains("TEXT") || upper.contains("CLOB") {
+        "type/Text"
+    } else {
+        "type/*"
+    }
+}
+
+fn infer_implicit_fk(col_name: &str, tables_lower: &BTreeSet<String>) -> Option<(String, String)> {
+    let lower = col_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix("_id")?;
+    if stem.is_empty() {
+        return None;
+    }
+    let plural = format!("{stem}s");
+    if tables_lower.contains(&plural) {
+        return Some((plural, "id".to_string()));
+    }
+    if tables_lower.contains(stem) {
+        return Some((stem.to_string(), "id".to_string()));
+    }
+    None
+}
+
+#[derive(Default)]
+struct TextSampleStats {
+    non_null_count: usize,
+    distinct_count: usize,
+    all_emails: bool,
+    all_iso_dates: bool,
+}
+
+fn sample_text_column(conn: &Connection, quoted_table: &str, col_name: &str) -> TextSampleStats {
+    let quoted_col = Dialect::Sqlite.quote_ident(col_name);
+    let sql =
+        format!("SELECT {quoted_col} FROM {quoted_table} WHERE {quoted_col} IS NOT NULL LIMIT 100");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return TextSampleStats::default();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return TextSampleStats::default();
+    };
+
+    let mut distinct = BTreeSet::new();
+    let mut non_null_count = 0usize;
+    let mut email_hits = 0usize;
+    let mut date_hits = 0usize;
+
+    for val in rows.flatten() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_null_count += 1;
+        distinct.insert(trimmed.to_string());
+        if looks_like_email(trimmed) {
+            email_hits += 1;
+        }
+        if looks_like_iso_date(trimmed) {
+            date_hits += 1;
+        }
+    }
+
+    TextSampleStats {
+        non_null_count,
+        distinct_count: distinct.len(),
+        all_emails: non_null_count > 0 && email_hits == non_null_count,
+        all_iso_dates: non_null_count > 0 && date_hits == non_null_count,
+    }
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !local.contains(char::is_whitespace)
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains(char::is_whitespace)
+}
+
+fn looks_like_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && s.get(0..4)
+            .is_some_and(|y| y.bytes().all(|b| b.is_ascii_digit()))
+        && s.get(5..7)
+            .is_some_and(|m| m.bytes().all(|b| b.is_ascii_digit()))
+        && s.get(8..10)
+            .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn infer_semantic_type(
+    col_name: &str,
+    base_type: &str,
+    is_pk: bool,
+    is_fk: bool,
+    stats: &TextSampleStats,
+) -> Option<String> {
+    if is_pk {
+        return Some("type/PK".to_string());
+    }
+    if is_fk {
+        return Some("type/FK".to_string());
+    }
+
+    let lower = col_name.to_ascii_lowercase();
+
+    // Email detection
+    if lower == "email" || lower.ends_with("_email") || lower.contains("e_mail") || stats.all_emails
+    {
+        return Some("type/Email".to_string());
+    }
+
+    // Creation & update timestamps
+    if matches!(
+        lower.as_str(),
+        "created_at"
+            | "created_on"
+            | "created"
+            | "inserted_at"
+            | "signup_at"
+            | "signup_date"
+            | "registered_at"
+            | "order_date"
+    ) || lower.ends_with("_created_at")
+    {
+        return Some("type/CreationTimestamp".to_string());
+    }
+    if matches!(
+        lower.as_str(),
+        "updated_at" | "updated_on" | "modified_at" | "last_login_at"
+    ) {
+        return Some("type/UpdatedTimestamp".to_string());
+    }
+
+    // Currency detection (numeric columns with financial names)
+    let is_numeric = matches!(base_type, "type/Float" | "type/Integer");
+    if is_numeric
+        && (lower.contains("price")
+            || lower.contains("cost")
+            || lower.contains("revenue")
+            || lower.contains("amount")
+            || lower.contains("total")
+            || lower.contains("salary")
+            || lower.contains("tax")
+            || lower.contains("margin")
+            || lower.contains("subtotal")
+            || lower.contains("discount")
+            || lower.contains("budget")
+            || lower.contains("balance")
+            || lower.contains("mrr")
+            || lower.contains("arr"))
+    {
+        return Some("type/Currency".to_string());
+    }
+
+    // Quantity
+    if base_type == "type/Integer"
+        && matches!(lower.as_str(), "quantity" | "qty" | "units" | "count")
+    {
+        return Some("type/Quantity".to_string());
+    }
+
+    // URL
+    if base_type == "type/Text"
+        && (lower == "url" || lower.ends_with("_url") || lower == "website" || lower == "href")
+    {
+        return Some("type/URL".to_string());
+    }
+
+    // Names
+    if base_type == "type/Text"
+        && matches!(
+            lower.as_str(),
+            "name" | "full_name" | "first_name" | "last_name" | "title" | "username"
+        )
+    {
+        return Some("type/Name".to_string());
+    }
+
+    // Category detection (named category columns or low-cardinality non-date text columns)
+    if base_type == "type/Text" && !stats.all_iso_dates {
+        let named_category = matches!(
+            lower.as_str(),
+            "status"
+                | "country"
+                | "tier"
+                | "category"
+                | "type"
+                | "kind"
+                | "plan"
+                | "role"
+                | "region"
+                | "state"
+                | "currency"
+                | "segment"
+                | "channel"
+                | "department"
+                | "env"
+        );
+        let low_cardinality = stats.non_null_count >= 2 && stats.distinct_count <= 20;
+        if named_category || low_cardinality {
+            return Some("type/Category".to_string());
+        }
+    }
+
+    None
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "catalog_introspection",
+  "setup_sql": "CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT NOT NULL, country TEXT NOT NULL, created_at TEXT NOT NULL); CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), status TEXT NOT NULL, total_amount REAL NOT NULL, created_at TEXT NOT NULL); INSERT INTO customers VALUES (1, 'alice@acme.org', 'FR', '2025-01-01'), (2, 'bob@acme.org', 'US', '2025-01-05'); INSERT INTO orders VALUES (10, 1, 'paid', 250.0, '2025-01-10'), (11, 2, 'open', 80.0, '2025-01-12');",
+  "expected_table_count": 2,
+  "expected_semantics": [
+    {"table": "customers", "column": "id", "semantic_type": "type/PK"},
+    {"table": "customers", "column": "email", "semantic_type": "type/Email"},
+    {"table": "customers", "column": "country", "semantic_type": "type/Category"},
+    {"table": "customers", "column": "created_at", "semantic_type": "type/CreationTimestamp"},
+    {"table": "orders", "column": "id", "semantic_type": "type/PK"},
+    {"table": "orders", "column": "customer_id", "semantic_type": "type/FK", "expect_fk_target": true},
+    {"table": "orders", "column": "status", "semantic_type": "type/Category"},
+    {"table": "orders", "column": "total_amount", "semantic_type": "type/Currency"},
+    {"table": "orders", "column": "created_at", "semantic_type": "type/CreationTimestamp"}
+  ]
+}

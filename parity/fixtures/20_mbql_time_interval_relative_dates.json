@@ -1,0 +1,68 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {},
+  "variants": [
+    {
+      "mbql": {
+        "query": {
+          "source-table": "events",
+          "filter": ["time-interval", ["field", "created_at"], -30, "day"]
+        }
+      },
+      "dialects": {
+        "postgres": {
+          "expected_sql_contains": [
+            "DATE_TRUNC('day', CURRENT_DATE) - INTERVAL '30 day'",
+            "< DATE_TRUNC('day', CURRENT_DATE)"
+          ],
+          "expected_bind_count": 0
+        },
+        "sqlite": {
+          "expected_sql_contains": [
+            "date(date('now'), '-30 days')",
+            "< date('now')"
+          ],
+          "expected_bind_count": 0
+        },
+        "mysql": {
+          "expected_sql_contains": [
+            "DATE_SUB(DATE(CURDATE()), INTERVAL 30 DAY)",
+            "< DATE(CURDATE())"
+          ],
+          "expected_bind_count": 0
+        }
+      }
+    },
+    {
+      "mbql": {
+        "query": {
+          "source-table": "events",
+          "filter": ["time-interval", ["field", "created_at"], "current", "month"]
+        }
+      },
+      "dialects": {
+        "postgres": {
+          "expected_sql_contains": [
+            "DATE_TRUNC('month', CURRENT_DATE)",
+            "+ INTERVAL '1 month'"
+          ],
+          "expected_bind_count": 0
+        },
+        "sqlite": {
+          "expected_sql_contains": [
+            "date('now', 'start of month')",
+            "'+1 months'"
+          ],
+          "expected_bind_count": 0
+        },
+        "mysql": {
+          "expected_sql_contains": [
+            "DATE_FORMAT(CURDATE(), '%Y-%m-01')",
+            "INTERVAL 1 MONTH"
+          ],
+          "expected_bind_count": 0
+        }
+      }
+    }
+  ]
+}

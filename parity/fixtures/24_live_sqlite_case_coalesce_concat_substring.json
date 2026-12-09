@@ -1,0 +1,39 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, total REAL, note TEXT, created_at TEXT, shipped_at TEXT); INSERT INTO orders VALUES (1, 'paid', 600.0, NULL, '2025-01-01', '2025-01-04'), (2, 'paid', 150.0, 'rush', '2025-02-01', '2025-02-06'), (3, 'refunded', 40.0, NULL, '2025-03-01', '2025-03-02');",
+  "request": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "expressions": {
+        "segment": [
+          "case",
+          [
+            [[">=", ["field", "total"], 500], "VIP"],
+            [[">=", ["field", "total"], 100], "Standard"]
+          ],
+          {"default": "Small"}
+        ],
+        "safe_note": ["coalesce", ["field", "note"], "none"],
+        "tag": ["concat", ["upper", ["field", "status"]], ":", ["substring", ["field", "created_at"], 1, 7]],
+        "ship_days": ["datetime-diff", ["field", "created_at"], ["field", "shipped_at"], "day"]
+      },
+      "fields": [
+        ["field", "id"],
+        ["expression", "segment"],
+        ["expression", "safe_note"],
+        ["expression", "tag"],
+        ["expression", "ship_days"]
+      ],
+      "order-by": [["asc", ["field", "id"]]]
+    }
+  },
+  "expected_status": "completed",
+  "expected_row_count": 3,
+  "expected_cols": ["id", "segment", "safe_note", "tag", "ship_days"],
+  "expected_rows": [
+    [1, "VIP", "none", "PAID:2025-01", 3],
+    [2, "Standard", "rush", "PAID:2025-02", 5],
+    [3, "Small", "none", "REFUNDED:2025-03", 1]
+  ]
+}

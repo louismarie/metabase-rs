@@ -1,0 +1,44 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "expressions": {
+        "tier": [
+          "case",
+          [
+            [[">=", ["field", "total"], 500], "enterprise"],
+            [[">=", ["field", "total"], 100], "growth"]
+          ],
+          {"default": "starter"}
+        ],
+        "label": ["coalesce", ["field", "note"], "untagged"]
+      },
+      "fields": [["field", "id"], ["expression", "tier"], ["expression", "label"]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "CASE WHEN \"total\" >= $1 THEN $2 WHEN \"total\" >= $3 THEN $4 ELSE $5 END AS \"tier\"",
+        "COALESCE(\"note\", $6) AS \"label\""
+      ],
+      "expected_params": [500, "enterprise", 100, "growth", "starter", "untagged"]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "CASE WHEN \"total\" >= ? THEN ? WHEN \"total\" >= ? THEN ? ELSE ? END AS \"tier\"",
+        "COALESCE(\"note\", ?) AS \"label\""
+      ],
+      "expected_params": [500, "enterprise", 100, "growth", "starter", "untagged"]
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "CASE WHEN `total` >= ? THEN ? WHEN `total` >= ? THEN ? ELSE ? END AS `tier`",
+        "COALESCE(`note`, ?) AS `label`"
+      ],
+      "expected_params": [500, "enterprise", 100, "growth", "starter", "untagged"]
+    }
+  }
+}

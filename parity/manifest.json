@@ -98,6 +98,102 @@
       "category": "Export Parity",
       "description": "Live SQLite RFC 4180 CSV (/api/dataset/csv) and row-object JSON (/api/dataset/json) export parity",
       "fixture": "fixtures/16_live_sqlite_csv_json_export.json"
+    },
+    {
+      "id": "17_mbql_case_coalesce_expressions",
+      "category": "Expressions",
+      "description": "MBQL case (multi-branch + default) and coalesce expressions across PostgreSQL, SQLite, MySQL",
+      "fixture": "fixtures/17_mbql_case_coalesce_expressions.json"
+    },
+    {
+      "id": "18_mbql_string_expressions_concat_substring",
+      "category": "Expressions",
+      "description": "MBQL concat, substring, upper, lower, trim expressions across PostgreSQL, SQLite, MySQL",
+      "fixture": "fixtures/18_mbql_string_expressions_concat_substring.json"
+    },
+    {
+      "id": "19_mbql_datetime_diff_all_dialects",
+      "category": "Temporal Math",
+      "description": "MBQL datetime-diff (day, month) across PostgreSQL, SQLite, and MySQL TIMESTAMPDIFF",
+      "fixture": "fixtures/19_mbql_datetime_diff_all_dialects.json"
+    },
+    {
+      "id": "20_mbql_time_interval_relative_dates",
+      "category": "Relative Dates",
+      "description": "MBQL time-interval relative date filters (-30 day, current month) across PostgreSQL, SQLite, MySQL",
+      "fixture": "fixtures/20_mbql_time_interval_relative_dates.json"
+    },
+    {
+      "id": "21_mbql_multistage_cte_pipeline",
+      "category": "Multi-Stage CTE",
+      "description": "3-stage MBQL pipeline compiling to SQL WITH stage_0, stage_1 CTEs across all 3 dialects",
+      "fixture": "fixtures/21_mbql_multistage_cte_pipeline.json"
+    },
+    {
+      "id": "22_mbql_window_cum_sum_cum_count_dialects",
+      "category": "Window Functions",
+      "description": "Window functions (cum-sum, cum-count) with monthly temporal breakouts across PostgreSQL, SQLite, MySQL",
+      "fixture": "fixtures/22_mbql_window_cum_sum_cum_count_dialects.json"
+    },
+    {
+      "id": "23_mbql_drill_through_filters",
+      "category": "Drill-Through",
+      "description": "Drill-through filter composition + does-not-contain and not-empty operators",
+      "fixture": "fixtures/23_mbql_drill_through_filters.json"
+    },
+    {
+      "id": "24_live_sqlite_case_coalesce_concat_substring",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of case, coalesce, concat, substring, and datetime-diff expressions",
+      "fixture": "fixtures/24_live_sqlite_case_coalesce_concat_substring.json"
+    },
+    {
+      "id": "25_live_sqlite_time_interval_relative_dates",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of time-interval (current month, last 30 days) relative date filters",
+      "fixture": "fixtures/25_live_sqlite_time_interval_relative_dates.json"
+    },
+    {
+      "id": "26_live_sqlite_multistage_cte_pipeline",
+      "category": "Live Execution",
+      "description": "Live SQLite 2-stage MBQL CTE pipeline combining aggregation, filtering, and cum-sum windowing",
+      "fixture": "fixtures/26_live_sqlite_multistage_cte_pipeline.json"
+    },
+    {
+      "id": "27_live_sqlite_xlsx_export_parity",
+      "category": "Export Parity",
+      "description": "Live SQLite deterministic OpenXML .xlsx ZIP export with XML escaping and typed cells",
+      "fixture": "fixtures/27_live_sqlite_xlsx_export_parity.json"
+    },
+    {
+      "id": "28_catalog_schema_introspection_semantics",
+      "category": "Catalog & Schema",
+      "description": "Auto-introspection of SQLite schema verifying PK, FK target, Currency, CreationTimestamp, Category, Email",
+      "fixture": "fixtures/28_catalog_schema_introspection_semantics.json"
+    },
+    {
+      "id": "29_catalog_auth_sessions_pbkdf2",
+      "category": "Auth & Sessions",
+      "description": "Salted PBKDF2-HMAC-SHA256 password hashing, login auth, X-Metabase-Session lookup, and revocation",
+      "fixture": "fixtures/29_catalog_auth_sessions_pbkdf2.json"
+    },
+    {
+      "id": "30_rbac_table_level_enforcement",
+      "category": "RBAC Security",
+      "description": "Table-level read/write/deny RBAC enforcement on MBQL, JOINs, native SQL, DDL, and stacked queries",
+      "fixture": "fixtures/30_rbac_table_level_enforcement.json"
+    },
+    {
+      "id": "31_catalog_cards_dashboards_param_mapping",
+      "category": "Cards & Dashboards",
+      "description": "Collections, Cards, Dashboards, layout grid, and dashboard parameter mappings on live SQLite queries",
+      "fixture": "fixtures/31_catalog_cards_dashboards_param_mapping.json"
+    },
+    {
+      "id": "32_cache_lru_ttl_and_numeric_mbql_ids",
+      "category": "Cache & ID Resolution",
+      "description": "Catalog numeric table/field ID resolution and in-memory LRU TTL query cache hit/eviction parity",
+      "fixture": "fixtures/32_cache_lru_ttl_and_numeric_mbql_ids.json"
     }
   ]
 }

@@ -13,6 +13,9 @@ pub enum Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TemporalUnit {
+    Second,
+    Minute,
+    Hour,
     Day,
     Week,
     Month,
@@ -50,12 +53,24 @@ impl Dialect {
 
     pub fn temporal_bucket(self, expr_sql: &str, unit: TemporalUnit) -> String {
         match (self, unit) {
+            (Self::Postgres, TemporalUnit::Second) => format!("DATE_TRUNC('second', {expr_sql})"),
+            (Self::Postgres, TemporalUnit::Minute) => format!("DATE_TRUNC('minute', {expr_sql})"),
+            (Self::Postgres, TemporalUnit::Hour) => format!("DATE_TRUNC('hour', {expr_sql})"),
             (Self::Postgres, TemporalUnit::Day) => format!("DATE_TRUNC('day', {expr_sql})"),
             (Self::Postgres, TemporalUnit::Week) => format!("DATE_TRUNC('week', {expr_sql})"),
             (Self::Postgres, TemporalUnit::Month) => format!("DATE_TRUNC('month', {expr_sql})"),
             (Self::Postgres, TemporalUnit::Quarter) => format!("DATE_TRUNC('quarter', {expr_sql})"),
             (Self::Postgres, TemporalUnit::Year) => format!("DATE_TRUNC('year', {expr_sql})"),
 
+            (Self::Sqlite, TemporalUnit::Second) => {
+                format!("strftime('%Y-%m-%d %H:%M:%S', {expr_sql})")
+            }
+            (Self::Sqlite, TemporalUnit::Minute) => {
+                format!("strftime('%Y-%m-%d %H:%M:00', {expr_sql})")
+            }
+            (Self::Sqlite, TemporalUnit::Hour) => {
+                format!("strftime('%Y-%m-%d %H:00:00', {expr_sql})")
+            }
             (Self::Sqlite, TemporalUnit::Day) => format!("strftime('%Y-%m-%d', {expr_sql})"),
             (Self::Sqlite, TemporalUnit::Week) => format!(
                 "date({expr_sql}, '-' || ((CAST(strftime('%w', {expr_sql}) AS INTEGER) + 6) % 7) || ' days')"
@@ -66,6 +81,15 @@ impl Dialect {
             ),
             (Self::Sqlite, TemporalUnit::Year) => format!("strftime('%Y-01-01', {expr_sql})"),
 
+            (Self::Mysql, TemporalUnit::Second) => {
+                format!("DATE_FORMAT({expr_sql}, '%Y-%m-%d %H:%i:%s')")
+            }
+            (Self::Mysql, TemporalUnit::Minute) => {
+                format!("DATE_FORMAT({expr_sql}, '%Y-%m-%d %H:%i:00')")
+            }
+            (Self::Mysql, TemporalUnit::Hour) => {
+                format!("DATE_FORMAT({expr_sql}, '%Y-%m-%d %H:00:00')")
+            }
             (Self::Mysql, TemporalUnit::Day) => format!("DATE({expr_sql})"),
             (Self::Mysql, TemporalUnit::Week) => {
                 format!("DATE_SUB(DATE({expr_sql}), INTERVAL WEEKDAY({expr_sql}) DAY)")
@@ -88,6 +112,347 @@ impl Dialect {
             }
         }
     }
+
+    pub fn concat_expr(self, parts: &[String]) -> String {
+        match self {
+            Self::Postgres | Self::Mysql | Self::Sqlite => format!("CONCAT({})", parts.join(", ")),
+        }
+    }
+
+    pub fn substring_expr(self, expr_sql: &str, start_sql: &str, len_sql: Option<&str>) -> String {
+        match (self, len_sql) {
+            (Self::Sqlite, Some(len)) => format!("SUBSTR({expr_sql}, {start_sql}, {len})"),
+            (Self::Sqlite, None) => format!("SUBSTR({expr_sql}, {start_sql})"),
+            (Self::Postgres | Self::Mysql, Some(len)) => {
+                format!("SUBSTRING({expr_sql}, {start_sql}, {len})")
+            }
+            (Self::Postgres | Self::Mysql, None) => format!("SUBSTRING({expr_sql}, {start_sql})"),
+        }
+    }
+
+    pub fn datetime_diff_expr(self, start_sql: &str, end_sql: &str, unit: TemporalUnit) -> String {
+        match (self, unit) {
+            (Self::Postgres, TemporalUnit::Day) => {
+                format!("(CAST({end_sql} AS DATE) - CAST({start_sql} AS DATE))")
+            }
+            (Self::Postgres, TemporalUnit::Week) => format!(
+                "CAST(FLOOR((CAST({end_sql} AS DATE) - CAST({start_sql} AS DATE)) / 7.0) AS INTEGER)"
+            ),
+            (Self::Postgres, TemporalUnit::Month) => format!(
+                "CAST(((EXTRACT(YEAR FROM CAST({end_sql} AS TIMESTAMP)) - EXTRACT(YEAR FROM CAST({start_sql} AS TIMESTAMP))) * 12 + (EXTRACT(MONTH FROM CAST({end_sql} AS TIMESTAMP)) - EXTRACT(MONTH FROM CAST({start_sql} AS TIMESTAMP)))) AS INTEGER)"
+            ),
+            (Self::Postgres, TemporalUnit::Quarter) => format!(
+                "CAST(FLOOR(((EXTRACT(YEAR FROM CAST({end_sql} AS TIMESTAMP)) - EXTRACT(YEAR FROM CAST({start_sql} AS TIMESTAMP))) * 12 + (EXTRACT(MONTH FROM CAST({end_sql} AS TIMESTAMP)) - EXTRACT(MONTH FROM CAST({start_sql} AS TIMESTAMP)))) / 3.0) AS INTEGER)"
+            ),
+            (Self::Postgres, TemporalUnit::Year) => format!(
+                "CAST((EXTRACT(YEAR FROM CAST({end_sql} AS TIMESTAMP)) - EXTRACT(YEAR FROM CAST({start_sql} AS TIMESTAMP))) AS INTEGER)"
+            ),
+            (Self::Postgres, TemporalUnit::Hour) => format!(
+                "CAST(FLOOR(EXTRACT(EPOCH FROM (CAST({end_sql} AS TIMESTAMP) - CAST({start_sql} AS TIMESTAMP))) / 3600.0) AS BIGINT)"
+            ),
+            (Self::Postgres, TemporalUnit::Minute) => format!(
+                "CAST(FLOOR(EXTRACT(EPOCH FROM (CAST({end_sql} AS TIMESTAMP) - CAST({start_sql} AS TIMESTAMP))) / 60.0) AS BIGINT)"
+            ),
+            (Self::Postgres, TemporalUnit::Second) => format!(
+                "CAST(FLOOR(EXTRACT(EPOCH FROM (CAST({end_sql} AS TIMESTAMP) - CAST({start_sql} AS TIMESTAMP)))) AS BIGINT)"
+            ),
+
+            (Self::Sqlite, TemporalUnit::Day) => {
+                format!("CAST(julianday({end_sql}) - julianday({start_sql}) AS INTEGER)")
+            }
+            (Self::Sqlite, TemporalUnit::Week) => {
+                format!("CAST((julianday({end_sql}) - julianday({start_sql})) / 7 AS INTEGER)")
+            }
+            (Self::Sqlite, TemporalUnit::Month) => format!(
+                "((CAST(strftime('%Y', {end_sql}) AS INTEGER) - CAST(strftime('%Y', {start_sql}) AS INTEGER)) * 12 + (CAST(strftime('%m', {end_sql}) AS INTEGER) - CAST(strftime('%m', {start_sql}) AS INTEGER)))"
+            ),
+            (Self::Sqlite, TemporalUnit::Quarter) => format!(
+                "(((CAST(strftime('%Y', {end_sql}) AS INTEGER) - CAST(strftime('%Y', {start_sql}) AS INTEGER)) * 12 + (CAST(strftime('%m', {end_sql}) AS INTEGER) - CAST(strftime('%m', {start_sql}) AS INTEGER))) / 3)"
+            ),
+            (Self::Sqlite, TemporalUnit::Year) => format!(
+                "(CAST(strftime('%Y', {end_sql}) AS INTEGER) - CAST(strftime('%Y', {start_sql}) AS INTEGER))"
+            ),
+            (Self::Sqlite, TemporalUnit::Hour) => {
+                format!("CAST((julianday({end_sql}) - julianday({start_sql})) * 24 AS INTEGER)")
+            }
+            (Self::Sqlite, TemporalUnit::Minute) => {
+                format!("CAST((julianday({end_sql}) - julianday({start_sql})) * 1440 AS INTEGER)")
+            }
+            (Self::Sqlite, TemporalUnit::Second) => {
+                format!("CAST((julianday({end_sql}) - julianday({start_sql})) * 86400 AS INTEGER)")
+            }
+
+            (Self::Mysql, unit) => {
+                let mysql_unit = match unit {
+                    TemporalUnit::Second => "SECOND",
+                    TemporalUnit::Minute => "MINUTE",
+                    TemporalUnit::Hour => "HOUR",
+                    TemporalUnit::Day => "DAY",
+                    TemporalUnit::Week => "WEEK",
+                    TemporalUnit::Month => "MONTH",
+                    TemporalUnit::Quarter => "QUARTER",
+                    TemporalUnit::Year => "YEAR",
+                };
+                format!("TIMESTAMPDIFF({mysql_unit}, {start_sql}, {end_sql})")
+            }
+        }
+    }
+
+    pub fn time_interval_filter<F>(
+        self,
+        field_sql: &str,
+        amount: i64,
+        unit: TemporalUnit,
+        include_current: bool,
+        is_current: bool,
+        mut bind_as_of: Option<F>,
+    ) -> String
+    where
+        F: FnMut() -> String,
+    {
+        let (lower, upper) = if is_current {
+            let l = self.current_period_start(unit, bind_as_of.as_mut());
+            let u = self.shift_period_start(unit, 1, bind_as_of.as_mut());
+            (l, u)
+        } else if amount < 0 {
+            let upper_shift = if include_current { 1 } else { 0 };
+            let l = self.shift_period_start(unit, amount, bind_as_of.as_mut());
+            let u = self.shift_period_start(unit, upper_shift, bind_as_of.as_mut());
+            (l, u)
+        } else {
+            let lower_shift = if include_current { 0 } else { 1 };
+            let upper_shift = amount.saturating_add(1);
+            let l = self.shift_period_start(unit, lower_shift, bind_as_of.as_mut());
+            let u = self.shift_period_start(unit, upper_shift, bind_as_of.as_mut());
+            (l, u)
+        };
+        format!("({field_sql} >= {lower} AND {field_sql} < {upper})")
+    }
+
+    fn current_period_start<F>(self, unit: TemporalUnit, mut bind_as_of: Option<&mut F>) -> String
+    where
+        F: FnMut() -> String,
+    {
+        match self {
+            Self::Postgres => {
+                let base = match bind_as_of.as_mut() {
+                    Some(f) => format!("CAST({} AS DATE)", f()),
+                    None => "CURRENT_DATE".to_string(),
+                };
+                let u = pg_unit_name(unit);
+                format!("DATE_TRUNC('{u}', {base})")
+            }
+            Self::Sqlite => match unit {
+                TemporalUnit::Day => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("date({b})")
+                }
+                TemporalUnit::Week => {
+                    let b1 = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    let b2 = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!(
+                        "date({b1}, '-' || ((CAST(strftime('%w', {b2}) AS INTEGER) + 6) % 7) || ' days')"
+                    )
+                }
+                TemporalUnit::Month => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("date({b}, 'start of month')")
+                }
+                TemporalUnit::Quarter => {
+                    let b1 = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    let b2 = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!(
+                        "date({b1}, 'start of month', '-' || ((CAST(strftime('%m', {b2}) AS INTEGER) - 1) % 3) || ' months')"
+                    )
+                }
+                TemporalUnit::Year => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("date({b}, 'start of year')")
+                }
+                TemporalUnit::Hour => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("strftime('%Y-%m-%d %H:00:00', {b})")
+                }
+                TemporalUnit::Minute => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("strftime('%Y-%m-%d %H:%M:00', {b})")
+                }
+                TemporalUnit::Second => {
+                    let b = bind_as_of
+                        .as_mut()
+                        .map_or_else(|| "'now'".to_string(), |f| f());
+                    format!("strftime('%Y-%m-%d %H:%M:%S', {b})")
+                }
+            },
+            Self::Mysql => match unit {
+                TemporalUnit::Day => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE({b})")
+                }
+                TemporalUnit::Week => {
+                    let b1 = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    let b2 = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_SUB(DATE({b1}), INTERVAL WEEKDAY({b2}) DAY)")
+                }
+                TemporalUnit::Month => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_FORMAT({b}, '%Y-%m-01')")
+                }
+                TemporalUnit::Quarter => {
+                    let b1 = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    let b2 = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("MAKEDATE(YEAR({b1}), 1) + INTERVAL ((QUARTER({b2}) - 1) * 3) MONTH")
+                }
+                TemporalUnit::Year => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_FORMAT({b}, '%Y-01-01')")
+                }
+                TemporalUnit::Hour => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_FORMAT({b}, '%Y-%m-%d %H:00:00')")
+                }
+                TemporalUnit::Minute => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_FORMAT({b}, '%Y-%m-%d %H:%i:00')")
+                }
+                TemporalUnit::Second => {
+                    let b = bind_as_of.as_mut().map_or_else(
+                        || "CURDATE()".to_string(),
+                        |f| format!("CAST({} AS DATE)", f()),
+                    );
+                    format!("DATE_FORMAT({b}, '%Y-%m-%d %H:%i:%s')")
+                }
+            },
+        }
+    }
+
+    fn shift_period_start<F>(
+        self,
+        unit: TemporalUnit,
+        delta: i64,
+        bind_as_of: Option<&mut F>,
+    ) -> String
+    where
+        F: FnMut() -> String,
+    {
+        let start = self.current_period_start(unit, bind_as_of);
+        if delta == 0 {
+            return start;
+        }
+        match self {
+            Self::Postgres => {
+                let (sign, abs_d) = if delta < 0 {
+                    ("-", delta.unsigned_abs())
+                } else {
+                    ("+", delta.unsigned_abs())
+                };
+                match unit {
+                    TemporalUnit::Quarter => {
+                        format!("({start} {sign} INTERVAL '{} month')", abs_d * 3)
+                    }
+                    TemporalUnit::Week => format!("({start} {sign} INTERVAL '{} day')", abs_d * 7),
+                    other => format!(
+                        "({start} {sign} INTERVAL '{abs_d} {}')",
+                        pg_unit_name(other)
+                    ),
+                }
+            }
+            Self::Sqlite => {
+                let modifier = match unit {
+                    TemporalUnit::Day => format!("{delta:+} days"),
+                    TemporalUnit::Week => format!("{:+} days", delta.saturating_mul(7)),
+                    TemporalUnit::Month => format!("{delta:+} months"),
+                    TemporalUnit::Quarter => format!("{:+} months", delta.saturating_mul(3)),
+                    TemporalUnit::Year => format!("{delta:+} years"),
+                    TemporalUnit::Hour => format!("{delta:+} hours"),
+                    TemporalUnit::Minute => format!("{delta:+} minutes"),
+                    TemporalUnit::Second => format!("{delta:+} seconds"),
+                };
+                match unit {
+                    TemporalUnit::Hour | TemporalUnit::Minute | TemporalUnit::Second => {
+                        format!("datetime({start}, '{modifier}')")
+                    }
+                    _ => format!("date({start}, '{modifier}')"),
+                }
+            }
+            Self::Mysql => {
+                let (fn_name, abs_d) = if delta < 0 {
+                    ("DATE_SUB", delta.unsigned_abs())
+                } else {
+                    ("DATE_ADD", delta.unsigned_abs())
+                };
+                let (qty, u) = match unit {
+                    TemporalUnit::Quarter => (abs_d * 3, "MONTH"),
+                    TemporalUnit::Week => (abs_d * 7, "DAY"),
+                    TemporalUnit::Day => (abs_d, "DAY"),
+                    TemporalUnit::Month => (abs_d, "MONTH"),
+                    TemporalUnit::Year => (abs_d, "YEAR"),
+                    TemporalUnit::Hour => (abs_d, "HOUR"),
+                    TemporalUnit::Minute => (abs_d, "MINUTE"),
+                    TemporalUnit::Second => (abs_d, "SECOND"),
+                };
+                format!("{fn_name}({start}, INTERVAL {qty} {u})")
+            }
+        }
+    }
+}
+
+fn pg_unit_name(unit: TemporalUnit) -> &'static str {
+    match unit {
+        TemporalUnit::Second => "second",
+        TemporalUnit::Minute => "minute",
+        TemporalUnit::Hour => "hour",
+        TemporalUnit::Day => "day",
+        TemporalUnit::Week => "week",
+        TemporalUnit::Month => "month",
+        TemporalUnit::Quarter => "quarter",
+        TemporalUnit::Year => "year",
+    }
 }
 
 impl fmt::Display for Dialect {
@@ -103,11 +468,14 @@ impl fmt::Display for Dialect {
 impl TemporalUnit {
     pub fn from_name(name: &str) -> Result<Self, QueryError> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "day" => Ok(Self::Day),
-            "week" => Ok(Self::Week),
-            "month" => Ok(Self::Month),
-            "quarter" => Ok(Self::Quarter),
-            "year" => Ok(Self::Year),
+            "second" | "seconds" => Ok(Self::Second),
+            "minute" | "minutes" => Ok(Self::Minute),
+            "hour" | "hours" => Ok(Self::Hour),
+            "day" | "days" => Ok(Self::Day),
+            "week" | "weeks" => Ok(Self::Week),
+            "month" | "months" => Ok(Self::Month),
+            "quarter" | "quarters" => Ok(Self::Quarter),
+            "year" | "years" => Ok(Self::Year),
             other => Err(QueryError::InvalidMbql(format!(
                 "unsupported temporal-unit: {other}"
             ))),
