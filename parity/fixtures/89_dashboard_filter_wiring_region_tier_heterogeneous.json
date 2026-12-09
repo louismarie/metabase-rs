@@ -1,0 +1,31 @@
+{
+  "kind": "dashboard_filter_heterogeneous",
+  "date_range": "2025-01-01~2025-02-28",
+  "regions": [
+    "FR",
+    "US"
+  ],
+  "customer_tier": "enterprise",
+  "expected_mbql_rows": [
+    [
+      "FR",
+      500.0
+    ]
+  ],
+  "expected_native_var_rows": [
+    [
+      2,
+      500.0
+    ]
+  ],
+  "expected_native_ff_rows": [
+    [
+      "FR",
+      500.0
+    ],
+    [
+      "US",
+      150.0
+    ]
+  ]
+}

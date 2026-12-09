@@ -289,18 +289,25 @@ fn escape_prom_label(s: &str) -> String {
     out
 }
 
-/// Collapse numeric path segments (e.g. `/api/dashboard/42` -> `/api/dashboard/:id`) to keep
-/// Prometheus label cardinality strictly bounded.
+/// Collapse numeric path segments (e.g. `/api/dashboard/42` -> `/api/dashboard/:id`) and JWT
+/// embed tokens (`/api/embed/dashboard/<jwt>` -> `/api/embed/dashboard/:jwt`) to prevent secret
+/// leakage and keep Prometheus label cardinality strictly bounded.
 pub fn normalize_route_label(path: &str) -> String {
     let trimmed = path.split('?').next().unwrap_or(path);
     if trimmed == "/" {
         return "/".to_string();
     }
-    let parts: Vec<&str> = trimmed
-        .trim_matches('/')
-        .split('/')
-        .map(|seg| {
-            if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+    let raw_parts: Vec<&str> = trimmed.trim_matches('/').split('/').collect();
+    let is_embed_resource = raw_parts.first() == Some(&"api")
+        && raw_parts.get(1) == Some(&"embed")
+        && matches!(raw_parts.get(2), Some(&"dashboard" | &"card"));
+    let parts: Vec<&str> = raw_parts
+        .iter()
+        .enumerate()
+        .map(|(idx, &seg)| {
+            if is_embed_resource && idx == 3 {
+                ":jwt"
+            } else if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
                 ":id"
             } else {
                 seg

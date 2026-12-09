@@ -4,7 +4,9 @@ pub mod alerts;
 pub mod cache;
 pub mod catalog;
 pub mod csv_upload;
+pub mod dashboard_exec;
 pub mod dialect;
+pub mod embed;
 pub mod engine;
 pub mod error;
 pub mod mbql;
@@ -17,11 +19,16 @@ pub mod security;
 pub mod types;
 pub mod xlsx;
 pub mod xray;
+pub mod yaml_catalog;
 
 pub use alerts::{
-    evaluate_alert, extract_goal_observed_value, notification_audit_summary, AlertChannelType,
-    AlertConditionType, AlertEvaluationResult, AlertNotification, AlertRecord, CreateAlertInput,
-    GoalComparison, HttpWebhookSink, NotificationSink, RecordingSink,
+    build_alert_attachment, detect_series_anomaly, evaluate_alert, evaluate_alert_at,
+    evaluate_due_alerts_with_driver, extract_goal_observed_value, extract_metric_series,
+    notification_audit_summary, redact_webhook_url, utc_datetime_from_unix, validate_webhook_url,
+    AlertAttachment, AlertAttachmentFormat, AlertChannelType, AlertConditionType,
+    AlertEvaluationResult, AlertNotification, AlertRecord, AnomalyAssessment, CreateAlertInput,
+    CronSchedule, GoalComparison, HttpWebhookSink, NotificationSink, RecordingSink,
+    ScheduledAlertRun, UtcDateTime, ValidatedWebhookUrl, WebhookSsrfPolicy,
 };
 pub use cache::{build_query_cache_key, CacheStats, QueryCache};
 pub use catalog::{
@@ -36,7 +43,20 @@ pub use csv_upload::{
     CsvColumnType, CsvUploadLimits, CsvUploadSummary, InferredCsvColumn, ParsedCsvTable,
     DEFAULT_CSV_MAX_BYTES, DEFAULT_CSV_MAX_COLS, DEFAULT_CSV_MAX_ROWS,
 };
+pub use dashboard_exec::{
+    apply_parameters_with_defs, build_mbql_filter_from_param, combine_dashboard_inputs,
+    execute_dashboard_with_driver, execute_embedded_card_with_driver,
+    execute_embedded_dashboard_with_driver, params_for_dashcard, resolve_embed_user,
+    CrossFilterSelection, DashboardExecutionResponse, DashcardExecutionResult,
+    EmbeddedCardExecutionResponse,
+};
 pub use dialect::{Dialect, TemporalUnit};
+pub use embed::{
+    base64_encode, base64url_decode, base64url_encode, embed_params_to_supplied_list,
+    now_unix_secs, parse_embed_query_value, resolve_embed_params, sign_embed_token,
+    verify_embed_token, verify_embed_token_for_card, verify_embed_token_for_dashboard,
+    verify_embed_token_for_resource, EmbedResource, EmbedTokenClaims,
+};
 pub use engine::{
     compile_dataset_request, dataset_to_csv, dataset_to_csv_with_options, dataset_to_json,
     introspect_sqlite_connection, register_sqlite_analytical_functions, write_dataset_csv,
@@ -81,3 +101,8 @@ pub use xlsx::{
     write_dataset_xlsx_with_options,
 };
 pub use xray::{generate_xray_dashboard, XRayDashboardResponse, XRayExecutedCard, XRayTableStats};
+pub use yaml_catalog::{
+    confine_catalog_path, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir,
+    scrub_uri_password, strip_secrets_for_yaml, value_to_yaml, yaml_to_value, CatalogExportReport,
+    CatalogImportReport,
+};

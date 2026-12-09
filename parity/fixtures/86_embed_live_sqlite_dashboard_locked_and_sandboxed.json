@@ -1,0 +1,5 @@
+{
+  "kind": "embed_live_sqlite_dashboard",
+  "secret": "parity-embed-live-dash-secret",
+  "now_unix": 1750000000
+}

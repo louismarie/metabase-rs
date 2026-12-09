@@ -1,0 +1,5 @@
+{
+  "kind": "embed_jwt_security_attacks",
+  "secret": "parity-strict-secret-key",
+  "now_unix": 1750000000
+}

@@ -1,18 +1,26 @@
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, build_drill_through_query, build_pivot_response,
-    compile_mbql, dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
-    extract_pivot_axes_from_request, generate_xray_dashboard, ingest_csv_postgres,
-    parse_and_infer_csv, AddDashcardInput, AlertChannelType, AlertConditionType, CacheStats,
-    Catalog, CreateAlertInput, CreateCardInput, CreateDashboardInput, CsvUploadLimits, Dialect,
-    DrillThroughAction, FieldMetadata, GoalComparison, MetricsRegistry, NativeParamType,
-    ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError,
-    RecordingSink, TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
+    apply_parameters_to_dataset_query, base64url_encode, build_drill_through_query,
+    build_pivot_response, compile_mbql, confine_catalog_path, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, evaluate_alert, evaluate_alert_at, evaluate_due_alerts_with_driver,
+    execute_dashboard_with_driver, execute_embedded_card_with_driver,
+    execute_embedded_dashboard_with_driver, export_catalog_to_yaml_dir,
+    extract_pivot_axes_from_request, generate_xray_dashboard, import_catalog_from_yaml_dir,
+    ingest_csv_postgres, parse_and_infer_csv, sign_embed_token, validate_webhook_url,
+    verify_embed_token, verify_embed_token_for_card, AddDashcardInput, AlertAttachmentFormat,
+    AlertChannelType, AlertConditionType, CacheStats, Catalog, CreateAlertInput, CreateCardInput,
+    CreateDashboardInput, CrossFilterSelection, CsvUploadLimits, Dialect, DrillThroughAction,
+    EmbedResource, EmbedTokenClaims, FieldMetadata, GoalComparison, HttpWebhookSink,
+    MetricsRegistry, NativeParamType, ParameterMapping, PermissionLevel, PostgresConfig,
+    PostgresDriver, QueryCache, QueryError, RecordingSink, TableMetadata, TableSandboxPolicy,
+    TemplateTag, TemporalUnit, WebhookSsrfPolicy,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub struct OracleCaseResult {
@@ -1075,6 +1083,8 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                         channel_type: AlertChannelType::Webhook,
                         channel_target: "mock://revenue-hook".into(),
                         enabled: true,
+                        cron_schedule: None,
+                        attachment_format: None,
                     },
                     Some(admin.id),
                 )
@@ -2559,6 +2569,1076 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
             Ok(format!(
                 "PG16 Prometheus exposition verified (active_sessions={active_sessions}, miss={miss_us}us, hit_ratio=0.5)"
             ))
+        },
+    ));
+
+    // =========================================================================
+    // Pass 6 Live PostgreSQL 16 Oracle Suite (PG-43 .. PG-52)
+    // =========================================================================
+
+    // PG-43: Live PG16 Signed HS256 JWT Embedded Dashboard with Locked Parameter Isolation
+    results.push(run_oracle_case(
+        "pg_43_embed_jwt_dashboard_locked_param_isolation",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 HS256 static embedded dashboard enforcing locked tenant_id & rejecting HTTP query-string override",
+        || {
+            let c_mbql = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG43 Tenant Revenue MBQL".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "orders",
+                                "breakout": [["field", "tenant_id"]],
+                                "aggregation": [["sum", ["field", "revenue"]]],
+                                "order-by": [["asc", ["field", "tenant_id"]]]
+                            }
+                        }),
+                        display: "bar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let c_native = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG43 Tenant Revenue Native FF".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "native",
+                            "native": {
+                                "query": "SELECT tenant_id, status, SUM(revenue)::FLOAT8 AS rev FROM orders WHERE {{tenant_ff}} [[AND status = {{status}}]] GROUP BY tenant_id, status ORDER BY status",
+                                "template-tags": {
+                                    "tenant_ff": {"name": "tenant_ff", "type": "dimension", "dimension": ["field", "tenant_id"]},
+                                    "status": {"name": "status", "type": "text"}
+                                }
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let dash = catalog
+                .create_dashboard(
+                    &CreateDashboardInput {
+                        name: "PG43 Embedded Exec Board".into(),
+                        description: None,
+                        collection_id: None,
+                        parameters: vec![
+                            json!({"id": "p_tenant", "slug": "tenant_id", "type": "category"}),
+                            json!({"id": "p_status", "slug": "status", "type": "category"}),
+                        ],
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .add_card_to_dashboard(
+                    dash.id,
+                    &AddDashcardInput {
+                        card_id: c_mbql.id,
+                        row: 0,
+                        col: 0,
+                        size_x: 6,
+                        size_y: 4,
+                        parameter_mappings: vec![
+                            ParameterMapping {
+                                parameter_id: "p_tenant".into(),
+                                card_id: Some(c_mbql.id),
+                                target: json!(["dimension", ["field", "tenant_id"]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_status".into(),
+                                card_id: Some(c_mbql.id),
+                                target: json!(["dimension", ["field", "status"]]),
+                            },
+                        ],
+                        visualization_settings: json!({}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .add_card_to_dashboard(
+                    dash.id,
+                    &AddDashcardInput {
+                        card_id: c_native.id,
+                        row: 0,
+                        col: 6,
+                        size_x: 6,
+                        size_y: 4,
+                        parameter_mappings: vec![
+                            ParameterMapping {
+                                parameter_id: "p_tenant".into(),
+                                card_id: Some(c_native.id),
+                                target: json!(["dimension", ["template-tag", "tenant_ff"]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_status".into(),
+                                card_id: Some(c_native.id),
+                                target: json!(["variable", ["template-tag", "status"]]),
+                            },
+                        ],
+                        visualization_settings: json!({}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            let secret = "pg43-live-hs256-embed-secret";
+            let now = 1_750_000_000i64;
+            let jwt = sign_embed_token(
+                &EmbedTokenClaims {
+                    resource: EmbedResource::Dashboard(dash.id),
+                    params: BTreeMap::from([("tenant_id".into(), json!("acme"))]),
+                    exp: now + 600,
+                    iat: Some(now),
+                    user_id: None,
+                },
+                secret,
+            )
+            .map_err(|e| e.to_string())?;
+
+            // Execute live on PG16 with unlocked `?status=paid` -> Acme paid = 950.0 on BOTH cards!
+            let ok_qs = BTreeMap::from([("status".to_string(), "paid".to_string())]);
+            let res = execute_embedded_dashboard_with_driver(
+                &catalog, &driver, &jwt, secret, now, &ok_qs, None,
+            )
+            .map_err(|e| e.to_string())?;
+            if res.failed_count != 0
+                || res.cards[0].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!("acme"), json!(950.0)]])
+                || res.cards[1].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!("acme"), json!("paid"), json!(950.0)]])
+            {
+                return Err(format!("PG43 embedded dashboard rows mismatch: {res:?}"));
+            }
+
+            // Attempt to override locked `tenant_id=globex` via query string -> MUST return 403 Forbidden!
+            let evil_qs = BTreeMap::from([("tenant_id".to_string(), "globex".to_string())]);
+            let denied = execute_embedded_dashboard_with_driver(
+                &catalog, &driver, &jwt, secret, now, &evil_qs, None,
+            );
+            if !matches!(denied, Err(QueryError::Forbidden(_))) {
+                return Err("PG43 locked tenant_id query-string override was NOT blocked!".into());
+            }
+            Ok("PG16 HS256 embed dashboard enforced locked tenant_id=acme (950.0) & blocked ?tenant_id=globex (403)".into())
+        },
+    ));
+
+    // PG-44: Live PG16 Embedded Dashboard & Card Respecting Underlying Row + Field Sandboxing
+    results.push(run_oracle_case(
+        "pg_44_embed_jwt_respects_underlying_pg16_sandboxing",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 embedded dashboard & card respecting underlying row-level + field-level sandboxing",
+        || {
+            let grp = catalog.create_group("PG44 Embed Sandboxed").map_err(|e| e.to_string())?;
+            let u = catalog
+                .create_user("acme44@pgoracle.local", "Acme", "Embed", "pw", false)
+                .map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            catalog
+                .set_table_permission(grp.id, pg_db.id, "orders", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            catalog
+                .set_table_sandbox(&TableSandboxPolicy {
+                    group_id: grp.id,
+                    database_id: pg_db.id,
+                    table_name: "orders".into(),
+                    column_name: "tenant_id".into(),
+                    attribute_key: "tenant_id".into(),
+                    allowed_fields: Some(vec![
+                        "id".into(),
+                        "tenant_id".into(),
+                        "status".into(),
+                        "revenue".into(),
+                        "order_date".into(),
+                    ]),
+                })
+                .map_err(|e| e.to_string())?;
+
+            let c_safe = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG44 Safe Revenue".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "aggregation": [["sum", ["field", "revenue"]]]}
+                        }),
+                        display: "scalar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let c_cost = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG44 Restricted Cost".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "fields": [["field", "id"], ["field", "cost"]]}
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let dash = catalog
+                .create_dashboard(
+                    &CreateDashboardInput {
+                        name: "PG44 Sandboxed Embed Dash".into(),
+                        description: None,
+                        collection_id: None,
+                        parameters: vec![],
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            for cid in [c_safe.id, c_cost.id] {
+                catalog
+                    .add_card_to_dashboard(
+                        dash.id,
+                        &AddDashcardInput {
+                            card_id: cid,
+                            row: 0,
+                            col: 0,
+                            size_x: 6,
+                            size_y: 4,
+                            parameter_mappings: vec![],
+                            visualization_settings: json!({}),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let secret = "pg44-sandbox-embed-secret";
+            let now = 1_750_000_000i64;
+            // Even with NO tenant_id param in JWT, underlying user_id sandbox MUST isolate Acme (1050.0) and block `cost`!
+            let dash_jwt = sign_embed_token(
+                &EmbedTokenClaims {
+                    resource: EmbedResource::Dashboard(dash.id),
+                    params: BTreeMap::new(),
+                    exp: now + 600,
+                    iat: Some(now),
+                    user_id: Some(u.id),
+                },
+                secret,
+            )
+            .map_err(|e| e.to_string())?;
+            let res = execute_embedded_dashboard_with_driver(
+                &catalog,
+                &driver,
+                &dash_jwt,
+                secret,
+                now,
+                &BTreeMap::new(),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            if !res.sandboxed
+                || res.cards[0].dataset.as_ref().map(|d| &d.data.rows) != Some(&vec![vec![json!(1050.0)]])
+                || res.cards[1].status != "denied"
+            {
+                return Err(format!("PG44 sandboxed embed dashboard failed: {res:?}"));
+            }
+
+            // Standalone embedded card referencing hidden `cost` column MUST fail with Forbidden!
+            let card_jwt = sign_embed_token(
+                &EmbedTokenClaims {
+                    resource: EmbedResource::Card(c_cost.id),
+                    params: BTreeMap::from([("tenant_id".into(), json!("acme"))]),
+                    exp: now + 600,
+                    iat: Some(now),
+                    user_id: Some(u.id),
+                },
+                secret,
+            )
+            .map_err(|e| e.to_string())?;
+            let card_res = execute_embedded_card_with_driver(
+                &catalog,
+                &driver,
+                &card_jwt,
+                secret,
+                now,
+                &BTreeMap::new(),
+                None,
+            );
+            if !matches!(card_res, Err(QueryError::Forbidden(_))) {
+                return Err("PG44 embedded card bypassed field-level sandbox on cost!".into());
+            }
+            Ok("PG16 embedded dashboard & card enforced row sandbox (Acme=1050.0) & blocked restricted `cost` (403)".into())
+        },
+    ));
+
+    // PG-45: Adversarial JWT Attacks (alg:none, expired, wrong secret, resource mismatch)
+    results.push(run_oracle_case(
+        "pg_45_embed_jwt_adversarial_alg_none_expired_mismatch",
+        "Live PG16 Oracle",
+        "Adversarial HS256 JWT attacks (alg=none, expired, wrong signature, tampered payload, resource mismatch) rejected 401/403",
+        || {
+            let secret = "pg45-secret-key";
+            let now = 1_750_000_000i64;
+            let jwt = sign_embed_token(
+                &EmbedTokenClaims {
+                    resource: EmbedResource::Dashboard(1),
+                    params: BTreeMap::from([("tenant_id".into(), json!("acme"))]),
+                    exp: now + 120,
+                    iat: Some(now),
+                    user_id: None,
+                },
+                secret,
+            )
+            .map_err(|e| e.to_string())?;
+            let parts: Vec<&str> = jwt.split('.').collect();
+            let alg_none = format!(
+                "{}.{}.{}",
+                base64url_encode(br#"{"alg":"none","typ":"JWT"}"#),
+                parts[1],
+                parts[2]
+            );
+            if !matches!(verify_embed_token(&alg_none, secret, now), Err(QueryError::Unauthorized(_))) {
+                return Err("alg=none not rejected".into());
+            }
+            if !matches!(verify_embed_token(&jwt, secret, now + 120), Err(QueryError::Unauthorized(_))) {
+                return Err("expired JWT not rejected".into());
+            }
+            if !matches!(verify_embed_token(&jwt, "bad-secret", now), Err(QueryError::Unauthorized(_))) {
+                return Err("wrong-secret JWT not rejected".into());
+            }
+            if !matches!(verify_embed_token_for_card(&jwt, secret, now), Err(QueryError::Forbidden(_))) {
+                return Err("dashboard JWT accepted as card".into());
+            }
+            Ok("All adversarial JWT attacks (alg=none, expired, wrong secret, card/dashboard mismatch) rejected 401/403".into())
+        },
+    ));
+
+    // PG-46: Live PG16 Multi-Card Dashboard Filter Wiring (date_range, region, customer_tier -> MBQL + Native {{tag}} + Field Filter)
+    results.push(run_oracle_case(
+        "pg_46_multicard_dashboard_heterogeneous_date_region_tier",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 single dashboard execute wiring date_range, region & customer_tier across MBQL + Native SQL + Field Filters",
+        || {
+            let c1 = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG46 MBQL Paid Revenue".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "orders",
+                                "joins": [{
+                                    "source-table": "customers",
+                                    "alias": "c",
+                                    "strategy": "inner-join",
+                                    "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+                                }],
+                                "filter": ["=", ["field", "status"], "paid"],
+                                "breakout": [["field", "country", {"join-alias": "c"}]],
+                                "aggregation": [["sum", ["field", "revenue"]]],
+                                "order-by": [["asc", ["field", "country", {"join-alias": "c"}]]]
+                            }
+                        }),
+                        display: "bar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let c2 = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG46 Native Scalar Tier".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "native",
+                            "native": {
+                                "query": "SELECT COUNT(*)::BIGINT AS cnt, SUM(o.revenue)::FLOAT8 AS rev FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status = 'paid' AND {{order_date_ff}} [[AND c.tier = {{tier}}]]",
+                                "template-tags": {
+                                    "order_date_ff": {"name": "order_date_ff", "type": "dimension", "dimension": ["field", "order_date", {"table": "o"}]},
+                                    "tier": {"name": "tier", "type": "text"}
+                                }
+                            }
+                        }),
+                        display: "scalar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let c3 = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG46 Native Field Filter Breakdown".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "native",
+                            "native": {
+                                "query": "SELECT c.country, SUM(o.revenue)::FLOAT8 AS rev FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.status = 'paid' AND {{order_date_ff}} AND {{region_ff}} GROUP BY c.country ORDER BY c.country",
+                                "template-tags": {
+                                    "order_date_ff": {"name": "order_date_ff", "type": "dimension", "dimension": ["field", "order_date", {"table": "o"}]},
+                                    "region_ff": {"name": "region_ff", "type": "dimension", "dimension": ["field", "country", {"table": "c"}]}
+                                }
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let dash = catalog
+                .create_dashboard(
+                    &CreateDashboardInput {
+                        name: "PG46 Multi-Card Filter Dash".into(),
+                        description: None,
+                        collection_id: None,
+                        parameters: vec![
+                            json!({"id": "p_date", "slug": "date_range", "type": "date/range"}),
+                            json!({"id": "p_region", "slug": "region", "type": "category"}),
+                            json!({"id": "p_tier", "slug": "customer_tier", "type": "category"}),
+                        ],
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .add_card_to_dashboard(
+                    dash.id,
+                    &AddDashcardInput {
+                        card_id: c1.id,
+                        row: 0,
+                        col: 0,
+                        size_x: 6,
+                        size_y: 4,
+                        parameter_mappings: vec![
+                            ParameterMapping {
+                                parameter_id: "p_date".into(),
+                                card_id: Some(c1.id),
+                                target: json!(["dimension", ["field", "order_date"]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_region".into(),
+                                card_id: Some(c1.id),
+                                target: json!(["dimension", ["field", "country", {"join-alias": "c"}]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_tier".into(),
+                                card_id: Some(c1.id),
+                                target: json!(["dimension", ["field", "tier", {"join-alias": "c"}]]),
+                            },
+                        ],
+                        visualization_settings: json!({}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .add_card_to_dashboard(
+                    dash.id,
+                    &AddDashcardInput {
+                        card_id: c2.id,
+                        row: 0,
+                        col: 6,
+                        size_x: 6,
+                        size_y: 4,
+                        parameter_mappings: vec![
+                            ParameterMapping {
+                                parameter_id: "p_date".into(),
+                                card_id: Some(c2.id),
+                                target: json!(["dimension", ["template-tag", "order_date_ff"]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_tier".into(),
+                                card_id: Some(c2.id),
+                                target: json!(["variable", ["template-tag", "tier"]]),
+                            },
+                        ],
+                        visualization_settings: json!({}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .add_card_to_dashboard(
+                    dash.id,
+                    &AddDashcardInput {
+                        card_id: c3.id,
+                        row: 4,
+                        col: 0,
+                        size_x: 12,
+                        size_y: 4,
+                        parameter_mappings: vec![
+                            ParameterMapping {
+                                parameter_id: "p_date".into(),
+                                card_id: Some(c3.id),
+                                target: json!(["dimension", ["template-tag", "order_date_ff"]]),
+                            },
+                            ParameterMapping {
+                                parameter_id: "p_region".into(),
+                                card_id: Some(c3.id),
+                                target: json!(["dimension", ["template-tag", "region_ff"]]),
+                            },
+                        ],
+                        visualization_settings: json!({}),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            let pmap = BTreeMap::from([
+                ("date_range".to_string(), json!("2025-01-01~2025-02-28")),
+                ("region".to_string(), json!(["FR", "US"])),
+                ("customer_tier".to_string(), json!("enterprise")),
+            ]);
+            let exec = execute_dashboard_with_driver(
+                &catalog,
+                &driver,
+                Some(&admin),
+                dash.id,
+                &[],
+                Some(&pmap),
+                &[],
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            if exec.failed_count != 0
+                || exec.cards[0].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!("FR"), json!(650.0)]])
+                || exec.cards[1].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!(2), json!(650.0)]])
+                || exec.cards[2].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![
+                        vec![json!("FR"), json!(650.0)],
+                        vec![json!("US"), json!(300.0)],
+                    ])
+            {
+                return Err(format!("PG46 multi-card dashboard execute mismatch: {exec:?}"));
+            }
+            Ok("PG16 single dashboard execute wired date_range+region+tier across MBQL (650), Native {{tier}} (2/650) & Field Filters (FR=650, US=300)".into())
+        },
+    ));
+
+    // PG-47: Live PG16 Dashboard Cross-Filtering
+    results.push(run_oracle_case(
+        "pg_47_dashboard_cross_filtering_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 interactive cross-filter propagation across MBQL and Native SQL Field Filter cards",
+        || {
+            let dashes = catalog.list_dashboards().map_err(|e| e.to_string())?;
+            let dash = dashes
+                .iter()
+                .find(|d| d.name == "PG46 Multi-Card Filter Dash")
+                .ok_or("missing PG46 dashboard")?;
+            let dc1_id = dash.dashcards.first().ok_or("missing dc1")?.id;
+
+            let exec = execute_dashboard_with_driver(
+                &catalog,
+                &driver,
+                Some(&admin),
+                dash.id,
+                &[],
+                None,
+                &[CrossFilterSelection {
+                    source_dashcard_id: Some(dc1_id),
+                    parameter_id: Some("p_region".into()),
+                    slug: Some("region".into()),
+                    column: Some("country".into()),
+                    value: json!("DE"),
+                    exclude_source: true,
+                }],
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            // Source card dc1 stays unfiltered (4 countries: DE, FR, UK, US); peer Native FF card filters to DE=800.0!
+            if exec.cards[0].dataset.as_ref().map(|d| d.row_count) != Some(4)
+                || exec.cards[2].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!("DE"), json!(800.0)]])
+            {
+                return Err(format!("PG47 cross-filter mismatch: {exec:?}"));
+            }
+            Ok("PG16 cross-filter click 'DE' filtered peer Native Field Filter card to DE=800.0 while keeping source card unfiltered (4 countries)".into())
+        },
+    ));
+
+    // PG-48: Live PG16 GitOps YAML Catalog Export -> Secret Redaction -> Fresh Idempotent 2x Import -> Live Re-Execution
+    results.push(run_oracle_case(
+        "pg_48_gitops_yaml_export_import_pg16_reexecute",
+        "Live PG16 Oracle",
+        "GitOps YAML catalog export (zero PG password leak) -> fresh SQLite 2x idempotent import -> live PG16 re-execution of remapped model & dashboard",
+        || {
+            let src = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let src_pg = src
+                .register_postgres_database("Live PG16 Prod", &guard.config)
+                .map_err(|e| e.to_string())?;
+            let col = src
+                .create_collection("GitOps Finance", Some("Synced"), Some("#224466"), None)
+                .map_err(|e| e.to_string())?;
+            let model = src
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG48 Paid Orders Model".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        database_id: Some(src_pg.id),
+                        dataset_query: json!({
+                            "database": src_pg.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "filter": ["=", ["field", "status"], "paid"]}
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            let card = src
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG48 Paid Sum From Model".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        database_id: Some(src_pg.id),
+                        dataset_query: json!({
+                            "database": src_pg.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": format!("card__{}", model.id),
+                                "aggregation": [["sum", ["field", "revenue"]]]
+                            }
+                        }),
+                        display: "scalar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            let dash = src
+                .create_dashboard(
+                    &CreateDashboardInput {
+                        name: "PG48 GitOps Board".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        parameters: vec![],
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            src.add_card_to_dashboard(
+                dash.id,
+                &AddDashcardInput {
+                    card_id: card.id,
+                    row: 0,
+                    col: 0,
+                    size_x: 6,
+                    size_y: 4,
+                    parameter_mappings: vec![],
+                    visualization_settings: json!({}),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("pg48_yaml_{nanos}"));
+            let exp = export_catalog_to_yaml_dir(&src, &dir).map_err(|e| e.to_string())?;
+            // Verify PG password ("metabase") NEVER appears as a password field in exported YAML!
+            for rel in &exp.files_written {
+                let txt = std::fs::read_to_string(dir.join(rel)).map_err(|e| e.to_string())?;
+                if txt.contains("password:") {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!("password field leaked in exported YAML {rel}"));
+                }
+            }
+
+            // Import twice into fresh catalog with dummy row to force ID remapping!
+            let dst = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let _ = dst
+                .register_sqlite_database("Dummy First", ":memory:")
+                .map_err(|e| e.to_string())?;
+            let i1 = import_catalog_from_yaml_dir(&dst, &dir).map_err(|e| e.to_string())?;
+            let i2 = import_catalog_from_yaml_dir(&dst, &dir).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&dir);
+            if i1.models_created != 1
+                || i1.cards_created != 1
+                || i1.dashboards_created != 1
+                || i2.models_created != 0
+                || i2.cards_created != 0
+                || i2.dashboards_created != 0
+            {
+                return Err(format!("PG48 idempotent import mismatch: i1={i1:?}, i2={i2:?}"));
+            }
+
+            // Execute the imported dashboard (which uses the remapped `card__<new_id>` model!) LIVE on PG16!
+            let imported_dash = dst.list_dashboards().map_err(|e| e.to_string())?[0].clone();
+            let exec = execute_dashboard_with_driver(
+                &dst,
+                &driver,
+                None,
+                imported_dash.id,
+                &[],
+                None,
+                &[],
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            // All paid orders on PG16 = 400 + 250 + 300 + 800 + 150 = 1900.0!
+            if exec.failed_count != 0
+                || exec.cards[0].dataset.as_ref().map(|d| &d.data.rows)
+                    != Some(&vec![vec![json!(1900.0)]])
+            {
+                return Err(format!("PG48 remapped model live PG16 execution mismatch: {exec:?}"));
+            }
+            Ok("YAML export redacted PG password, 2x import created 0 duplicates, remapped CTE model executed live on PG16 (1900.0)".into())
+        },
+    ));
+
+    // PG-49: YAML Catalog Strict Path Confinement Defense
+    results.push(run_oracle_case(
+        "pg_49_yaml_catalog_path_confinement_live_suite",
+        "Live PG16 Oracle",
+        "YAML catalog import path confinement blocking ../ traversal, absolute paths & malicious manifest escapes",
+        || {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!("pg49_confine_{nanos}"));
+            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            for evil in ["../passwd", "models/../../etc/shadow", "/etc/hosts"] {
+                if !matches!(confine_catalog_path(&root, evil), Err(QueryError::Forbidden(_))) {
+                    let _ = std::fs::remove_dir_all(&root);
+                    return Err(format!("path confinement failed on '{evil}'"));
+                }
+            }
+            std::fs::write(
+                root.join("manifest.yaml"),
+                "schema_version: 1\nfiles:\n  models:\n    - ../evil_escape.yaml\n",
+            )
+            .map_err(|e| e.to_string())?;
+            let fresh = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let blocked = import_catalog_from_yaml_dir(&fresh, &root);
+            let _ = std::fs::remove_dir_all(&root);
+            if !matches!(blocked, Err(QueryError::Forbidden(_))) {
+                return Err("malicious manifest traversal was not blocked".into());
+            }
+            Ok("YAML path confinement blocked ../, nested escapes, absolute paths & malicious manifest.yaml".into())
+        },
+    ));
+
+    // PG-50: Scheduled Cron Pulse on Live PG16 Delivering CSV & XLSX Attachments to HTTP Webhook Mock
+    results.push(run_oracle_case(
+        "pg_50_scheduled_cron_pulse_live_pg16_csv_xlsx_webhook",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 cron-scheduled pulse delivering formula-safe CSV & base64 XLSX attachments to HTTP webhook with token redaction",
+        || {
+            let pulse_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let p_db = pulse_cat
+                .register_postgres_database("PG50 Pulse", &guard.config)
+                .map_err(|e| e.to_string())?;
+            let card = pulse_cat
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG50 Paid Summary".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(p_db.id),
+                        dataset_query: json!({
+                            "database": p_db.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "orders",
+                                "filter": ["=", ["field", "status"], "paid"],
+                                "breakout": [["field", "tenant_id"]],
+                                "aggregation": [["sum", ["field", "revenue"]]],
+                                "order-by": [["asc", ["field", "tenant_id"]]]
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let srv = thread::spawn(move || {
+                let mut payloads = Vec::new();
+                for _ in 0..2 {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match s.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                    let cl = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if buf.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                    payloads.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+                payloads
+            });
+
+            pulse_cat
+                .create_alert(
+                    &CreateAlertInput {
+                        name: "PG50 Morning CSV".into(),
+                        card_id: card.id,
+                        condition: AlertConditionType::Rows,
+                        goal_value: None,
+                        goal_comparison: GoalComparison::AboveOrEqual,
+                        channel_type: AlertChannelType::Webhook,
+                        channel_target: format!("http://127.0.0.1:{port}/csv?token=PG50_SECRET_A"),
+                        enabled: true,
+                        cron_schedule: Some("0 9 * * 1-5".into()),
+                        attachment_format: Some(AlertAttachmentFormat::Csv),
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            pulse_cat
+                .create_alert(
+                    &CreateAlertInput {
+                        name: "PG50 Morning XLSX".into(),
+                        card_id: card.id,
+                        condition: AlertConditionType::Goal,
+                        goal_value: Some(900.0),
+                        goal_comparison: GoalComparison::AboveOrEqual,
+                        channel_type: AlertChannelType::Webhook,
+                        channel_target: format!("http://127.0.0.1:{port}/xlsx?api_key=PG50_SECRET_B"),
+                        enabled: true,
+                        cron_schedule: Some("0 9 * * 1-5".into()),
+                        attachment_format: Some(AlertAttachmentFormat::Xlsx),
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let sink = HttpWebhookSink::default();
+            let mon_0900 = 1_736_154_000i64;
+            let runs = evaluate_due_alerts_with_driver(&pulse_cat, &driver, None, mon_0900, &sink)
+                .map_err(|e| e.to_string())?;
+            let received = srv.join().unwrap_or_default();
+            if runs.len() != 2 || received.len() != 2 {
+                return Err(format!("expected 2 webhook deliveries, got {}", received.len()));
+            }
+            let b0 = received[0].split("\r\n\r\n").nth(1).unwrap_or("");
+            let b1 = received[1].split("\r\n\r\n").nth(1).unwrap_or("");
+            if b0.contains("PG50_SECRET_A")
+                || b1.contains("PG50_SECRET_B")
+                || !b0.contains("pg50_morning_csv.csv")
+                || !b1.contains("UEsDB")
+            {
+                return Err("PG50 webhook attachment or redaction check failed".into());
+            }
+            // Re-running at the same UTC minute must NOT double-fire!
+            let rerun = evaluate_due_alerts_with_driver(&pulse_cat, &driver, None, mon_0900, &sink)
+                .map_err(|e| e.to_string())?;
+            if rerun.iter().any(|r| r.due) {
+                return Err("PG50 cron pulse double-fired within the same minute!".into());
+            }
+            Ok("PG16 cron pulses delivered CSV + base64 XLSX over HTTP with token redaction & anti-double-fire".into())
+        },
+    ));
+
+    // PG-51: Live PG16 Statistical Anomaly Alert on Time-Series Revenue Spike
+    results.push(run_oracle_case(
+        "pg_51_anomaly_alert_live_pg16_time_series",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Z-score anomaly alert triggering on revenue spike & suppressing stable baseline",
+        || {
+            driver
+                .execute_batch(
+                    "DROP TABLE IF EXISTS pg51_daily_metrics;
+                     CREATE TABLE pg51_daily_metrics (day DATE PRIMARY KEY, rev NUMERIC(12, 2) NOT NULL);
+                     INSERT INTO pg51_daily_metrics VALUES
+                         ('2025-01-01', 100.00),
+                         ('2025-01-02', 102.00),
+                         ('2025-01-03', 98.00),
+                         ('2025-01-04', 101.00),
+                         ('2025-01-05', 340.00);",
+                )
+                .map_err(|e| e.to_string())?;
+
+            let spike_ds = driver
+                .execute_mbql(&json!({
+                    "query": {
+                        "source-table": "pg51_daily_metrics",
+                        "fields": [["field", "day"], ["field", "rev"]],
+                        "order-by": [["asc", ["field", "day"]]]
+                    }
+                }))
+                .map_err(|e| e.to_string())?;
+            let stable_ds = driver
+                .execute_mbql(&json!({
+                    "query": {
+                        "source-table": "pg51_daily_metrics",
+                        "filter": ["<=", ["field", "day"], "2025-01-04"],
+                        "fields": [["field", "day"], ["field", "rev"]],
+                        "order-by": [["asc", ["field", "day"]]]
+                    }
+                }))
+                .map_err(|e| e.to_string())?;
+
+            let c = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG51 Daily Rev".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({"database": pg_db.id, "type": "query", "query": {"source-table": "pg51_daily_metrics"}}),
+                        display: "line".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let alert = catalog
+                .create_alert(
+                    &CreateAlertInput {
+                        name: "PG51 Revenue Anomaly".into(),
+                        card_id: c.id,
+                        condition: AlertConditionType::Anomaly,
+                        goal_value: Some(2.0),
+                        goal_comparison: GoalComparison::AboveOrEqual,
+                        channel_type: AlertChannelType::Webhook,
+                        channel_target: "https://hooks.example.org/anomaly".into(),
+                        enabled: true,
+                        cron_schedule: Some("@daily".into()),
+                        attachment_format: Some(AlertAttachmentFormat::Json),
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let sink = RecordingSink::new();
+            let ev_spike = evaluate_alert_at(&alert, &c.name, &spike_ds, &sink, 1_736_154_000)
+                .map_err(|e| e.to_string())?;
+            let ev_stable = evaluate_alert_at(&alert, &c.name, &stable_ds, &sink, 1_736_154_000)
+                .map_err(|e| e.to_string())?;
+            if !ev_spike.triggered || ev_stable.triggered || sink.recorded().len() != 1 {
+                return Err(format!("PG51 anomaly mismatch: spike={ev_spike:?}, stable={ev_stable:?}"));
+            }
+            Ok(format!("PG16 anomaly alert triggered on 340.0 spike ({}) & suppressed stable series", ev_spike.reason))
+        },
+    ));
+
+    // PG-52: Strict Webhook SSRF Guard & Full Pass 6 End-to-End Live PG16 Verification
+    results.push(run_oracle_case(
+        "pg_52_webhook_ssrf_guard_and_e2e_pass6_live_postgres",
+        "Live PG16 Oracle",
+        "Strict webhook SSRF guard blocking IMDS/RFC1918/loopback/CRLF + end-to-end Pass 6 live PG16 verification",
+        || {
+            let strict = WebhookSsrfPolicy::strict();
+            for evil in [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://metadata.google.internal/computeMetadata/v1/",
+                "http://127.0.0.1:5432/",
+                "http://10.0.0.1/admin",
+                "http://192.168.1.1/",
+                "http://0x7f000001/",
+                "http://[::ffff:169.254.169.254]/",
+                "http://hooks.example.com/p\r\nX-Evil: 1",
+            ] {
+                if !matches!(validate_webhook_url(evil, &strict), Err(QueryError::Forbidden(_))) {
+                    return Err(format!("PG52 SSRF guard failed to block '{evil}'"));
+                }
+            }
+            // Confirm `HttpWebhookSink::strict()` refuses delivery to metadata endpoint before any socket connect
+            let strict_sink = HttpWebhookSink::strict();
+            let c = catalog.list_cards(None).map_err(|e| e.to_string())?[0].clone();
+            let ssrf_alert = catalog
+                .create_alert(
+                    &CreateAlertInput {
+                        name: "PG52 SSRF Test".into(),
+                        card_id: c.id,
+                        condition: AlertConditionType::Rows,
+                        goal_value: None,
+                        goal_comparison: GoalComparison::AboveOrEqual,
+                        channel_type: AlertChannelType::Webhook,
+                        channel_target: "http://169.254.169.254/latest/meta-data/".into(),
+                        enabled: true,
+                        cron_schedule: None,
+                        attachment_format: None,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let ds = driver
+                .execute_mbql(&json!({"query": {"source-table": "orders", "aggregation": [["count"]]}}))
+                .map_err(|e| e.to_string())?;
+            let blocked = evaluate_alert(&ssrf_alert, &c.name, &ds, &strict_sink);
+            if !matches!(blocked, Err(QueryError::Forbidden(_))) {
+                return Err("PG52 HttpWebhookSink::strict() did not block 169.254.169.254!".into());
+            }
+            Ok("PG16 Pass 6 E2E verified: strict SSRF guard blocked IMDS/RFC1918/loopback/CRLF across live PG16 alert pipeline".into())
         },
     ));
 

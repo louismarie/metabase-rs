@@ -494,6 +494,126 @@
       "category": "E2E Pass 5",
       "description": "End-to-end Pass 5 pipeline: CSV upload -> sync -> conditional/HAVING MBQL -> Pivot -> X-Ray -> Audit & Prometheus",
       "fixture": "fixtures/82_e2e_pass5_csv_to_pivot_xray_audit_metrics.json"
+    },
+    {
+      "id": "83_embed_jwt_hs256_sign_and_verify",
+      "category": "Static Embedding",
+      "description": "Metabase-compatible HS256 JWT signing & constant-time HMAC verification for dashboard and card resources",
+      "fixture": "fixtures/83_embed_jwt_hs256_sign_and_verify.json"
+    },
+    {
+      "id": "84_embed_jwt_security_alg_none_expired_tamper",
+      "category": "Security / Embed",
+      "description": "Adversarial JWT rejection: alg=none, RS256, expired exp, wrong secret, tampered payload & invalid base64url -> 401",
+      "fixture": "fixtures/84_embed_jwt_security_alg_none_expired_tamper.json"
+    },
+    {
+      "id": "85_embed_jwt_resource_mismatch_and_locked_param_isolation",
+      "category": "Security / Embed",
+      "description": "Mismatched resource type/ID rejected (403) and HTTP query-string override of locked JWT params strictly blocked (403)",
+      "fixture": "fixtures/85_embed_jwt_resource_mismatch_and_locked_param_isolation.json"
+    },
+    {
+      "id": "86_embed_live_sqlite_dashboard_locked_and_sandboxed",
+      "category": "Static Embedding",
+      "description": "Live SQLite embedded dashboard executing with locked JWT tenant_id AND underlying row/field sandboxing",
+      "fixture": "fixtures/86_embed_live_sqlite_dashboard_locked_and_sandboxed.json"
+    },
+    {
+      "id": "87_embed_live_sqlite_card_and_formula_safe_exports",
+      "category": "Static Embedding",
+      "description": "Live SQLite embedded card with locked JWT parameter, formula-safe CSV/XLSX export & Prometheus :jwt route redaction",
+      "fixture": "fixtures/87_embed_live_sqlite_card_and_formula_safe_exports.json"
+    },
+    {
+      "id": "88_dashboard_filter_wiring_date_range_mbql_and_native",
+      "category": "Dashboard Filters",
+      "description": "Single dashboard date_range (YYYY-MM-DD~YYYY-MM-DD) wired onto MBQL between AND Native SQL Field Filter BETWEEN",
+      "fixture": "fixtures/88_dashboard_filter_wiring_date_range_mbql_and_native.json"
+    },
+    {
+      "id": "89_dashboard_filter_wiring_region_tier_heterogeneous",
+      "category": "Dashboard Filters",
+      "description": "Multi-parameter dashboard execute (region IN + customer_tier + date_range) across MBQL, Native {{tag}} & Field Filter cards",
+      "fixture": "fixtures/89_dashboard_filter_wiring_region_tier_heterogeneous.json"
+    },
+    {
+      "id": "90_dashboard_cross_filtering_click_propagation",
+      "category": "Cross-Filtering",
+      "description": "Dashboard cross-filter click selection propagating across peer cards with exclude_source support",
+      "fixture": "fixtures/90_dashboard_cross_filtering_click_propagation.json"
+    },
+    {
+      "id": "91_dashboard_filter_defaults_and_open_ended_ranges",
+      "category": "Dashboard Filters",
+      "description": "Dashboard parameter default fallback and open-ended date ranges (YYYY-MM-DD~ and ~YYYY-MM-DD) across MBQL & Native Field Filters",
+      "fixture": "fixtures/91_dashboard_filter_defaults_and_open_ended_ranges.json"
+    },
+    {
+      "id": "92_dashboard_execute_rbac_and_sandbox_isolation",
+      "category": "Security / Dashboard",
+      "description": "Multi-card dashboard execution enforcing private collection RBAC and per-card tenant row/field sandboxing",
+      "fixture": "fixtures/92_dashboard_execute_rbac_and_sandbox_isolation.json"
+    },
+    {
+      "id": "93_yaml_serializer_deterministic_roundtrip",
+      "category": "GitOps YAML",
+      "description": "Pure-Rust deterministic YAML emitter/parser lossless roundtrip across nested MBQL ASTs, SQL quotes, comments & sorted keys",
+      "fixture": "fixtures/93_yaml_serializer_deterministic_roundtrip.json"
+    },
+    {
+      "id": "94_yaml_catalog_export_secret_redaction",
+      "category": "Security / GitOps",
+      "description": "GitOps YAML catalog export strictly omitting/redacting DB passwords, URI credentials, JWT secrets & webhook query tokens",
+      "fixture": "fixtures/94_yaml_catalog_export_secret_redaction.json"
+    },
+    {
+      "id": "95_yaml_catalog_import_idempotent_id_remapping",
+      "category": "GitOps YAML",
+      "description": "GitOps YAML import into fresh SQLite catalog with chained model card__<id> remapping & zero duplicates on 2nd import",
+      "fixture": "fixtures/95_yaml_catalog_import_idempotent_id_remapping.json"
+    },
+    {
+      "id": "96_yaml_catalog_path_confinement_traversal_defense",
+      "category": "Security / GitOps",
+      "description": "Strict YAML catalog path confinement blocking ../ traversal, nested escapes, absolute paths & symlinks outside root",
+      "fixture": "fixtures/96_yaml_catalog_path_confinement_traversal_defense.json"
+    },
+    {
+      "id": "97_scheduled_pulse_cron_parser_and_utc_matching",
+      "category": "Scheduled Pulses",
+      "description": "Deterministic 5-field UTC cron scheduler (steps, ranges, lists, @hourly/@daily), is_due anti-double-fire & next_fire_after",
+      "fixture": "fixtures/97_scheduled_pulse_cron_parser_and_utc_matching.json"
+    },
+    {
+      "id": "98_scheduled_pulse_anomaly_zscore_detector",
+      "category": "Scheduled Pulses",
+      "description": "Deterministic Z-score anomaly detector triggering on metric spikes & suppressing stable series",
+      "fixture": "fixtures/98_scheduled_pulse_anomaly_zscore_detector.json"
+    },
+    {
+      "id": "99_scheduled_pulse_attachments_json_csv_xlsx",
+      "category": "Scheduled Pulses",
+      "description": "Alert/Pulse formatted JSON, formula-safe CSV, and base64 OpenXML XLSX attachment generation",
+      "fixture": "fixtures/99_scheduled_pulse_attachments_json_csv_xlsx.json"
+    },
+    {
+      "id": "100_webhook_ssrf_guard_and_secret_redaction",
+      "category": "Security / SSRF",
+      "description": "Strict webhook SSRF guard blocking loopback, RFC1918, cloud metadata, obfuscated hex/dec IPs, CRLF & redacting URL tokens",
+      "fixture": "fixtures/100_webhook_ssrf_guard_and_secret_redaction.json"
+    },
+    {
+      "id": "101_scheduled_pulse_live_http_webhook_delivery",
+      "category": "Scheduled Pulses",
+      "description": "Scheduled cron-due anomaly pulse executing live SQLite card and delivering CSV/XLSX attachments to HTTP webhook mock sink",
+      "fixture": "fixtures/101_scheduled_pulse_live_http_webhook_delivery.json"
+    },
+    {
+      "id": "102_e2e_pass6_embed_dashboard_yaml_pulse_pipeline",
+      "category": "E2E Pass 6",
+      "description": "End-to-end Pass 6 pipeline: Multi-card dashboard -> Signed JWT embed + sandbox -> YAML GitOps 2x import -> Cron anomaly webhook",
+      "fixture": "fixtures/102_e2e_pass6_embed_dashboard_yaml_pulse_pipeline.json"
     }
   ]
 }

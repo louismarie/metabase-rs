@@ -1,0 +1,11 @@
+{
+  "kind": "dashboard_cross_filtering",
+  "clicked_country": "US",
+  "expected_peer_rows": [
+    [
+      "US",
+      150.0
+    ]
+  ],
+  "expected_source_unfiltered_count": 3
+}

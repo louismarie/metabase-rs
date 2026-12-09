@@ -1,5 +1,6 @@
 use crate::alerts::{
-    AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput, GoalComparison,
+    AlertAttachmentFormat, AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput,
+    CronSchedule, GoalComparison,
 };
 use crate::cache::build_query_cache_key;
 use crate::dialect::Dialect;
@@ -9,8 +10,8 @@ use crate::engine::{
 };
 use crate::error::QueryError;
 use crate::mbql::{
-    apply_drill_through, compile_mbql_with_ctes, compile_pivot_mbql_with_ctes, extract_mbql_tables,
-    resolve_mbql_ids, ModelCte, ModelCteSource,
+    compile_mbql_with_ctes, compile_pivot_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids,
+    ModelCte, ModelCteSource,
 };
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
 use crate::sandbox::{
@@ -499,6 +500,8 @@ impl Catalog {
                     channel_type TEXT NOT NULL DEFAULT 'webhook',
                     channel_target TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    cron_schedule TEXT,
+                    attachment_format TEXT,
                     creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
                     created_at INTEGER NOT NULL,
                     last_triggered_at INTEGER
@@ -534,6 +537,12 @@ impl Catalog {
             "ALTER TABLE collections ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL",
             [],
         );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN cron_schedule TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN attachment_format TEXT", []);
         Ok(())
     }
 
@@ -2966,14 +2975,22 @@ impl Catalog {
                 "goal alert requires 'goal_value'".to_string(),
             ));
         }
+        let normalized_cron = match &input.cron_schedule {
+            Some(expr) if !expr.trim().is_empty() => {
+                let parsed = CronSchedule::parse(expr)?;
+                Some(parsed.expr)
+            }
+            _ => None,
+        };
+        let attach_fmt_str = input.attachment_format.map(|f| f.as_str().to_string());
         let _ = self.get_card(input.card_id)?;
         let now = now_unix_secs();
 
         self.conn
             .execute(
                 "INSERT INTO alerts
-                    (name, card_id, condition_type, goal_value, goal_comparison, channel_type, channel_target, enabled, creator_id, created_at, last_triggered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+                    (name, card_id, condition_type, goal_value, goal_comparison, channel_type, channel_target, enabled, cron_schedule, attachment_format, creator_id, created_at, last_triggered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
                 params![
                     name,
                     input.card_id,
@@ -2983,6 +3000,8 @@ impl Catalog {
                     input.channel_type.as_str(),
                     target,
                     if input.enabled { 1i64 } else { 0i64 },
+                    normalized_cron,
+                    attach_fmt_str,
                     creator_id,
                     now
                 ],
@@ -2997,7 +3016,8 @@ impl Catalog {
             .conn
             .query_row(
                 "SELECT id, name, card_id, condition_type, goal_value, goal_comparison,
-                        channel_type, channel_target, enabled, creator_id, created_at, last_triggered_at
+                        channel_type, channel_target, enabled, cron_schedule, attachment_format,
+                        creator_id, created_at, last_triggered_at
                  FROM alerts WHERE id = ?1",
                 params![id],
                 |r| {
@@ -3011,9 +3031,11 @@ impl Catalog {
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
                         r.get::<_, i64>(8)?,
-                        r.get::<_, Option<i64>>(9)?,
-                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<i64>>(11)?,
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, Option<i64>>(13)?,
                     ))
                 },
             )
@@ -3030,12 +3052,19 @@ impl Catalog {
             chan_str,
             channel_target,
             enabled,
+            cron_schedule,
+            attach_str,
             creator_id,
             created_at,
             last_triggered_at,
         )) = row_opt
         else {
             return Err(QueryError::NotFound(format!("alert {id} not found")));
+        };
+
+        let attachment_format = match attach_str.as_deref() {
+            Some(s) if !s.trim().is_empty() => Some(AlertAttachmentFormat::from_str_format(s)?),
+            _ => None,
         };
 
         Ok(AlertRecord {
@@ -3048,6 +3077,8 @@ impl Catalog {
             channel_type: AlertChannelType::from_str_channel(&chan_str)?,
             channel_target,
             enabled: enabled != 0,
+            cron_schedule,
+            attachment_format,
             creator_id,
             created_at,
             last_triggered_at,
@@ -3081,14 +3112,271 @@ impl Catalog {
     }
 
     pub fn mark_alert_triggered(&self, id: i64) -> Result<(), QueryError> {
-        let now = now_unix_secs();
+        self.mark_alert_triggered_at(id, now_unix_secs())
+    }
+
+    pub fn mark_alert_triggered_at(&self, id: i64, unix_secs: i64) -> Result<(), QueryError> {
         self.conn
             .execute(
                 "UPDATE alerts SET last_triggered_at = ?1 WHERE id = ?2",
-                params![now, id],
+                params![unix_secs, id],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Idempotent GitOps Catalog Upsert Helpers
+    // -------------------------------------------------------------------------
+
+    pub fn ensure_group(&self, name: &str) -> Result<(PermissionGroup, bool), QueryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "group name cannot be empty".to_string(),
+            ));
+        }
+        if let Some(existing) = self
+            .conn
+            .query_row(
+                "SELECT id, name FROM permission_groups WHERE name = ?1",
+                params![trimmed],
+                |r| {
+                    Ok(PermissionGroup {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            return Ok((existing, false));
+        }
+        let created = self.create_group(trimmed)?;
+        Ok((created, true))
+    }
+
+    pub fn upsert_collection_by_slug(
+        &self,
+        name: &str,
+        slug: &str,
+        description: Option<&str>,
+        color: Option<&str>,
+        parent_id: Option<i64>,
+    ) -> Result<(CollectionRecord, bool), QueryError> {
+        let trimmed_name = name.trim();
+        let trimmed_slug = slug.trim();
+        if trimmed_name.is_empty() || trimmed_slug.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "collection name and slug cannot be empty".to_string(),
+            ));
+        }
+        let col_color = color.unwrap_or("#509EE3");
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM collections WHERE slug = ?1",
+                params![trimmed_slug],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            self.conn
+                .execute(
+                    "UPDATE collections SET name = ?1, description = ?2, color = ?3, parent_id = ?4 WHERE id = ?5",
+                    params![trimmed_name, description, col_color, parent_id, existing_id],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return Ok((self.get_collection(existing_id)?, false));
+        }
+        let now = now_unix_secs();
+        self.conn
+            .execute(
+                "INSERT INTO collections (name, slug, description, color, parent_id, owner_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                params![trimmed_name, trimmed_slug, description, col_color, parent_id, now],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        Ok((self.get_collection(id)?, true))
+    }
+
+    pub fn upsert_card_by_identity(
+        &self,
+        input: &CreateCardInput,
+        creator_id: Option<i64>,
+    ) -> Result<(CardRecord, bool), QueryError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "card name cannot be empty".to_string(),
+            ));
+        }
+        let database_id = input
+            .database_id
+            .or_else(|| input.dataset_query.get("database").and_then(Value::as_i64))
+            .unwrap_or(1);
+        let _ = self.get_database(database_id)?;
+        let is_model_i = if input.is_model { 1i64 } else { 0i64 };
+
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM cards
+                 WHERE name = ?1 AND database_id = ?2 AND collection_id IS ?3 AND is_model = ?4
+                 ORDER BY id ASC LIMIT 1",
+                params![name, database_id, input.collection_id, is_model_i],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            let dq_json = serde_json::to_string(&input.dataset_query)
+                .map_err(|e| QueryError::Serialization(e.to_string()))?;
+            let viz_json = serde_json::to_string(&input.visualization_settings)
+                .map_err(|e| QueryError::Serialization(e.to_string()))?;
+            let now = now_unix_secs();
+            self.conn
+                .execute(
+                    "UPDATE cards
+                     SET description = ?1, dataset_query_json = ?2, display = ?3,
+                         visualization_settings_json = ?4, updated_at = ?5
+                     WHERE id = ?6",
+                    params![
+                        input.description,
+                        dq_json,
+                        input.display,
+                        viz_json,
+                        now,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return Ok((self.get_card(existing_id)?, false));
+        }
+
+        let created = self.create_card(input, creator_id)?;
+        Ok((created, true))
+    }
+
+    pub fn upsert_dashboard_by_identity(
+        &self,
+        input: &CreateDashboardInput,
+        creator_id: Option<i64>,
+    ) -> Result<(DashboardRecord, bool), QueryError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "dashboard name cannot be empty".to_string(),
+            ));
+        }
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM dashboards
+                 WHERE name = ?1 AND collection_id IS ?2
+                 ORDER BY id ASC LIMIT 1",
+                params![name, input.collection_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            let params_json = serde_json::to_string(&input.parameters)
+                .map_err(|e| QueryError::Serialization(e.to_string()))?;
+            let now = now_unix_secs();
+            self.conn
+                .execute(
+                    "UPDATE dashboards SET description = ?1, parameters_json = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![input.description, params_json, now, existing_id],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return Ok((self.get_dashboard(existing_id)?, false));
+        }
+        let created = self.create_dashboard(input, creator_id)?;
+        Ok((created, true))
+    }
+
+    pub fn replace_dashboard_cards(
+        &self,
+        dashboard_id: i64,
+        dashcards: &[AddDashcardInput],
+    ) -> Result<Vec<DashcardRecord>, QueryError> {
+        let _ = self.get_dashboard(dashboard_id)?;
+        self.conn
+            .execute(
+                "DELETE FROM dashboard_cards WHERE dashboard_id = ?1",
+                params![dashboard_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut inserted = Vec::with_capacity(dashcards.len());
+        for dc in dashcards {
+            inserted.push(self.add_card_to_dashboard(dashboard_id, dc)?);
+        }
+        Ok(inserted)
+    }
+
+    pub fn upsert_alert_by_identity(
+        &self,
+        input: &CreateAlertInput,
+        creator_id: Option<i64>,
+    ) -> Result<(AlertRecord, bool), QueryError> {
+        let name = input.name.trim();
+        let target = input.channel_target.trim();
+        if name.is_empty() || target.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "alert name and channel_target are required".to_string(),
+            ));
+        }
+        if input.condition == AlertConditionType::Goal && input.goal_value.is_none() {
+            return Err(QueryError::InvalidMbql(
+                "goal alert requires 'goal_value'".to_string(),
+            ));
+        }
+        let normalized_cron = match &input.cron_schedule {
+            Some(expr) if !expr.trim().is_empty() => Some(CronSchedule::parse(expr)?.expr),
+            _ => None,
+        };
+        let attach_fmt_str = input.attachment_format.map(|f| f.as_str().to_string());
+        let _ = self.get_card(input.card_id)?;
+
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM alerts WHERE name = ?1 AND card_id = ?2 ORDER BY id ASC LIMIT 1",
+                params![name, input.card_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            self.conn
+                .execute(
+                    "UPDATE alerts
+                     SET condition_type = ?1, goal_value = ?2, goal_comparison = ?3,
+                         channel_type = ?4, channel_target = ?5, enabled = ?6,
+                         cron_schedule = ?7, attachment_format = ?8
+                     WHERE id = ?9",
+                    params![
+                        input.condition.as_str(),
+                        input.goal_value,
+                        input.goal_comparison.as_str(),
+                        input.channel_type.as_str(),
+                        target,
+                        if input.enabled { 1i64 } else { 0i64 },
+                        normalized_cron,
+                        attach_fmt_str,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return Ok((self.get_alert(existing_id)?, false));
+        }
+
+        let created = self.create_alert(input, creator_id)?;
+        Ok((created, true))
     }
 
     // -------------------------------------------------------------------------
@@ -3191,95 +3479,20 @@ impl Catalog {
 }
 
 /// Apply dashboard-level or card-execution `parameters` onto a card's `dataset_query`, honoring
-/// optional `ParameterMapping` definitions from a dashboard card.
+/// optional `ParameterMapping` definitions from a dashboard card (MBQL dimensions, Native SQL
+/// `{{template_tag}}` variables, and Native SQL Field Filter `["dimension", ["template-tag", ...]]` targets).
 pub fn apply_parameters_to_dataset_query(
     dataset_query: &Value,
     mappings: &[ParameterMapping],
     supplied_params: &[Value],
 ) -> Result<Value, QueryError> {
-    if supplied_params.is_empty() {
-        return Ok(dataset_query.clone());
-    }
-
-    let mut out = dataset_query.clone();
-    let mut native_params: Vec<Value> = out
-        .get("parameters")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut mbql_filters: Vec<Value> = Vec::new();
-
-    for supplied in supplied_params {
-        let Some(param_obj) = supplied.as_object() else {
-            continue;
-        };
-        let Some(val) = param_obj.get("value") else {
-            continue;
-        };
-        if val.is_null() {
-            continue;
-        }
-
-        // Resolve target either from the parameter itself or via dashboard `parameter_mappings`.
-        let resolved_target = param_obj.get("target").cloned().or_else(|| {
-            let pid = param_obj.get("id").and_then(Value::as_str)?;
-            mappings
-                .iter()
-                .find(|m| m.parameter_id == pid)
-                .map(|m| m.target.clone())
-        });
-
-        let Some(target) = resolved_target else {
-            if param_obj.get("name").is_some() {
-                native_params.push(supplied.clone());
-            }
-            continue;
-        };
-
-        if let Some(target_arr) = target.as_array() {
-            match target_arr.first().and_then(Value::as_str) {
-                Some("variable") => {
-                    native_params.push(json!({
-                        "target": target,
-                        "value": val
-                    }));
-                }
-                Some("dimension") => {
-                    if let Some(field_ref) = target_arr.get(1) {
-                        if let Some(arr_vals) = val.as_array() {
-                            if !arr_vals.is_empty() {
-                                let mut eq_clause = Vec::with_capacity(arr_vals.len() + 2);
-                                eq_clause.push(Value::String("=".to_string()));
-                                eq_clause.push(field_ref.clone());
-                                eq_clause.extend(arr_vals.iter().cloned());
-                                mbql_filters.push(Value::Array(eq_clause));
-                            }
-                        } else {
-                            mbql_filters.push(json!(["=", field_ref, val]));
-                        }
-                    }
-                }
-                _ => {
-                    native_params.push(json!({
-                        "target": target,
-                        "value": val
-                    }));
-                }
-            }
-        }
-    }
-
-    if !native_params.is_empty() {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("parameters".to_string(), Value::Array(native_params));
-        }
-    }
-
-    if !mbql_filters.is_empty() {
-        out = apply_drill_through(&out, &mbql_filters, None)?;
-    }
-
-    Ok(out)
+    crate::dashboard_exec::apply_parameters_with_defs(
+        dataset_query,
+        &[],
+        mappings,
+        supplied_params,
+        false,
+    )
 }
 
 // -----------------------------------------------------------------------------

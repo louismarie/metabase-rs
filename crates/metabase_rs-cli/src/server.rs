@@ -1,14 +1,19 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, build_drill_through_query, build_pivot_response,
-    dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
-    extract_pivot_axes_from_request, generate_xray_dashboard, hash_session_token,
-    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, parse_and_infer_csv,
-    validate_json_nesting_depth, AddDashcardInput, AlertChannelType, Catalog, CreateAlertInput,
-    CreateCardInput, CreateDashboardInput, CsvUploadLimits, DatabaseRecord, DatasetResponse,
-    Dialect, DrillThroughAction, HttpWebhookSink, MetricsRegistry, NotificationSink,
+    apply_parameters_to_dataset_query, apply_parameters_with_defs, build_drill_through_query,
+    build_pivot_response, combine_dashboard_inputs, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at,
+    extract_pivot_axes_from_request, generate_session_token, generate_xray_dashboard,
+    hash_session_token, ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary,
+    now_unix_secs, params_for_dashcard, parse_and_infer_csv, resolve_embed_params,
+    resolve_embed_user, sign_embed_token, validate_json_nesting_depth, verify_embed_token_for_card,
+    verify_embed_token_for_dashboard, AddDashcardInput, AlertChannelType, Catalog,
+    CreateAlertInput, CreateCardInput, CreateDashboardInput, CronSchedule, CrossFilterSelection,
+    CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult, DatabaseRecord,
+    DatasetResponse, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims,
+    EmbeddedCardExecutionResponse, HttpWebhookSink, MetricsRegistry, NotificationSink,
     PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryError,
-    RecordingSink, SqliteEngine, TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID,
+    RecordingSink, ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID,
     DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH,
 };
 use serde_json::{json, Value};
@@ -39,6 +44,7 @@ pub struct ServerConfig {
     pub cache_ttl_secs: u64,
     pub cache_max_entries: usize,
     pub require_auth: bool,
+    pub embedding_secret_key: Option<String>,
 }
 
 #[cfg(test)]
@@ -55,6 +61,7 @@ impl ServerConfig {
             cache_ttl_secs: 60,
             cache_max_entries: 512,
             require_auth: true,
+            embedding_secret_key: None,
         }
     }
 }
@@ -139,6 +146,7 @@ pub struct ServerState {
     audit_writer: Option<AsyncAuditWriter>,
     pub default_db_id: i64,
     pub require_auth: bool,
+    pub embedding_secret_key: String,
 }
 
 impl ServerState {
@@ -255,6 +263,11 @@ impl ServerState {
         }
 
         let audit_writer = resolved_meta_path.and_then(AsyncAuditWriter::spawn);
+        let embedding_secret_key = config
+            .embedding_secret_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(generate_session_token);
 
         Ok(Self {
             catalog: Mutex::new(catalog),
@@ -269,6 +282,7 @@ impl ServerState {
             audit_writer,
             default_db_id: default_db_id.unwrap_or(1),
             require_auth: config.require_auth,
+            embedding_secret_key,
         })
     }
 
@@ -705,6 +719,30 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         };
     }
 
+    // Signed JWT static embedding endpoints (authenticated by HS256 JWT signature, not session cookie).
+    let public_segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, public_segments.as_slice()) {
+        ("GET", ["api", "embed", "dashboard", jwt_token]) => {
+            return handle_embed_dashboard(jwt_token, req, state);
+        }
+        ("GET", ["api", "embed", "dashboard", jwt_token, "card", card_id_str]) => {
+            return handle_embed_dashboard_card(jwt_token, card_id_str, req, state);
+        }
+        ("GET", ["api", "embed", "card", jwt_token]) => {
+            return handle_embed_card(jwt_token, req, state, DatasetExport::Contract);
+        }
+        ("GET", ["api", "embed", "card", jwt_token, "csv"]) => {
+            return handle_embed_card(jwt_token, req, state, DatasetExport::Csv);
+        }
+        ("GET", ["api", "embed", "card", jwt_token, "json"]) => {
+            return handle_embed_card(jwt_token, req, state, DatasetExport::Json);
+        }
+        ("GET", ["api", "embed", "card", jwt_token, "xlsx"]) => {
+            return handle_embed_card(jwt_token, req, state, DatasetExport::Xlsx);
+        }
+        _ => {}
+    }
+
     // `/api/user/current` ALWAYS requires a valid session token.
     if path == "/api/user/current" {
         if method != "GET" {
@@ -825,9 +863,17 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", ["api", "alert"]) => handle_list_alerts(state),
         ("POST", ["api", "alert"]) => handle_create_alert(current_user.as_ref(), &req.body, state),
         ("GET", ["api", "alert", "deliveries"]) => handle_list_alert_deliveries(state),
+        ("POST", ["api", "alert", "evaluate-due"]) => {
+            handle_evaluate_due_alerts(current_user.as_ref(), &req.body, state)
+        }
         ("DELETE", ["api", "alert", id_str]) => handle_delete_alert(id_str, state),
         ("POST", ["api", "alert", id_str, "evaluate"]) => {
             handle_evaluate_alert(id_str, current_user.as_ref(), state)
+        }
+
+        // Signed JWT Static Embedding (admin token signing)
+        ("POST", ["api", "embed", "sign"]) => {
+            handle_embed_sign(current_user.as_ref(), &req.body, state)
         }
 
         // Audit Log (admin)
@@ -854,6 +900,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("POST", ["api", "dashboard", id_str, "cards"]) => {
             handle_add_dashboard_card(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "dashboard", id_str, "execute"]) => {
+            handle_execute_dashboard(id_str, current_user.as_ref(), &req.body, state)
         }
 
         // Dataset query, pivot, interactive drill-through & exports
@@ -2708,6 +2757,857 @@ fn handle_add_dashboard_card(
         }
         Err(err) => HttpResponse::from_error(err),
     }
+}
+
+fn handle_execute_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(dash_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid dashboard id");
+    };
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_json_body(body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+
+    let parameters = payload
+        .get("parameters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let params_map: Option<BTreeMap<String, Value>> = payload
+        .get("params")
+        .and_then(Value::as_object)
+        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let cross_filters: Vec<CrossFilterSelection> = match payload.get("cross_filters") {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(cfs) => cfs,
+            Err(err) => return bad_request(&format!("invalid cross_filters payload: {err}")),
+        },
+        None => Vec::new(),
+    };
+
+    execute_dashboard_http_inner(
+        dash_id,
+        user,
+        &parameters,
+        params_map.as_ref(),
+        &cross_filters,
+        false,
+        "dashboard_execute",
+        state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_dashboard_http_inner(
+    dash_id: i64,
+    user: Option<&UserRecord>,
+    parameters: &[Value],
+    params_map: Option<&BTreeMap<String, Value>>,
+    cross_filters: &[CrossFilterSelection],
+    fallback_unmapped_to_fields: bool,
+    audit_action: &str,
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let dash = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let d = match catalog.get_dashboard(dash_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        if let Err(err) =
+            catalog.authorize_collection_access(user, d.collection_id, PermissionLevel::Read)
+        {
+            return HttpResponse::from_error(err);
+        }
+        d
+    };
+
+    let (combined_params, applied_summary) =
+        combine_dashboard_inputs(&dash.parameters, parameters, params_map, cross_filters);
+
+    let mut card_results = Vec::with_capacity(dash.dashcards.len());
+    let mut failed_count = 0usize;
+    let mut any_sandboxed = false;
+
+    for dc in &dash.dashcards {
+        let dc_params = params_for_dashcard(&combined_params, dc.id);
+        let prep_step = {
+            let catalog = match state.catalog.lock() {
+                Ok(c) => c,
+                Err(_) => return internal_error("catalog lock poisoned"),
+            };
+            let card = match catalog.get_card(dc.card_id) {
+                Ok(c) => c,
+                Err(err) => {
+                    failed_count += 1;
+                    card_results.push(DashcardExecutionResult {
+                        dashcard_id: dc.id,
+                        card_id: dc.card_id,
+                        card_name: format!("card {}", dc.card_id),
+                        display: "table".to_string(),
+                        row: dc.row,
+                        col: dc.col,
+                        size_x: dc.size_x,
+                        size_y: dc.size_y,
+                        status: "failed".to_string(),
+                        cache: "NONE".to_string(),
+                        sandboxed: false,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            if let Err(err) =
+                catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+            {
+                failed_count += 1;
+                card_results.push(DashcardExecutionResult {
+                    dashcard_id: dc.id,
+                    card_id: card.id,
+                    card_name: card.name,
+                    display: card.display,
+                    row: dc.row,
+                    col: dc.col,
+                    size_x: dc.size_x,
+                    size_y: dc.size_y,
+                    status: "denied".to_string(),
+                    cache: "NONE".to_string(),
+                    sandboxed: false,
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+            let effective_query = match apply_parameters_with_defs(
+                &card.dataset_query,
+                &dash.parameters,
+                &dc.parameter_mappings,
+                &dc_params,
+                fallback_unmapped_to_fields,
+            ) {
+                Ok(q) => q,
+                Err(err) => {
+                    failed_count += 1;
+                    card_results.push(DashcardExecutionResult {
+                        dashcard_id: dc.id,
+                        card_id: card.id,
+                        card_name: card.name,
+                        display: card.display,
+                        row: dc.row,
+                        col: dc.col,
+                        size_x: dc.size_x,
+                        size_y: dc.size_y,
+                        status: "failed".to_string(),
+                        cache: "NONE".to_string(),
+                        sandboxed: false,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let db = match catalog.get_database(card.database_id) {
+                Ok(d) => d,
+                Err(err) => {
+                    failed_count += 1;
+                    card_results.push(DashcardExecutionResult {
+                        dashcard_id: dc.id,
+                        card_id: card.id,
+                        card_name: card.name,
+                        display: card.display,
+                        row: dc.row,
+                        col: dc.col,
+                        size_x: dc.size_x,
+                        size_y: dc.size_y,
+                        status: "failed".to_string(),
+                        cache: "NONE".to_string(),
+                        sandboxed: false,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let dialect = match Dialect::from_name(&db.engine) {
+                Ok(d) => d,
+                Err(err) => {
+                    failed_count += 1;
+                    card_results.push(DashcardExecutionResult {
+                        dashcard_id: dc.id,
+                        card_id: card.id,
+                        card_name: card.name,
+                        display: card.display,
+                        row: dc.row,
+                        col: dc.col,
+                        size_x: dc.size_x,
+                        size_y: dc.size_y,
+                        status: "failed".to_string(),
+                        cache: "NONE".to_string(),
+                        sandboxed: false,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            match catalog.authorize_and_prepare_query(user, db.id, &effective_query, dialect) {
+                Ok(prepared) => Ok((card, db, prepared)),
+                Err(err) => Err((card, err)),
+            }
+        };
+
+        let (card, db, prepared) = match prep_step {
+            Ok(v) => v,
+            Err((card, err)) => {
+                failed_count += 1;
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                card_results.push(DashcardExecutionResult {
+                    dashcard_id: dc.id,
+                    card_id: card.id,
+                    card_name: card.name,
+                    display: card.display,
+                    row: dc.row,
+                    col: dc.col,
+                    size_x: dc.size_x,
+                    size_y: dc.size_y,
+                    status: if matches!(err, QueryError::Forbidden(_)) {
+                        "denied".to_string()
+                    } else {
+                        "failed".to_string()
+                    },
+                    cache: "NONE".to_string(),
+                    sandboxed: false,
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+
+        let is_sb = !prepared.sandboxes.is_empty();
+        if is_sb {
+            any_sandboxed = true;
+        }
+        let cached = state
+            .cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&prepared.cache_key));
+
+        let card_t0 = Instant::now();
+        let (ds_res, cache_label) = if let Some(hit) = cached {
+            (Ok(hit), "HIT")
+        } else {
+            match execute_prepared_on_db(&db, &prepared) {
+                Ok(fresh) => {
+                    if let Ok(mut cache) = state.cache.lock() {
+                        cache.put(prepared.cache_key.clone(), fresh.clone());
+                    }
+                    (Ok(fresh), "MISS")
+                }
+                Err(err) => (Err(err), "NONE"),
+            }
+        };
+        let card_us = u64::try_from(card_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        match ds_res {
+            Ok(dataset) => {
+                state.metrics.record_query_ok(cache_label == "HIT", card_us);
+                card_results.push(DashcardExecutionResult {
+                    dashcard_id: dc.id,
+                    card_id: card.id,
+                    card_name: card.name,
+                    display: card.display,
+                    row: dc.row,
+                    col: dc.col,
+                    size_x: dc.size_x,
+                    size_y: dc.size_y,
+                    status: "completed".to_string(),
+                    cache: cache_label.to_string(),
+                    sandboxed: is_sb,
+                    dataset: Some(dataset),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                state.metrics.record_query_error(card_us);
+                card_results.push(DashcardExecutionResult {
+                    dashcard_id: dc.id,
+                    card_id: card.id,
+                    card_name: card.name,
+                    display: card.display,
+                    row: dc.row,
+                    col: dc.col,
+                    size_x: dc.size_x,
+                    size_y: dc.size_y,
+                    status: "failed".to_string(),
+                    cache: "NONE".to_string(),
+                    sandboxed: is_sb,
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    let card_count = card_results.len();
+    let dur_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(0);
+    state.record_audit(
+        user.map(|u| u.id),
+        audit_action,
+        None,
+        Some("dashboard"),
+        Some(&dash.id.to_string()),
+        json!({
+            "card_count": card_count,
+            "failed_count": failed_count,
+            "sandboxed": any_sandboxed,
+            "applied_param_keys": applied_summary.keys().collect::<Vec<_>>(),
+        }),
+        if failed_count == 0 { "ok" } else { "partial" },
+        dur_ms,
+    );
+
+    let resp = DashboardExecutionResponse {
+        dashboard_id: dash.id,
+        dashboard_name: dash.name,
+        description: dash.description,
+        parameters: dash.parameters,
+        applied_parameters: applied_summary,
+        cards: card_results,
+        card_count,
+        failed_count,
+        sandboxed: any_sandboxed,
+    };
+    json_ok(&resp)
+}
+
+fn handle_embed_sign(user: Option<&UserRecord>, body: &[u8], state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(res_val) = payload.get("resource") else {
+        return bad_request("missing 'resource' object ({ dashboard: id } or { card: id })");
+    };
+    let resource: EmbedResource = match serde_json::from_value(res_val.clone()) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid embed resource: {err}")),
+    };
+
+    // Verify target resource exists in catalog.
+    {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let exists_res = match resource {
+            EmbedResource::Dashboard(id) => catalog.get_dashboard(id).map(|_| ()),
+            EmbedResource::Card(id) => catalog.get_card(id).map(|_| ()),
+        };
+        if let Err(err) = exists_res {
+            return HttpResponse::from_error(err);
+        }
+    }
+
+    let params: BTreeMap<String, Value> = match payload.get("params") {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(m) => m,
+            Err(err) => return bad_request(&format!("invalid 'params' object: {err}")),
+        },
+        None => BTreeMap::new(),
+    };
+
+    let now = now_unix_secs();
+    let exp = if let Some(explicit_exp) = payload.get("exp").and_then(Value::as_i64) {
+        explicit_exp
+    } else {
+        let ttl = payload
+            .get("exp_secs")
+            .and_then(Value::as_i64)
+            .unwrap_or(600)
+            .max(1);
+        now.saturating_add(ttl)
+    };
+    let user_id = payload.get("user_id").and_then(Value::as_i64);
+
+    let claims = EmbedTokenClaims {
+        resource,
+        params: params.clone(),
+        exp,
+        iat: Some(now),
+        user_id,
+    };
+
+    let token = match sign_embed_token(&claims, &state.embedding_secret_key) {
+        Ok(t) => t,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    let url = match resource {
+        EmbedResource::Dashboard(_) => format!("/api/embed/dashboard/{token}"),
+        EmbedResource::Card(_) => format!("/api/embed/card/{token}"),
+    };
+
+    state.record_audit(
+        user.map(|u| u.id),
+        "embed_sign",
+        None,
+        Some(resource.kind_name()),
+        Some(&resource.id().to_string()),
+        json!({
+            "locked_param_keys": params.keys().collect::<Vec<_>>(),
+            "exp": exp,
+            "scoped_user_id": user_id,
+        }),
+        "ok",
+        0,
+    );
+
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "token": token,
+            "url": url,
+            "resource": resource,
+            "params": params,
+            "exp": exp,
+        }),
+    )
+}
+
+fn handle_embed_dashboard(jwt_token: &str, req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let now = now_unix_secs();
+    let (dash_id, claims) =
+        match verify_embed_token_for_dashboard(jwt_token, &state.embedding_secret_key, now) {
+            Ok(v) => v,
+            Err(err) => {
+                state.metrics.record_auth_failure();
+                state.record_audit(
+                    None,
+                    "embed_auth_failed",
+                    None,
+                    Some("dashboard"),
+                    None,
+                    json!({"error": err.to_string()}),
+                    "auth_failed",
+                    0,
+                );
+                return HttpResponse::from_error(err);
+            }
+        };
+
+    let merged_params = match resolve_embed_params(&claims.params, &req.query_params) {
+        Ok(p) => p,
+        Err(err) => {
+            state.metrics.record_query_denied(0);
+            state.record_audit(
+                claims.user_id,
+                "embed_param_override_denied",
+                None,
+                Some("dashboard"),
+                Some(&dash_id.to_string()),
+                json!({"error": err.to_string()}),
+                "denied",
+                0,
+            );
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let effective_user = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match resolve_embed_user(&catalog, &claims, None) {
+            Ok(u) => u,
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    };
+
+    execute_dashboard_http_inner(
+        dash_id,
+        effective_user.as_ref(),
+        &[],
+        Some(&merged_params),
+        &[],
+        true,
+        "embed_dashboard_execute",
+        state,
+    )
+}
+
+fn handle_embed_dashboard_card(
+    jwt_token: &str,
+    card_id_str: &str,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(requested_card_id) = card_id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    let now = now_unix_secs();
+    let (dash_id, claims) =
+        match verify_embed_token_for_dashboard(jwt_token, &state.embedding_secret_key, now) {
+            Ok(v) => v,
+            Err(err) => {
+                state.metrics.record_auth_failure();
+                return HttpResponse::from_error(err);
+            }
+        };
+    let merged_params = match resolve_embed_params(&claims.params, &req.query_params) {
+        Ok(p) => p,
+        Err(err) => {
+            state.metrics.record_query_denied(0);
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let (card, effective_query, effective_user) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let dash = match catalog.get_dashboard(dash_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let Some(dc) = dash
+            .dashcards
+            .iter()
+            .find(|d| d.card_id == requested_card_id)
+        else {
+            return HttpResponse::from_error(QueryError::Forbidden(format!(
+                "card {requested_card_id} does not belong to embedded dashboard {dash_id}"
+            )));
+        };
+        let effective_user = match resolve_embed_user(&catalog, &claims, None) {
+            Ok(u) => u,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let card = match catalog.get_card(requested_card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        if let Err(err) = catalog.authorize_collection_access(
+            effective_user.as_ref(),
+            card.collection_id,
+            PermissionLevel::Read,
+        ) {
+            return HttpResponse::from_error(err);
+        }
+        let supplied = embed_params_to_supplied_list(&merged_params);
+        let eff_q = match apply_parameters_with_defs(
+            &card.dataset_query,
+            &dash.parameters,
+            &dc.parameter_mappings,
+            &supplied,
+            true,
+        ) {
+            Ok(q) => q,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        (card, eff_q, effective_user)
+    };
+
+    execute_dataset_value(
+        effective_user.as_ref(),
+        card.database_id,
+        &effective_query,
+        state,
+        DatasetExport::Contract,
+    )
+}
+
+fn handle_embed_card(
+    jwt_token: &str,
+    req: &HttpRequest,
+    state: &ServerState,
+    export: DatasetExport,
+) -> HttpResponse {
+    let now = now_unix_secs();
+    let (card_id, claims) =
+        match verify_embed_token_for_card(jwt_token, &state.embedding_secret_key, now) {
+            Ok(v) => v,
+            Err(err) => {
+                state.metrics.record_auth_failure();
+                state.record_audit(
+                    None,
+                    "embed_auth_failed",
+                    None,
+                    Some("card"),
+                    None,
+                    json!({"error": err.to_string()}),
+                    "auth_failed",
+                    0,
+                );
+                return HttpResponse::from_error(err);
+            }
+        };
+
+    let merged_params = match resolve_embed_params(&claims.params, &req.query_params) {
+        Ok(p) => p,
+        Err(err) => {
+            state.metrics.record_query_denied(0);
+            state.record_audit(
+                claims.user_id,
+                "embed_param_override_denied",
+                None,
+                Some("card"),
+                Some(&card_id.to_string()),
+                json!({"error": err.to_string()}),
+                "denied",
+                0,
+            );
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let (card, effective_query, effective_user) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let effective_user = match resolve_embed_user(&catalog, &claims, None) {
+            Ok(u) => u,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let card = match catalog.get_card(card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        if let Err(err) = catalog.authorize_collection_access(
+            effective_user.as_ref(),
+            card.collection_id,
+            PermissionLevel::Read,
+        ) {
+            return HttpResponse::from_error(err);
+        }
+        let supplied = embed_params_to_supplied_list(&merged_params);
+        let eff_q = match apply_parameters_with_defs(&card.dataset_query, &[], &[], &supplied, true)
+        {
+            Ok(q) => q,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        (card, eff_q, effective_user)
+    };
+
+    if !matches!(export, DatasetExport::Contract) {
+        return execute_dataset_value(
+            effective_user.as_ref(),
+            card.database_id,
+            &effective_query,
+            state,
+            export,
+        );
+    }
+
+    let ds_resp = execute_dataset_value(
+        effective_user.as_ref(),
+        card.database_id,
+        &effective_query,
+        state,
+        DatasetExport::Contract,
+    );
+    if ds_resp.status_code != 200 {
+        return ds_resp;
+    }
+    let Ok(dataset) = serde_json::from_slice::<DatasetResponse>(&ds_resp.body) else {
+        return ds_resp;
+    };
+    let sandboxed = effective_user
+        .as_ref()
+        .is_some_and(|u| !u.is_superuser && !u.group_ids.contains(&ADMIN_GROUP_ID));
+    let wrapped = EmbeddedCardExecutionResponse {
+        card_id: card.id,
+        card_name: card.name,
+        display: card.display,
+        applied_parameters: merged_params,
+        sandboxed,
+        dataset,
+    };
+    let mut out = json_ok(&wrapped);
+    out.extra_headers = ds_resp.extra_headers;
+    out
+}
+
+fn handle_evaluate_due_alerts(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_json_body(body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    let now_unix = payload
+        .get("now_unix")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_unix_secs);
+
+    let alerts = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match catalog.list_alerts() {
+            Ok(list) => list,
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    };
+
+    let mut runs = Vec::with_capacity(alerts.len());
+    for alert in alerts {
+        if !alert.enabled {
+            runs.push(ScheduledAlertRun {
+                alert_id: alert.id,
+                alert_name: alert.name,
+                cron_schedule: alert.cron_schedule,
+                due: false,
+                result: None,
+            });
+            continue;
+        }
+        let is_due = match &alert.cron_schedule {
+            Some(expr) if !expr.trim().is_empty() => match CronSchedule::parse(expr) {
+                Ok(s) => s.is_due(now_unix, alert.last_triggered_at),
+                Err(err) => return HttpResponse::from_error(err),
+            },
+            _ => true,
+        };
+        if !is_due {
+            runs.push(ScheduledAlertRun {
+                alert_id: alert.id,
+                alert_name: alert.name,
+                cron_schedule: alert.cron_schedule,
+                due: false,
+                result: None,
+            });
+            continue;
+        }
+
+        let (card, db, prepared) = {
+            let catalog = match state.catalog.lock() {
+                Ok(c) => c,
+                Err(_) => return internal_error("catalog lock poisoned"),
+            };
+            let card = match catalog.get_card(alert.card_id) {
+                Ok(c) => c,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            let db = match catalog.get_database(card.database_id) {
+                Ok(d) => d,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            let dialect = match Dialect::from_name(&db.engine) {
+                Ok(d) => d,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            let prepared = match catalog.authorize_and_prepare_query(
+                user,
+                db.id,
+                &card.dataset_query,
+                dialect,
+            ) {
+                Ok(p) => p,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            (card, db, prepared)
+        };
+
+        let dataset = match execute_prepared_on_db(&db, &prepared) {
+            Ok(ds) => ds,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+
+        let eval_res = if alert.channel_type == AlertChannelType::Webhook
+            && alert.channel_target.starts_with("http://")
+        {
+            let http_sink = HttpWebhookSink::default();
+            let res = evaluate_alert_at(&alert, &card.name, &dataset, &http_sink, now_unix);
+            if let Ok(ref ok_res) = res {
+                if let Some(ref notif) = ok_res.notification {
+                    let _ = state.alert_sink.deliver(notif);
+                }
+            }
+            res
+        } else {
+            evaluate_alert_at(&alert, &card.name, &dataset, &state.alert_sink, now_unix)
+        };
+
+        match eval_res {
+            Ok(res) => {
+                if res.triggered {
+                    if let Ok(catalog) = state.catalog.lock() {
+                        let _ = catalog.mark_alert_triggered_at(alert.id, now_unix);
+                        if let Some(ref notif) = res.notification {
+                            let _ = catalog.record_audit_event(
+                                user.map(|u| u.id),
+                                "scheduled_alert_triggered",
+                                Some(db.id),
+                                Some("alert"),
+                                Some(&alert.id.to_string()),
+                                &notification_audit_summary(notif),
+                                "ok",
+                                i64::try_from(dataset.running_time).unwrap_or(0),
+                            );
+                        }
+                    }
+                }
+                runs.push(ScheduledAlertRun {
+                    alert_id: alert.id,
+                    alert_name: alert.name,
+                    cron_schedule: alert.cron_schedule,
+                    due: true,
+                    result: Some(res),
+                });
+            }
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    }
+
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "evaluated_at": now_unix,
+            "total": runs.len(),
+            "runs": runs,
+        }),
+    )
 }
 
 fn handle_drill_through(

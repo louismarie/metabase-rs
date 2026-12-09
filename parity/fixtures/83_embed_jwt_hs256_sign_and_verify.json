@@ -1,0 +1,11 @@
+{
+  "kind": "embed_jwt_sign_verify",
+  "secret": "parity-hs256-signing-secret-2026",
+  "now_unix": 1750000000,
+  "dashboard_id": 7,
+  "card_id": 19,
+  "params": {
+    "tenant_id": 42,
+    "region": "FR"
+  }
+}

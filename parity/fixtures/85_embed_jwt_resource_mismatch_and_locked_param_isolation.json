@@ -1,0 +1,12 @@
+{
+  "kind": "embed_jwt_resource_and_locked_params",
+  "secret": "parity-locked-param-secret",
+  "now_unix": 1750000000,
+  "locked_params": {
+    "tenant_id": "acme",
+    "region": "FR"
+  },
+  "unlocked_query_params": {
+    "status": "paid"
+  }
+}

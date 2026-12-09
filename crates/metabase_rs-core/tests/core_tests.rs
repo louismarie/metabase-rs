@@ -1835,6 +1835,8 @@ fn alert_evaluator_delivers_live_http_webhook_and_recording_sink() {
                 channel_type: AlertChannelType::Webhook,
                 channel_target: format!("http://127.0.0.1:{port}/hook"),
                 enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
             },
             None,
         )
@@ -3383,4 +3385,964 @@ fn audit_secret_redaction_and_prometheus_metrics_exposition() {
     assert!(prom.contains("metabase_rs_pivot_queries_total 1"));
     assert!(prom.contains("metabase_rs_query_duration_seconds_bucket{le=\"0.001\"} 2"));
     assert!(prom.contains("metabase_rs_query_duration_seconds_count 3"));
+}
+
+// =============================================================================
+// Pass 6 Unit & Proptest Suite:
+// - Signed HS256 JWT Static Embedding & Locked Param Isolation
+// - Multi-Card Dashboard Filter Wiring & Cross-Filtering
+// - GitOps YAML Catalog Serialization (Secret Redaction, Idempotent Import, Path Confinement)
+// - Scheduled Pulse / Cron / Anomaly / JSON+CSV+XLSX Attachments / SSRF Guard
+// =============================================================================
+
+#[test]
+fn embed_jwt_hs256_sign_verify_and_adversarial_security() {
+    use metabase_rs_core::{
+        base64url_encode, resolve_embed_params, sign_embed_token, verify_embed_token,
+        verify_embed_token_for_card, verify_embed_token_for_dashboard,
+        verify_embed_token_for_resource, EmbedResource, EmbedTokenClaims,
+    };
+
+    let secret = "super-secret-hs256-embedding-key-2026";
+    let now = 1_750_000_000i64;
+    let mut locked = BTreeMap::new();
+    locked.insert("tenant_id".to_string(), json!(42));
+    locked.insert("region".to_string(), json!("FR"));
+
+    let claims = EmbedTokenClaims {
+        resource: EmbedResource::Dashboard(7),
+        params: locked.clone(),
+        exp: now + 600,
+        iat: Some(now),
+        user_id: Some(3),
+    };
+    let jwt = sign_embed_token(&claims, secret).expect("sign jwt");
+    assert_eq!(jwt.split('.').count(), 3);
+
+    let verified = verify_embed_token(&jwt, secret, now).expect("verify jwt");
+    assert_eq!(verified, claims);
+    assert_eq!(
+        verify_embed_token_for_dashboard(&jwt, secret, now)
+            .expect("dash")
+            .0,
+        7
+    );
+    assert!(
+        verify_embed_token_for_resource(&jwt, secret, EmbedResource::Dashboard(7), now).is_ok()
+    );
+
+    // Wrong resource type or mismatched resource ID -> 403 Forbidden
+    assert!(matches!(
+        verify_embed_token_for_card(&jwt, secret, now),
+        Err(QueryError::Forbidden(_))
+    ));
+    assert!(matches!(
+        verify_embed_token_for_resource(&jwt, secret, EmbedResource::Dashboard(8), now),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Expired token -> 401 Unauthorized
+    assert!(matches!(
+        verify_embed_token(&jwt, secret, now + 600),
+        Err(QueryError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        verify_embed_token(&jwt, secret, now + 601),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // Wrong signing secret -> 401 Unauthorized
+    assert!(matches!(
+        verify_embed_token(&jwt, "wrong-secret", now),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // Tampered payload -> 401 Unauthorized
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let tampered_payload = base64url_encode(
+        br#"{"resource":{"dashboard":7},"params":{"tenant_id":999},"exp":1750000600}"#,
+    );
+    let tampered_jwt = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
+    assert!(matches!(
+        verify_embed_token(&tampered_jwt, secret, now),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // `alg: none` attack (empty sig AND forged sig) -> 401 Unauthorized
+    let alg_none_hdr = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let alg_none_empty = format!("{alg_none_hdr}.{}.", parts[1]);
+    assert!(matches!(
+        verify_embed_token(&alg_none_empty, secret, now),
+        Err(QueryError::Unauthorized(_))
+    ));
+    let alg_none_with_sig = format!("{alg_none_hdr}.{}.{}", parts[1], parts[2]);
+    assert!(matches!(
+        verify_embed_token(&alg_none_with_sig, secret, now),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // Locked parameter isolation: query string MUST NEVER override locked JWT params!
+    let mut bad_qs = BTreeMap::new();
+    bad_qs.insert("tenant_id".to_string(), "999".to_string());
+    assert!(matches!(
+        resolve_embed_params(&locked, &bad_qs),
+        Err(QueryError::Forbidden(_))
+    ));
+    let mut bad_case_qs = BTreeMap::new();
+    bad_case_qs.insert("TENANT_ID".to_string(), "999".to_string());
+    assert!(matches!(
+        resolve_embed_params(&locked, &bad_case_qs),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Unlocked query param merges cleanly without affecting locked params
+    let mut ok_qs = BTreeMap::new();
+    ok_qs.insert("status".to_string(), "paid".to_string());
+    let merged = resolve_embed_params(&locked, &ok_qs).expect("merge unlocked");
+    assert_eq!(merged.get("tenant_id"), Some(&json!(42)));
+    assert_eq!(merged.get("region"), Some(&json!("FR")));
+    assert_eq!(merged.get("status"), Some(&json!("paid")));
+}
+
+#[test]
+fn dashboard_multicard_filter_wiring_and_cross_filtering() {
+    use metabase_rs_core::{execute_dashboard_with_driver, CrossFilterSelection};
+
+    let engine = seed_sales_db();
+    let catalog = Catalog::in_memory().expect("catalog");
+    let db = catalog
+        .register_sqlite_database("Sales", ":memory:")
+        .expect("db");
+    catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let admin = catalog
+        .ensure_admin_user("admin@dash.local", "dashpass")
+        .expect("admin");
+
+    // Card 1: MBQL aggregation joined with users (filtered by date_range, region, customer_tier)
+    let mbql_card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "MBQL Revenue by Country".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "joins": [{
+                            "source-table": "users",
+                            "alias": "u",
+                            "strategy": "inner-join",
+                            "condition": ["=", ["field", "user_id"], ["field", "id", {"join-alias": "u"}]]
+                        }],
+                        "filter": ["=", ["field", "status"], "paid"],
+                        "breakout": [["field", "country", {"join-alias": "u"}]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "country", {"join-alias": "u"}]]]
+                    }
+                }),
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )
+        .expect("mbql card");
+
+    // Card 2: Native SQL with scalar {{tier}} + optional clause
+    let native_var_card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Native Paid Orders by Tier".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "native",
+                    "native": {
+                        "query": "SELECT COUNT(*) AS cnt, SUM(o.revenue) AS rev FROM orders o JOIN users u ON o.user_id = u.id WHERE o.status = 'paid' [[AND u.tier = {{tier}}]]",
+                        "template-tags": {
+                            "tier": {"name": "tier", "type": "text"}
+                        }
+                    }
+                }),
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )
+        .expect("native var card");
+
+    // Card 3: Native SQL with Field Filters ({{order_date}} + {{region_ff}})
+    let native_ff_card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Native Field Filter Detail".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "native",
+                    "native": {
+                        "query": "SELECT u.country, SUM(o.revenue) AS total_rev FROM orders o JOIN users u ON o.user_id = u.id WHERE o.status = 'paid' AND {{order_date}} AND {{region_ff}} GROUP BY u.country ORDER BY u.country",
+                        "template-tags": {
+                            "order_date": {
+                                "name": "order_date",
+                                "type": "dimension",
+                                "dimension": ["field", "created_at", {"table": "o"}]
+                            },
+                            "region_ff": {
+                                "name": "region_ff",
+                                "type": "dimension",
+                                "dimension": ["field", "country", {"table": "u"}]
+                            }
+                        }
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )
+        .expect("native ff card");
+
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Executive Cross-Filter Board".into(),
+                description: Some("Heterogeneous MBQL + Native SQL + Field Filters".into()),
+                collection_id: None,
+                parameters: vec![
+                    json!({"id": "p_date", "slug": "date_range", "name": "Date Range", "type": "date/range"}),
+                    json!({"id": "p_region", "slug": "region", "name": "Region", "type": "category"}),
+                    json!({"id": "p_tier", "slug": "customer_tier", "name": "Customer Tier", "type": "category"}),
+                ],
+            },
+            Some(admin.id),
+        )
+        .expect("dash");
+
+    let dc1 = catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: mbql_card.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![
+                    ParameterMapping {
+                        parameter_id: "p_date".into(),
+                        card_id: Some(mbql_card.id),
+                        target: json!(["dimension", ["field", "created_at"]]),
+                    },
+                    ParameterMapping {
+                        parameter_id: "p_region".into(),
+                        card_id: Some(mbql_card.id),
+                        target: json!(["dimension", ["field", "country", {"join-alias": "u"}]]),
+                    },
+                    ParameterMapping {
+                        parameter_id: "p_tier".into(),
+                        card_id: Some(mbql_card.id),
+                        target: json!(["dimension", ["field", "tier", {"join-alias": "u"}]]),
+                    },
+                ],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc1");
+
+    catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: native_var_card.id,
+                row: 0,
+                col: 6,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![ParameterMapping {
+                    parameter_id: "p_tier".into(),
+                    card_id: Some(native_var_card.id),
+                    target: json!(["variable", ["template-tag", "tier"]]),
+                }],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc2");
+
+    catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: native_ff_card.id,
+                row: 4,
+                col: 0,
+                size_x: 12,
+                size_y: 4,
+                parameter_mappings: vec![
+                    ParameterMapping {
+                        parameter_id: "p_date".into(),
+                        card_id: Some(native_ff_card.id),
+                        target: json!(["dimension", ["template-tag", "order_date"]]),
+                    },
+                    ParameterMapping {
+                        parameter_id: "p_region".into(),
+                        card_id: Some(native_ff_card.id),
+                        target: json!(["dimension", ["template-tag", "region_ff"]]),
+                    },
+                ],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc3");
+
+    // 1. Single multi-card execution mapping date_range + region + customer_tier across all 3 cards
+    let mut pmap = BTreeMap::new();
+    pmap.insert("date_range".into(), json!("2025-01-01~2025-02-15"));
+    pmap.insert("region".into(), json!(["FR", "US"]));
+    pmap.insert("customer_tier".into(), json!("enterprise"));
+
+    let exec = execute_dashboard_with_driver(
+        &catalog,
+        &engine,
+        Some(&admin),
+        dash.id,
+        &[],
+        Some(&pmap),
+        &[],
+        false,
+    )
+    .expect("exec dash");
+    assert_eq!(exec.card_count, 3);
+    assert_eq!(exec.failed_count, 0);
+    // Card 1 (MBQL): Alice (FR, enterprise) orders 101 (200) + 102 (300) in Jan 1..Feb 15 = 500
+    assert_eq!(
+        exec.cards[0].dataset.as_ref().expect("ds0").data.rows,
+        vec![vec![json!("FR"), json!(500.0)]]
+    );
+    // Card 2 (Native scalar {{tier}}): enterprise paid orders = 2 orders, 500.0
+    assert_eq!(
+        exec.cards[1].dataset.as_ref().expect("ds1").data.rows,
+        vec![vec![json!(2), json!(500.0)]]
+    );
+    // Card 3 (Native Field Filters): FR in Jan 1..Feb 15 = 500.0 (US order 103 is 2025-02-20, outside range!)
+    assert_eq!(
+        exec.cards[2].dataset.as_ref().expect("ds2").data.rows,
+        vec![vec![json!("FR"), json!(500.0)]]
+    );
+
+    // 2. Cross-filter click on dc1 selecting region = "US" with exclude_source = true
+    let cf_exec = execute_dashboard_with_driver(
+        &catalog,
+        &engine,
+        Some(&admin),
+        dash.id,
+        &[],
+        None,
+        &[CrossFilterSelection {
+            source_dashcard_id: Some(dc1.id),
+            parameter_id: Some("p_region".into()),
+            slug: Some("region".into()),
+            column: Some("country".into()),
+            value: json!("US"),
+            exclude_source: true,
+        }],
+        false,
+    )
+    .expect("cross-filter exec");
+    // Source card dc1 stays unfiltered (DE, FR, US -> 3 rows), target card dc3 filters to US only (150.0)
+    assert_eq!(cf_exec.cards[0].dataset.as_ref().expect("ds0").row_count, 3);
+    assert_eq!(
+        cf_exec.cards[2].dataset.as_ref().expect("ds2").data.rows,
+        vec![vec![json!("US"), json!(150.0)]]
+    );
+}
+
+#[test]
+fn yaml_catalog_export_import_idempotent_redaction_and_path_confinement() {
+    use metabase_rs_core::{
+        confine_catalog_path, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir,
+        AlertAttachmentFormat,
+    };
+
+    let src = Catalog::in_memory().expect("src catalog");
+    let pg_cfg = PostgresConfig {
+        host: "db.internal.example".into(),
+        port: 5432,
+        dbname: "analytics".into(),
+        user: "bi_reader".into(),
+        password: "TOP_SECRET_PG_PASSWORD_999!".into(),
+        sslmode: Some("require".into()),
+    };
+    let pg_db = src
+        .register_postgres_database("Prod Warehouse", &pg_cfg)
+        .expect("pg db");
+    let _sqlite_db = src
+        .register_sqlite_database("Local Scratch", "/tmp/local.sqlite")
+        .expect("sqlite db");
+
+    let grp = src.create_group("Tenant Analysts").expect("grp");
+    let parent_col = src
+        .create_collection("Executive", Some("Top level"), Some("#112233"), None)
+        .expect("parent col");
+    let child_col = src
+        .create_collection("Finance", Some("Sub"), Some("#445566"), Some(parent_col.id))
+        .expect("child col");
+
+    let model = src
+        .create_card(
+            &CreateCardInput {
+                name: "Paid Orders Model".into(),
+                description: Some("Base model".into()),
+                collection_id: Some(parent_col.id),
+                database_id: Some(pg_db.id),
+                dataset_query: json!({
+                    "database": pg_db.id,
+                    "type": "query",
+                    "query": {"source-table": "orders", "filter": ["=", ["field", "status"], "paid"]}
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            None,
+        )
+        .expect("model");
+
+    let card = src
+        .create_card(
+            &CreateCardInput {
+                name: "Paid Revenue KPI".into(),
+                description: None,
+                collection_id: Some(child_col.id),
+                database_id: Some(pg_db.id),
+                dataset_query: json!({
+                    "database": pg_db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{}", model.id),
+                        "aggregation": [["sum", ["field", "revenue"]]]
+                    }
+                }),
+                display: "scalar".into(),
+                visualization_settings: json!({"currency": "USD"}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+
+    let dash = src
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "CFO Overview".into(),
+                description: Some("GitOps managed".into()),
+                collection_id: Some(child_col.id),
+                parameters: vec![json!({"id": "p_region", "slug": "region", "type": "category"})],
+            },
+            None,
+        )
+        .expect("dash");
+    src.add_card_to_dashboard(
+        dash.id,
+        &AddDashcardInput {
+            card_id: card.id,
+            row: 0,
+            col: 0,
+            size_x: 6,
+            size_y: 4,
+            parameter_mappings: vec![ParameterMapping {
+                parameter_id: "p_region".into(),
+                card_id: Some(card.id),
+                target: json!(["dimension", ["field", "country"]]),
+            }],
+            visualization_settings: json!({}),
+        },
+    )
+    .expect("dc");
+
+    src.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: pg_db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec!["id".into(), "revenue".into()]),
+    })
+    .expect("sandbox");
+
+    src.create_alert(
+        &CreateAlertInput {
+            name: "Daily Revenue Pulse".into(),
+            card_id: card.id,
+            condition: AlertConditionType::Goal,
+            goal_value: Some(1000.0),
+            goal_comparison: GoalComparison::AboveOrEqual,
+            channel_type: AlertChannelType::Webhook,
+            channel_target: "https://hooks.example.com/notify?token=WEBHOOK_SECRET_ABC123".into(),
+            enabled: true,
+            cron_schedule: Some("0 9 * * 1-5".into()),
+            attachment_format: Some(AlertAttachmentFormat::Csv),
+        },
+        None,
+    )
+    .expect("alert");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let export_dir = std::env::temp_dir().join(format!("metabase_rs_yaml_test_{nanos}"));
+    let report = export_catalog_to_yaml_dir(&src, &export_dir).expect("export");
+    assert_eq!(report.databases, 2);
+    assert_eq!(report.collections, 2);
+    assert_eq!(report.models, 1);
+    assert_eq!(report.cards, 1);
+    assert_eq!(report.dashboards, 1);
+    assert_eq!(report.sandboxes, 1);
+    assert_eq!(report.alerts, 1);
+
+    // STRICT SECRET CHECK: NO database password or webhook token anywhere in exported YAML tree!
+    for rel in &report.files_written {
+        let content = std::fs::read_to_string(export_dir.join(rel)).expect("read yaml");
+        assert!(
+            !content.contains("TOP_SECRET_PG_PASSWORD_999!"),
+            "DB password leaked in {rel}"
+        );
+        assert!(
+            !content.contains("WEBHOOK_SECRET_ABC123"),
+            "Webhook secret leaked in {rel}"
+        );
+    }
+
+    // Strict path confinement blocks `../` and absolute paths
+    assert!(matches!(
+        confine_catalog_path(&export_dir, "../etc/passwd"),
+        Err(QueryError::Forbidden(_))
+    ));
+    assert!(matches!(
+        confine_catalog_path(&export_dir, "cards/../../escape.yaml"),
+        Err(QueryError::Forbidden(_))
+    ));
+    assert!(matches!(
+        confine_catalog_path(&export_dir, "/etc/passwd"),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Import into a fresh SQLite catalog with pre-existing dummy rows to force ID remapping!
+    let dst = Catalog::in_memory().expect("dst");
+    let _dummy_db = dst
+        .register_sqlite_database("Dummy Preexisting", ":memory:")
+        .expect("dummy");
+    let _dummy_col = dst
+        .create_collection("Dummy Preexisting Col", None, None, None)
+        .expect("dummy col");
+
+    let imp1 = import_catalog_from_yaml_dir(&dst, &export_dir).expect("import 1");
+    assert_eq!(imp1.collections_created, 2);
+    assert_eq!(imp1.models_created, 1);
+    assert_eq!(imp1.cards_created, 1);
+    assert_eq!(imp1.dashboards_created, 1);
+    assert_eq!(imp1.sandboxes_upserted, 1);
+    assert_eq!(imp1.alerts_created, 1);
+
+    // Verify deterministic ID remapping for nested `card__<new_model_id>` and dashboard cards
+    let imported_models = dst.list_models().expect("models");
+    assert_eq!(imported_models.len(), 1);
+    let imported_cards = dst.list_cards(None).expect("cards");
+    let kpi_card = imported_cards
+        .iter()
+        .find(|c| c.name == "Paid Revenue KPI")
+        .expect("kpi card");
+    assert_eq!(
+        kpi_card.dataset_query["query"]["source-table"],
+        json!(format!("card__{}", imported_models[0].id))
+    );
+    let imported_dash = dst.list_dashboards().expect("dashes");
+    assert_eq!(imported_dash.len(), 1);
+    assert_eq!(imported_dash[0].dashcards.len(), 1);
+    assert_eq!(imported_dash[0].dashcards[0].card_id, kpi_card.id);
+    let imported_alerts = dst.list_alerts().expect("alerts");
+    assert_eq!(imported_alerts.len(), 1);
+    assert_eq!(imported_alerts[0].card_id, kpi_card.id);
+    assert_eq!(
+        imported_alerts[0].cron_schedule.as_deref(),
+        Some("0 9 * * 1-5")
+    );
+    assert_eq!(
+        imported_alerts[0].attachment_format,
+        Some(AlertAttachmentFormat::Csv)
+    );
+
+    // IDEMPOTENT RE-IMPORT: 2nd import MUST produce ZERO duplicates!
+    let imp2 = import_catalog_from_yaml_dir(&dst, &export_dir).expect("import 2");
+    assert_eq!(imp2.collections_created, 0);
+    assert_eq!(imp2.models_created, 0);
+    assert_eq!(imp2.cards_created, 0);
+    assert_eq!(imp2.dashboards_created, 0);
+    assert_eq!(imp2.alerts_created, 0);
+    assert_eq!(dst.list_collections().expect("cols").len(), 3); // 1 dummy + 2 imported
+    assert_eq!(dst.list_cards(None).expect("cards").len(), 2);
+    assert_eq!(dst.list_dashboards().expect("dashes").len(), 1);
+    assert_eq!(dst.list_dashboards().expect("dashes")[0].dashcards.len(), 1);
+    assert_eq!(dst.list_alerts().expect("alerts").len(), 1);
+    assert_eq!(dst.list_table_sandboxes(None).expect("sbs").len(), 1);
+
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn scheduled_pulse_cron_anomaly_attachments_and_ssrf_guard() {
+    use metabase_rs_core::{
+        detect_series_anomaly, evaluate_alert_at, redact_webhook_url, validate_webhook_url,
+        AlertAttachmentFormat, CronSchedule, WebhookSsrfPolicy,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. Deterministic UTC Cron Schedule
+    let sched = CronSchedule::parse("*/15 9-17 * * 1-5").expect("parse cron");
+    // 2025-01-06 09:15:00 UTC (Monday = 1) -> unix 1736154900
+    let mon_0915 = 1_736_154_900i64;
+    assert!(sched.matches_unix(mon_0915));
+    assert!(!sched.matches_unix(mon_0915 + 60)); // 09:16
+    assert!(sched.is_due(mon_0915, None));
+    assert!(!sched.is_due(mon_0915, Some(mon_0915))); // No double-fire in same minute!
+    assert_eq!(sched.next_fire_after(mon_0915), Some(mon_0915 + 900)); // 09:30
+
+    // 2. Statistical Z-score Anomaly Detector
+    let stable = vec![100.0, 102.0, 98.0, 101.0, 99.0, 100.5];
+    let a_ok = detect_series_anomaly(&stable, 2.0).expect("ok");
+    assert!(!a_ok.is_anomaly);
+    let spike = vec![100.0, 102.0, 98.0, 101.0, 99.0, 260.0];
+    let a_spike = detect_series_anomaly(&spike, 2.0).expect("spike");
+    assert!(a_spike.is_anomaly);
+    assert!(a_spike.z_score > 10.0);
+
+    // 3. Strict SSRF Guard blocks loopback, RFC1918, cloud metadata, obfuscated IPs, credentials, CRLF
+    let strict = WebhookSsrfPolicy::strict();
+    for evil in [
+        "http://127.0.0.1:8080/hook",
+        "http://localhost/hook",
+        "http://[::1]:8080/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.5/internal",
+        "http://192.168.1.10/admin",
+        "http://0.0.0.0/hook",
+        "http://2130706433/decimal-loopback",
+        "http://0x7f000001/hex-loopback",
+        "http://[::ffff:169.254.169.254]/mapped-imds",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:6379/_INFO",
+        "http://user:pass@hooks.example.com/hook",
+        "http://hooks.example.com/hook\r\nX-Injected: true",
+    ] {
+        assert!(
+            matches!(
+                validate_webhook_url(evil, &strict),
+                Err(QueryError::Forbidden(_))
+            ),
+            "SSRF guard failed to block {evil}"
+        );
+    }
+    assert!(validate_webhook_url("https://hooks.example.com/metabase-alert", &strict).is_ok());
+
+    // 4. Secret redaction in webhook URLs
+    assert_eq!(
+        redact_webhook_url("http://127.0.0.1:9000/hook?channel=ops&token=SECRET999&api_key=K123"),
+        "http://127.0.0.1:9000/hook?channel=ops&token=[REDACTED]&api_key=[REDACTED]"
+    );
+
+    // 5. Real HTTP mock webhook delivery with CSV + XLSX attachments & secret redaction
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let handle = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            received.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        received
+    });
+
+    let ds = DatasetResponse {
+        data: DatasetData {
+            rows: vec![
+                vec![json!("2025-01-01"), json!(100.0)],
+                vec![json!("2025-01-02"), json!(102.0)],
+                vec![json!("2025-01-03"), json!(98.0)],
+                vec![json!("2025-01-04"), json!(250.0)],
+            ],
+            cols: vec![
+                DatasetColumn {
+                    name: "day".into(),
+                    display_name: "day".into(),
+                    base_type: "type/Date".into(),
+                    effective_type: "type/Date".into(),
+                    source: "native".into(),
+                },
+                DatasetColumn {
+                    name: "revenue".into(),
+                    display_name: "revenue".into(),
+                    base_type: "type/Float".into(),
+                    effective_type: "type/Float".into(),
+                    source: "native".into(),
+                },
+            ],
+            native_form: NativeForm {
+                query: "SELECT day, revenue FROM daily_rev".into(),
+                params: vec![],
+            },
+        },
+        row_count: 4,
+        status: "completed".into(),
+        running_time: 1,
+    };
+
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("A", ":memory:")
+        .expect("db");
+    let card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Daily Revenue Series".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db.id),
+                dataset_query: json!({"type": "query", "query": {"source-table": "daily_rev"}}),
+                display: "line".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+
+    let csv_alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Revenue Anomaly CSV".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Anomaly,
+                goal_value: Some(2.0),
+                goal_comparison: GoalComparison::AboveOrEqual,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: format!("http://127.0.0.1:{port}/hook?token=WEBHOOK_SECRET_999"),
+                enabled: true,
+                cron_schedule: Some("*/15 * * * *".into()),
+                attachment_format: Some(AlertAttachmentFormat::Csv),
+            },
+            None,
+        )
+        .expect("csv alert");
+    let xlsx_alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Revenue Anomaly XLSX".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Anomaly,
+                goal_value: Some(2.0),
+                goal_comparison: GoalComparison::AboveOrEqual,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: format!("http://127.0.0.1:{port}/hook?api_key=KEY_SECRET_888"),
+                enabled: true,
+                cron_schedule: Some("0 * * * *".into()),
+                attachment_format: Some(AlertAttachmentFormat::Xlsx),
+            },
+            None,
+        )
+        .expect("xlsx alert");
+
+    let sink = HttpWebhookSink::default();
+    let r1 = evaluate_alert_at(&csv_alert, &card.name, &ds, &sink, mon_0915).expect("eval csv");
+    let r2 = evaluate_alert_at(&xlsx_alert, &card.name, &ds, &sink, mon_0915).expect("eval xlsx");
+    assert!(r1.triggered && r1.delivered);
+    assert!(r2.triggered && r2.delivered);
+    let att1 = r1
+        .notification
+        .as_ref()
+        .and_then(|n| n.attachment.as_ref())
+        .expect("csv att");
+    assert_eq!(att1.format, AlertAttachmentFormat::Csv);
+    assert!(att1.content.contains("day,revenue\n"));
+    let att2 = r2
+        .notification
+        .as_ref()
+        .and_then(|n| n.attachment.as_ref())
+        .expect("xlsx att");
+    assert_eq!(att2.format, AlertAttachmentFormat::Xlsx);
+    assert_eq!(att2.encoding, "base64");
+    assert!(att2.content.starts_with("UEsDB")); // base64("PK\x03\x04")
+
+    let payloads = handle.join().expect("join");
+    assert_eq!(payloads.len(), 2);
+    // Outbound JSON body MUST redact query tokens!
+    let body1 = payloads[0].split("\r\n\r\n").nth(1).unwrap_or("");
+    let body2 = payloads[1].split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(!body1.contains("WEBHOOK_SECRET_999"));
+    assert!(body1.contains("token=[REDACTED]"));
+    assert!(!body2.contains("KEY_SECRET_888"));
+    assert!(body2.contains("api_key=[REDACTED]"));
+}
+
+proptest! {
+    #[test]
+    fn prop_embed_jwt_roundtrip_tamper_and_locked_param_isolation(
+        res_id in 1i64..100_000,
+        is_dash in any::<bool>(),
+        secret in "[a-zA-Z0-9_-]{8,32}",
+        locked_val in "[a-zA-Z0-9_-]{1,24}",
+        override_val in "[a-zA-Z0-9_-]{1,24}",
+        unlocked_val in "[a-zA-Z0-9_-]{1,24}",
+    ) {
+        use metabase_rs_core::{
+            resolve_embed_params, sign_embed_token, verify_embed_token, EmbedResource,
+            EmbedTokenClaims,
+        };
+        let mut params = BTreeMap::new();
+        params.insert("tenant_id".to_string(), json!(locked_val));
+        let claims = EmbedTokenClaims {
+            resource: if is_dash { EmbedResource::Dashboard(res_id) } else { EmbedResource::Card(res_id) },
+            params: params.clone(),
+            exp: 2_000_000_000,
+            iat: Some(1_900_000_000),
+            user_id: None,
+        };
+        let jwt = sign_embed_token(&claims, &secret).expect("sign");
+        let ok = verify_embed_token(&jwt, &secret, 1_950_000_000).expect("verify");
+        prop_assert_eq!(ok, claims);
+
+        // Wrong secret always rejected
+        let wrong_secret = format!("{secret}X");
+        prop_assert!(matches!(
+            verify_embed_token(&jwt, &wrong_secret, 1_950_000_000),
+            Err(QueryError::Unauthorized(_))
+        ));
+
+        // Expired always rejected
+        prop_assert!(matches!(
+            verify_embed_token(&jwt, &secret, 2_000_000_000),
+            Err(QueryError::Unauthorized(_))
+        ));
+
+        // Attempting to override locked param via query string is ALWAYS rejected
+        let mut evil_qs = BTreeMap::new();
+        evil_qs.insert("tenant_id".to_string(), override_val);
+        prop_assert!(matches!(
+            resolve_embed_params(&params, &evil_qs),
+            Err(QueryError::Forbidden(_))
+        ));
+
+        // Unlocked query param merges cleanly and preserves locked value
+        let mut safe_qs = BTreeMap::new();
+        safe_qs.insert("status".to_string(), unlocked_val);
+        let merged = resolve_embed_params(&params, &safe_qs).expect("merge");
+        prop_assert_eq!(merged.get("tenant_id"), params.get("tenant_id"));
+    }
+
+    #[test]
+    fn prop_yaml_roundtrip_arbitrary_nested_values(
+        name in "[a-zA-Z0-9 _:-]{0,30}",
+        sql in "SELECT [a-z_]{1,10} FROM [a-z_]{1,10} WHERE x = '[a-z0-9 ]{0,15}'",
+        n in -10_000i64..10_000,
+        flag in any::<bool>(),
+        tags in proptest::collection::vec("[a-zA-Z0-9_#: -]{0,16}", 0..5),
+    ) {
+        use metabase_rs_core::{value_to_yaml, yaml_to_value};
+        let doc = json!({
+            "name": name,
+            "sql": sql,
+            "count": n,
+            "enabled": flag,
+            "empty_list": [],
+            "empty_map": {},
+            "null_field": null,
+            "tags": tags,
+            "mbql": ["and", ["=", ["field", "status"], "paid"], [">=", ["field", "amount"], n]],
+        });
+        let yaml = value_to_yaml(&doc);
+        let parsed = yaml_to_value(&yaml).expect("parse yaml");
+        prop_assert_eq!(parsed, doc);
+    }
+
+    #[test]
+    fn prop_yaml_path_confinement_always_blocks_parent_traversal(
+        seg in "[a-zA-Z0-9_-]{1,12}",
+    ) {
+        use metabase_rs_core::confine_catalog_path;
+        let root = std::env::temp_dir();
+        let traversal = format!("../{seg}.yaml");
+        prop_assert!(matches!(
+            confine_catalog_path(&root, &traversal),
+            Err(QueryError::Forbidden(_))
+        ));
+        let nested_trav = format!("cards/../../{seg}.yaml");
+        prop_assert!(matches!(
+            confine_catalog_path(&root, &nested_trav),
+            Err(QueryError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn prop_cron_and_ssrf_validators_never_panic(
+        raw in ".{0,64}",
+        oct3 in 0u8..=255,
+        oct4 in 0u8..=255,
+    ) {
+        use metabase_rs_core::{validate_webhook_url, CronSchedule, WebhookSsrfPolicy};
+        let _ = CronSchedule::parse(&raw);
+        let _ = validate_webhook_url(&raw, &WebhookSsrfPolicy::strict());
+        let imds = format!("http://169.254.{oct3}.{oct4}/meta");
+        prop_assert!(matches!(
+            validate_webhook_url(&imds, &WebhookSsrfPolicy::strict()),
+            Err(QueryError::Forbidden(_))
+        ));
+        let rfc1918 = format!("http://10.0.{oct3}.{oct4}/internal");
+        prop_assert!(matches!(
+            validate_webhook_url(&rfc1918, &WebhookSsrfPolicy::strict()),
+            Err(QueryError::Forbidden(_))
+        ));
+    }
 }

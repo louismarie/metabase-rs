@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod pass6_eval;
 mod pg_oracle;
 
 use clap::{Parser, Subcommand};
@@ -1312,6 +1313,8 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 channel_type: AlertChannelType::Webhook,
                 channel_target: "mock://ops-webhook".into(),
                 enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
             },
             Some(admin.id),
         )?;
@@ -1325,6 +1328,8 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 channel_type: AlertChannelType::Email,
                 channel_target: "oncall@example.com".into(),
                 enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
             },
             Some(admin.id),
         )?;
@@ -1373,6 +1378,8 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 channel_type: AlertChannelType::Webhook,
                 channel_target: "mock://rev-hook".into(),
                 enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
             },
             Some(admin.id),
         )?;
@@ -1386,6 +1393,8 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 channel_type: AlertChannelType::Email,
                 channel_target: "cfo@example.com".into(),
                 enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
             },
             Some(admin.id),
         )?;
@@ -1720,6 +1729,8 @@ fn eval_e2e_bi_pipeline_fixture(
             channel_type: AlertChannelType::Webhook,
             channel_target: "mock://bi-hook".into(),
             enabled: true,
+            cron_schedule: None,
+            attachment_format: None,
         },
         Some(admin.id),
     )?;
@@ -2431,7 +2442,13 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "prometheus_metrics" => eval_prometheus_metrics_fixture(fixture),
         "having_sandbox_defense" => eval_having_sandbox_defense_fixture(fixture),
         "e2e_pass5_pipeline" => eval_e2e_pass5_pipeline_fixture(fixture),
-        other => Err(format!("unknown fixture kind: {other}").into()),
+        other => {
+            if let Some(res) = pass6_eval::eval_pass6_kind(other, fixture) {
+                res
+            } else {
+                Err(format!("unknown fixture kind: {other}").into())
+            }
+        }
     }
 }
 

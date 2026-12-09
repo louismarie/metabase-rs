@@ -529,6 +529,22 @@ fn render_field_filter(
             }
         }
         Value::Object(map) => {
+            if map.contains_key("start")
+                || map.contains_key("end")
+                || map.contains_key("from")
+                || map.contains_key("to")
+            {
+                let start = map.get("start").or_else(|| map.get("from"));
+                let end = map.get("end").or_else(|| map.get("to"));
+                return render_field_filter_range(
+                    &col_sql,
+                    start,
+                    end,
+                    dialect,
+                    param_offset,
+                    params,
+                );
+            }
             let op = map
                 .get("operator")
                 .and_then(Value::as_str)
@@ -596,12 +612,84 @@ fn render_field_filter(
                 ))),
             }
         }
+        Value::String(s) => {
+            // Support Metabase date-range shorthand: "YYYY-MM-DD~YYYY-MM-DD", "YYYY-MM-DD~", "~YYYY-MM-DD".
+            if let Some((start_raw, end_raw)) = parse_tilde_date_range(s) {
+                let start_v = start_raw.map(|v| Value::String(v.to_string()));
+                let end_v = end_raw.map(|v| Value::String(v.to_string()));
+                return render_field_filter_range(
+                    &col_sql,
+                    start_v.as_ref(),
+                    end_v.as_ref(),
+                    dialect,
+                    param_offset,
+                    params,
+                );
+            }
+            params.push(SqlValue::Text(s.clone()));
+            let ph = dialect.placeholder(param_offset + params.len());
+            Ok(format!("{col_sql} = {ph}"))
+        }
         scalar => {
             let sv = SqlValue::from_json(scalar)?;
             params.push(sv);
             let ph = dialect.placeholder(param_offset + params.len());
             Ok(format!("{col_sql} = {ph}"))
         }
+    }
+}
+
+fn parse_tilde_date_range(s: &str) -> Option<(Option<&str>, Option<&str>)> {
+    let (lhs, rhs) = s.split_once('~')?;
+    let start = lhs.trim();
+    let end = rhs.trim();
+    let start_opt = if start.is_empty() {
+        None
+    } else if is_valid_iso_date_or_datetime(start) {
+        Some(start)
+    } else {
+        return None;
+    };
+    let end_opt = if end.is_empty() {
+        None
+    } else if is_valid_iso_date_or_datetime(end) {
+        Some(end)
+    } else {
+        return None;
+    };
+    if start_opt.is_none() && end_opt.is_none() {
+        return None;
+    }
+    Some((start_opt, end_opt))
+}
+
+fn render_field_filter_range(
+    col_sql: &str,
+    start: Option<&Value>,
+    end: Option<&Value>,
+    dialect: Dialect,
+    param_offset: usize,
+    params: &mut Vec<SqlValue>,
+) -> Result<String, QueryError> {
+    match (start.filter(|v| !v.is_null()), end.filter(|v| !v.is_null())) {
+        (Some(lo), Some(hi)) => {
+            params.push(SqlValue::from_json(lo)?);
+            let p1 = dialect.placeholder(param_offset + params.len());
+            params.push(SqlValue::from_json(hi)?);
+            let p2 = dialect.placeholder(param_offset + params.len());
+            Ok(format!("{col_sql} BETWEEN {p1} AND {p2}"))
+        }
+        (Some(lo), None) => {
+            params.push(SqlValue::from_json(lo)?);
+            let p1 = dialect.placeholder(param_offset + params.len());
+            Ok(format!("{col_sql} >= {p1}"))
+        }
+        (None, Some(hi)) => {
+            params.push(SqlValue::from_json(hi)?);
+            let p1 = dialect.placeholder(param_offset + params.len());
+            Ok(format!("{col_sql} <= {p1}"))
+        }
+        (None, None) => Ok("1 = 1".to_string()),
     }
 }
 

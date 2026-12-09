@@ -1,0 +1,16 @@
+{
+  "kind": "dashboard_filter_date_range",
+  "date_range": "2025-01-01~2025-02-15",
+  "expected_mbql_rows": [
+    [
+      "FR",
+      500.0
+    ]
+  ],
+  "expected_native_ff_rows": [
+    [
+      "FR",
+      500.0
+    ]
+  ]
+}

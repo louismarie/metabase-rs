@@ -2117,3 +2117,622 @@ fn live_server_pass5_pivot_csv_upload_xray_audit_and_prometheus_metrics() {
     assert!(!prom.contains("Pass5-SuperSecret!"));
     assert!(!prom.contains(&admin_tok));
 }
+
+#[test]
+fn live_server_pass6_embed_jwt_dashboard_execute_yaml_cli_and_scheduled_alerts() {
+    use metabase_rs_core::base64url_encode;
+    use std::net::TcpListener;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_path = std::env::temp_dir().join(format!("metabase_rs_p6_db_{nanos}.sqlite"));
+    let meta_path = std::env::temp_dir().join(format!("metabase_rs_p6_meta_{nanos}.sqlite"));
+    let fresh_meta_path =
+        std::env::temp_dir().join(format!("metabase_rs_p6_fresh_meta_{nanos}.sqlite"));
+    let export_dir = std::env::temp_dir().join(format!("metabase_rs_p6_yaml_{nanos}"));
+
+    // Seed multi-tenant analytics SQLite DB
+    let engine = SqliteEngine::open(&db_path).expect("open db");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                country TEXT NOT NULL,
+                tier TEXT NOT NULL
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                status TEXT NOT NULL,
+                revenue REAL NOT NULL,
+                secret_margin REAL NOT NULL,
+                order_date TEXT NOT NULL
+            );
+            INSERT INTO customers VALUES
+                (1, 'acme', 'FR', 'enterprise'),
+                (2, 'acme', 'US', 'pro'),
+                (3, 'globex', 'DE', 'enterprise');
+            INSERT INTO orders VALUES
+                (101, 'acme', 1, 'paid', 400.0, 99.0, '2025-01-15'),
+                (102, 'acme', 1, 'paid', 250.0, 50.0, '2025-02-10'),
+                (103, 'acme', 2, 'paid', 300.0, 75.0, '2025-02-20'),
+                (104, 'acme', 2, 'refunded', 100.0, 20.0, '2025-02-25'),
+                (105, 'globex', 3, 'paid', 900.0, 300.0, '2025-03-05');
+            "#,
+        )
+        .expect("seed");
+    drop(engine);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let embed_secret = "pass6-hs256-embedding-secret-key-98765";
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@pass6.local",
+            "--admin-password",
+            "Pass6AdminSecret!",
+            "--embedding-secret",
+            embed_secret,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("banner");
+    let port: u16 = ready_line
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("port")
+        .parse()
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone(), fresh_meta_path.clone()],
+    };
+
+    // Login as admin
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@pass6.local", "password": "Pass6AdminSecret!"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Create sandboxed Acme user + group (row + field sandbox hiding secret_margin)
+    let grp_resp = http_call(
+        port,
+        "POST",
+        "/api/permissions/group",
+        Some(&admin_tok),
+        Some(&json!({"name": "Embed Acme Tenants"})),
+    );
+    assert_eq!(grp_resp.status, 200);
+    let grp_id = serde_json::from_slice::<Value>(&grp_resp.body).expect("g")["id"]
+        .as_i64()
+        .expect("gid");
+
+    let user_resp = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(&json!({
+            "email": "acme@pass6.local",
+            "first_name": "Acme",
+            "last_name": "Embed",
+            "password": "AcmeUserPass!",
+            "is_superuser": false,
+            "group_ids": [grp_id]
+        })),
+    );
+    assert_eq!(user_resp.status, 200);
+    let acme_uid = serde_json::from_slice::<Value>(&user_resp.body).expect("u")["id"]
+        .as_i64()
+        .expect("uid");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{acme_uid}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "acme"})),
+        )
+        .status,
+        200
+    );
+    for tbl in ["orders", "customers", "__native__"] {
+        assert_eq!(
+            http_call(
+                port,
+                "PUT",
+                "/api/permissions/table",
+                Some(&admin_tok),
+                Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": tbl, "access": "read"})),
+            )
+            .status,
+            200
+        );
+    }
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id",
+                "allowed_fields": ["id", "tenant_id", "customer_id", "status", "revenue", "order_date"]
+            })),
+        )
+        .status,
+        200
+    );
+
+    // Create heterogeneous cards: MBQL + Native SQL Field Filter + Standalone Secret Card
+    let mbql_card = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Revenue by Tenant MBQL",
+                "database_id": 1,
+                "display": "bar",
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "breakout": [["field", "tenant_id"]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "tenant_id"]]]
+                    }
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("c1");
+    let c1_id = mbql_card["id"].as_i64().expect("c1 id");
+
+    let native_ff_card = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Native Field Filter Orders",
+                "database_id": 1,
+                "display": "table",
+                "dataset_query": {
+                    "database": 1,
+                    "type": "native",
+                    "native": {
+                        "query": "SELECT tenant_id, status, SUM(revenue) AS rev FROM orders WHERE {{tenant_ff}} AND {{date_ff}} [[AND status = {{status}}]] GROUP BY tenant_id, status ORDER BY status",
+                        "template-tags": {
+                            "tenant_ff": {"name": "tenant_ff", "type": "dimension", "dimension": ["field", "tenant_id"]},
+                            "date_ff": {"name": "date_ff", "type": "dimension", "dimension": ["field", "order_date"]},
+                            "status": {"name": "status", "type": "text"}
+                        }
+                    }
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("c2");
+    let c2_id = native_ff_card["id"].as_i64().expect("c2 id");
+
+    let other_card = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Unattached Secret Margin Card",
+                "database_id": 1,
+                "display": "table",
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {"source-table": "orders", "fields": [["field", "id"], ["field", "secret_margin"]]}
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("c3");
+    let c3_id = other_card["id"].as_i64().expect("c3 id");
+
+    // Create Dashboard with multi-card filter wiring
+    let dash = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/dashboard",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Pass 6 Multi-Tenant Exec Board",
+                "parameters": [
+                    {"id": "p_tenant", "slug": "tenant_id", "type": "category"},
+                    {"id": "p_date", "slug": "date_range", "type": "date/range"},
+                    {"id": "p_status", "slug": "status", "type": "category"}
+                ]
+            })),
+        )
+        .body,
+    )
+    .expect("dash");
+    let dash_id = dash["id"].as_i64().expect("dash id");
+
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/dashboard/{dash_id}/cards"),
+            Some(&admin_tok),
+            Some(&json!({
+                "card_id": c1_id,
+                "row": 0, "col": 0, "size_x": 6, "size_y": 4,
+                "parameter_mappings": [
+                    {"parameter_id": "p_tenant", "target": ["dimension", ["field", "tenant_id"]]},
+                    {"parameter_id": "p_date", "target": ["dimension", ["field", "order_date"]]},
+                    {"parameter_id": "p_status", "target": ["dimension", ["field", "status"]]}
+                ]
+            })),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/dashboard/{dash_id}/cards"),
+            Some(&admin_tok),
+            Some(&json!({
+                "card_id": c2_id,
+                "row": 0, "col": 6, "size_x": 6, "size_y": 4,
+                "parameter_mappings": [
+                    {"parameter_id": "p_tenant", "target": ["dimension", ["template-tag", "tenant_ff"]]},
+                    {"parameter_id": "p_date", "target": ["dimension", ["template-tag", "date_ff"]]},
+                    {"parameter_id": "p_status", "target": ["variable", ["template-tag", "status"]]}
+                ]
+            })),
+        )
+        .status,
+        200
+    );
+
+    // 1. POST /api/dashboard/:id/execute — single call filtering BOTH MBQL + Native Field Filter cards!
+    let exec_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/execute"),
+        Some(&admin_tok),
+        Some(&json!({
+            "params": {
+                "tenant_id": "acme",
+                "date_range": "2025-01-01~2025-02-15",
+                "status": "paid"
+            }
+        })),
+    );
+    assert_eq!(exec_resp.status, 200);
+    let exec_json: Value = serde_json::from_slice(&exec_resp.body).expect("exec json");
+    assert_eq!(exec_json["card_count"], 2);
+    assert_eq!(exec_json["failed_count"], 0);
+    assert_eq!(
+        exec_json["cards"][0]["dataset"]["data"]["rows"],
+        json!([["acme", 650.0]])
+    );
+    assert_eq!(
+        exec_json["cards"][1]["dataset"]["data"]["rows"],
+        json!([["acme", "paid", 650.0]])
+    );
+
+    // 2. Signed HS256 JWT Static Embedding (`POST /api/embed/sign` + `GET /api/embed/dashboard/:jwt` + `/card/:jwt`)
+    let sign_dash = http_call(
+        port,
+        "POST",
+        "/api/embed/sign",
+        Some(&admin_tok),
+        Some(&json!({
+            "resource": {"dashboard": dash_id},
+            "params": {"tenant_id": "acme"},
+            "exp_secs": 600,
+            "user_id": acme_uid
+        })),
+    );
+    assert_eq!(sign_dash.status, 200);
+    let dash_jwt = serde_json::from_slice::<Value>(&sign_dash.body).expect("sign")["token"]
+        .as_str()
+        .expect("jwt")
+        .to_string();
+
+    // Public embed dashboard execution (NO session cookie!) with unlocked `?status=paid`
+    let emb_ok = http_call(
+        port,
+        "GET",
+        &format!("/api/embed/dashboard/{dash_jwt}?status=paid"),
+        None,
+        None,
+    );
+    assert_eq!(emb_ok.status, 200);
+    let emb_json: Value = serde_json::from_slice(&emb_ok.body).expect("emb json");
+    assert_eq!(emb_json["sandboxed"], true);
+    assert_eq!(
+        emb_json["cards"][0]["dataset"]["data"]["rows"],
+        json!([["acme", 950.0]])
+    );
+    assert_eq!(
+        emb_json["cards"][1]["dataset"]["data"]["rows"],
+        json!([["acme", "paid", 950.0]])
+    );
+
+    // CRITICAL SECURITY INVARIANT: attempting to override locked `tenant_id` via query string -> 403!
+    let emb_override = http_call(
+        port,
+        "GET",
+        &format!("/api/embed/dashboard/{dash_jwt}?tenant_id=globex"),
+        None,
+        None,
+    );
+    assert_eq!(emb_override.status, 403);
+
+    // Mismatched resource: dashboard JWT sent to `/api/embed/card/:jwt` -> 403!
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/embed/card/{dash_jwt}"),
+            None,
+            None
+        )
+        .status,
+        403
+    );
+    // Unattached card ID requested under embedded dashboard -> 403!
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/embed/dashboard/{dash_jwt}/card/{c3_id}"),
+            None,
+            None,
+        )
+        .status,
+        403
+    );
+
+    // `alg: none` JWT attack -> 401!
+    let jwt_parts: Vec<&str> = dash_jwt.split('.').collect();
+    let alg_none = format!(
+        "{}.{}.{}",
+        base64url_encode(br#"{"alg":"none","typ":"JWT"}"#),
+        jwt_parts[1],
+        jwt_parts[2]
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/embed/dashboard/{alg_none}"),
+            None,
+            None,
+        )
+        .status,
+        401
+    );
+
+    // Expired JWT -> 401!
+    let sign_expired = http_call(
+        port,
+        "POST",
+        "/api/embed/sign",
+        Some(&admin_tok),
+        Some(&json!({
+            "resource": {"dashboard": dash_id},
+            "params": {"tenant_id": "acme"},
+            "exp": 1_000_000_000
+        })),
+    );
+    let exp_jwt = serde_json::from_slice::<Value>(&sign_expired.body).expect("exp")["token"]
+        .as_str()
+        .expect("jwt")
+        .to_string();
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/embed/dashboard/{exp_jwt}"),
+            None,
+            None,
+        )
+        .status,
+        401
+    );
+
+    // Embedded card with sandboxed `user_id` trying to read restricted `secret_margin` -> 403!
+    let sign_secret_card = http_call(
+        port,
+        "POST",
+        "/api/embed/sign",
+        Some(&admin_tok),
+        Some(&json!({
+            "resource": {"card": c3_id},
+            "params": {"tenant_id": "acme"},
+            "exp_secs": 600,
+            "user_id": acme_uid
+        })),
+    );
+    let secret_card_jwt = serde_json::from_slice::<Value>(&sign_secret_card.body).expect("sc")
+        ["token"]
+        .as_str()
+        .expect("jwt")
+        .to_string();
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/embed/card/{secret_card_jwt}"),
+            None,
+            None,
+        )
+        .status,
+        403
+    );
+
+    // Verify Prometheus `/metrics` normalized `/api/embed/dashboard/:jwt` and NEVER leaked raw JWT!
+    let prom_body =
+        String::from_utf8(http_call(port, "GET", "/metrics", None, None).body).expect("prom");
+    assert!(prom_body.contains("route=\"/api/embed/dashboard/:jwt\""));
+    assert!(!prom_body.contains(&dash_jwt));
+    assert!(!prom_body.contains(embed_secret));
+
+    // 3. Scheduled Cron Pulse/Alert with CSV Attachment delivered to live HTTP webhook mock sink
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").expect("bind webhook");
+    let webhook_port = webhook_listener.local_addr().expect("addr").port();
+    let webhook_thread = std::thread::spawn(move || {
+        let (mut s, _) = webhook_listener.accept().expect("accept");
+        let mut buf = [0u8; 8192];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+
+    let alert_resp = http_call(
+        port,
+        "POST",
+        "/api/alert",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Scheduled Revenue CSV Pulse",
+            "card_id": c1_id,
+            "condition": "rows",
+            "channel_type": "webhook",
+            "channel_target": format!("http://127.0.0.1:{webhook_port}/pulse?token=LIVE_HOOK_SECRET_777"),
+            "cron_schedule": "0 9 * * 1-5",
+            "attachment_format": "csv",
+            "enabled": true
+        })),
+    );
+    assert_eq!(alert_resp.status, 200);
+
+    // Trigger at Monday 2025-01-06 09:00:00 UTC (unix 1736154000)
+    let due_resp = http_call(
+        port,
+        "POST",
+        "/api/alert/evaluate-due",
+        Some(&admin_tok),
+        Some(&json!({"now_unix": 1_736_154_000})),
+    );
+    assert_eq!(due_resp.status, 200);
+    let due_json: Value = serde_json::from_slice(&due_resp.body).expect("due");
+    assert_eq!(due_json["runs"][0]["due"], true);
+    assert_eq!(due_json["runs"][0]["result"]["triggered"], true);
+    let webhook_received = webhook_thread.join().expect("webhook join");
+    let webhook_body = webhook_received.split("\r\n\r\n").nth(1).unwrap_or("");
+    assert!(!webhook_body.contains("LIVE_HOOK_SECRET_777"));
+    assert!(webhook_body.contains("token=[REDACTED]"));
+    assert!(webhook_body.contains("scheduled_revenue_csv_pulse.csv"));
+
+    // 4. Real CLI `export-catalog` & `import-catalog` (idempotent 2x import + zero secret leaks!)
+    let exp_out = Command::new(bin)
+        .args([
+            "export-catalog",
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--out",
+            export_dir.to_str().expect("out"),
+        ])
+        .output()
+        .expect("run export-catalog");
+    assert!(
+        exp_out.status.success(),
+        "export-catalog failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_report: Value = serde_json::from_slice(&exp_out.stdout).expect("exp report");
+    assert_eq!(exp_report["cards"], 3);
+    assert_eq!(exp_report["dashboards"], 1);
+    assert_eq!(exp_report["sandboxes"], 1);
+    assert_eq!(exp_report["alerts"], 1);
+
+    // Ensure no secret leaked into exported YAML files
+    for rel in exp_report["files_written"].as_array().expect("files") {
+        let content =
+            std::fs::read_to_string(export_dir.join(rel.as_str().expect("s"))).expect("read");
+        assert!(!content.contains("Pass6AdminSecret!"));
+        assert!(!content.contains(embed_secret));
+        assert!(!content.contains("LIVE_HOOK_SECRET_777"));
+    }
+
+    // Import into a brand-new SQLite catalog twice -> 2nd import must create ZERO duplicates!
+    let imp1 = Command::new(bin)
+        .args([
+            "import-catalog",
+            "--meta-db",
+            fresh_meta_path.to_str().expect("fresh"),
+            "--in",
+            export_dir.to_str().expect("in"),
+        ])
+        .output()
+        .expect("import 1");
+    assert!(imp1.status.success());
+    let imp1_json: Value = serde_json::from_slice(&imp1.stdout).expect("imp1");
+    assert_eq!(imp1_json["cards_created"], 3);
+    assert_eq!(imp1_json["dashboards_created"], 1);
+    assert_eq!(imp1_json["alerts_created"], 1);
+
+    let imp2 = Command::new(bin)
+        .args([
+            "import-catalog",
+            "--meta-db",
+            fresh_meta_path.to_str().expect("fresh"),
+            "--in",
+            export_dir.to_str().expect("in"),
+        ])
+        .output()
+        .expect("import 2");
+    assert!(imp2.status.success());
+    let imp2_json: Value = serde_json::from_slice(&imp2.stdout).expect("imp2");
+    assert_eq!(imp2_json["cards_created"], 0);
+    assert_eq!(imp2_json["dashboards_created"], 0);
+    assert_eq!(imp2_json["alerts_created"], 0);
+
+    let _ = std::fs::remove_dir_all(&export_dir);
+}

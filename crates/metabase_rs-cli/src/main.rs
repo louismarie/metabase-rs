@@ -5,8 +5,9 @@ mod ui;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
-    compile_dataset_request, dataset_to_csv, dataset_to_json, dataset_to_xlsx, Dialect,
-    PostgresDriver, QueryDriver, SqliteEngine,
+    compile_dataset_request, dataset_to_csv, dataset_to_json, dataset_to_xlsx,
+    export_catalog_to_yaml_dir, import_catalog_from_yaml_dir, Catalog, Dialect, PostgresDriver,
+    QueryDriver, SqliteEngine,
 };
 use serde_json::Value;
 use server::ServerConfig;
@@ -116,6 +117,27 @@ enum Command {
         /// Disable authentication requirement on /api/* endpoints (for local open sandboxes)
         #[arg(long)]
         no_auth: bool,
+        /// HS256 signing secret for static JWT embedding (or METABASE_RS_EMBEDDING_SECRET env var)
+        #[arg(long)]
+        embedding_secret: Option<String>,
+    },
+    /// Export collections, models, cards, dashboards, sandboxes & alerts to a secret-free GitOps YAML tree
+    ExportCatalog {
+        /// Path to internal metadata catalog SQLite DB
+        #[arg(long)]
+        meta_db: PathBuf,
+        /// Destination directory for deterministic YAML export
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a GitOps YAML catalog directory tree into a metadata SQLite DB (idempotent & path-confined)
+    ImportCatalog {
+        /// Path to target metadata catalog SQLite DB (created if missing)
+        #[arg(long)]
+        meta_db: PathBuf,
+        /// Source YAML catalog directory
+        #[arg(long = "in")]
+        input: PathBuf,
     },
 }
 
@@ -185,6 +207,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             admin_password,
             cache_ttl,
             no_auth,
+            embedding_secret,
         }) => {
             if db.is_none() && pg_url.is_none() {
                 return Err(
@@ -192,6 +215,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
+            let resolved_embed_secret = embedding_secret
+                .or_else(|| std::env::var("METABASE_RS_EMBEDDING_SECRET").ok())
+                .filter(|s| !s.trim().is_empty());
             let config = ServerConfig {
                 db_path: db,
                 pg_url,
@@ -203,12 +229,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cache_ttl_secs: cache_ttl,
                 cache_max_entries: 512,
                 require_auth: !no_auth,
+                embedding_secret_key: resolved_embed_secret,
             };
             server::serve(&config)?;
         }
+        Some(Command::ExportCatalog { meta_db, out }) => {
+            let catalog = Catalog::open(&meta_db)?;
+            let report = export_catalog_to_yaml_dir(&catalog, &out)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::ImportCatalog { meta_db, input }) => {
+            let catalog = Catalog::open(&meta_db)?;
+            let report = import_catalog_from_yaml_dir(&catalog, &input)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         None => {
             println!(
-                "metabase-rs v{} — use `compile`, `query`, or `serve` (run `--help` for usage).",
+                "metabase-rs v{} — use `compile`, `query`, `serve`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
         }
