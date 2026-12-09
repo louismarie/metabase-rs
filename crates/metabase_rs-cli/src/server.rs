@@ -1,11 +1,13 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, dataset_to_csv, dataset_to_json, dataset_to_xlsx,
-    evaluate_alert, notification_audit_summary, AddDashcardInput, AlertChannelType, Catalog,
-    CreateAlertInput, CreateCardInput, CreateDashboardInput, DatabaseRecord, DatasetResponse,
-    Dialect, HttpWebhookSink, NotificationSink, PermissionLevel, PostgresConfig, PostgresDriver,
-    PreparedQuery, QueryCache, QueryError, RecordingSink, SqliteEngine, TableSandboxPolicy,
-    UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
+    apply_parameters_to_dataset_query, build_drill_through_query, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, evaluate_alert, hash_session_token, notification_audit_summary,
+    validate_json_nesting_depth, AddDashcardInput, AlertChannelType, Catalog, CreateAlertInput,
+    CreateCardInput, CreateDashboardInput, DatabaseRecord, DatasetResponse, Dialect,
+    DrillThroughAction, HttpWebhookSink, NotificationSink, PermissionLevel, PostgresConfig,
+    PostgresDriver, PreparedQuery, QueryCache, QueryError, RecordingSink, SqliteEngine,
+    TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
+    MAX_JSON_NESTING_DEPTH,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -15,9 +17,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -342,6 +347,19 @@ pub fn serve_listener(
     Ok(())
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Result<String, ()>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take(u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX));
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n > max_bytes {
+        return Ok(Err(()));
+    }
+    Ok(Ok(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 pub fn handle_connection(
     mut stream: TcpStream,
     state: &ServerState,
@@ -350,9 +368,19 @@ pub fn handle_connection(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    let bytes_read = reader.read_line(&mut request_line)?;
-    if bytes_read == 0 {
+    let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? {
+        Ok(line) => line,
+        Err(()) => {
+            let resp = HttpResponse::json(
+                414,
+                "URI Too Long",
+                &json!({"status": "failed", "error": "request line exceeds maximum length"}),
+            );
+            write_response(&mut stream, &resp)?;
+            return Ok(());
+        }
+    };
+    if request_line.is_empty() {
         return Ok(());
     }
 
@@ -362,34 +390,70 @@ pub fn handle_connection(
     let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut headers = BTreeMap::new();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+            Ok(l) => l,
+            Err(()) => {
+                let resp = HttpResponse::json(
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({"status": "failed", "error": "HTTP header line exceeds maximum length"}),
+                );
+                write_response(&mut stream, &resp)?;
+                return Ok(());
+            }
+        };
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            let resp = HttpResponse::json(
+                431,
+                "Request Header Fields Too Large",
+                &json!({"status": "failed", "error": "too many HTTP headers"}),
+            );
+            write_response(&mut stream, &resp)?;
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                if let Ok(len) = val.parse::<usize>() {
-                    content_length = len;
+                match val.parse::<usize>() {
+                    Ok(len) => {
+                        if let Some(prev) = content_length {
+                            if prev != len {
+                                let resp = bad_request("conflicting Content-Length headers");
+                                write_response(&mut stream, &resp)?;
+                                return Ok(());
+                            }
+                        }
+                        content_length = Some(len);
+                    }
+                    Err(_) => {
+                        let resp = bad_request("invalid Content-Length header");
+                        write_response(&mut stream, &resp)?;
+                        return Ok(());
+                    }
                 }
             }
             headers.insert(key, val);
         }
     }
 
-    let response = if content_length > MAX_BODY_BYTES {
+    let body_len = content_length.unwrap_or(0);
+    let response = if body_len > MAX_BODY_BYTES {
         HttpResponse::json(
             413,
             "Payload Too Large",
             &json!({"status": "failed", "error": "request body exceeds maximum size"}),
         )
     } else {
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 {
             reader.read_exact(&mut body)?;
         }
         let req = HttpRequest {
@@ -468,7 +532,9 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
 
         // RBAC permissions & sandboxing (admin)
-        ("GET", ["api", "permissions", "group"]) => handle_list_groups(state),
+        ("GET", ["api", "permissions", "group"]) => {
+            handle_list_groups(current_user.as_ref(), state)
+        }
         ("POST", ["api", "permissions", "group"]) => {
             handle_create_group(current_user.as_ref(), &req.body, state)
         }
@@ -478,6 +544,9 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("PUT" | "POST", ["api", "permissions", "table"]) => {
             handle_set_table_permission(current_user.as_ref(), &req.body, state)
         }
+        ("PUT" | "POST", ["api", "permissions", "collection"]) => {
+            handle_set_collection_permission(current_user.as_ref(), &req.body, state)
+        }
         ("GET", ["api", "permissions", "sandbox"]) => {
             handle_list_sandboxes(current_user.as_ref(), state)
         }
@@ -486,8 +555,13 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
 
         // Collections
-        ("GET", ["api", "collection"]) => handle_list_collections(state),
-        ("POST", ["api", "collection"]) => handle_create_collection(&req.body, state),
+        ("GET", ["api", "collection"]) => handle_list_collections(current_user.as_ref(), state),
+        ("GET", ["api", "collection", id_str]) => {
+            handle_get_collection(id_str, current_user.as_ref(), state)
+        }
+        ("POST", ["api", "collection"]) => {
+            handle_create_collection(current_user.as_ref(), &req.body, state)
+        }
 
         // Databases & schema introspection (SQLite + PostgreSQL)
         ("GET", ["api", "database"]) => handle_list_databases(state),
@@ -499,15 +573,17 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("GET", ["api", "database", id_str, "metadata"]) => handle_database_metadata(id_str, state),
         ("POST", ["api", "database", id_str, "sync_schema"]) => {
-            handle_sync_database_schema(id_str, state)
+            handle_sync_database_schema(id_str, current_user.as_ref(), state)
         }
 
         // Cards (Saved Questions) & Models
-        ("GET", ["api", "card"]) => handle_list_cards(state),
-        ("GET", ["api", "model"]) => handle_list_models(state),
+        ("GET", ["api", "card"]) => handle_list_cards(current_user.as_ref(), state),
+        ("GET", ["api", "model"]) => handle_list_models(current_user.as_ref(), state),
         ("POST", ["api", "card"]) => handle_create_card(current_user.as_ref(), &req.body, state),
-        ("GET", ["api", "card", id_str]) => handle_get_card(id_str, state),
-        ("DELETE", ["api", "card", id_str]) => handle_delete_card(id_str, state),
+        ("GET", ["api", "card", id_str]) => handle_get_card(id_str, current_user.as_ref(), state),
+        ("DELETE", ["api", "card", id_str]) => {
+            handle_delete_card(id_str, current_user.as_ref(), state)
+        }
         ("POST", ["api", "card", id_str, "query"]) => handle_card_query(
             id_str,
             current_user.as_ref(),
@@ -550,22 +626,27 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", ["api", "audit"]) => handle_list_audit_logs(current_user.as_ref(), state),
 
         // Dashboards
-        ("GET", ["api", "dashboard"]) => handle_list_dashboards(state),
+        ("GET", ["api", "dashboard"]) => handle_list_dashboards(current_user.as_ref(), state),
         ("POST", ["api", "dashboard"]) => {
             handle_create_dashboard(current_user.as_ref(), &req.body, state)
         }
-        ("GET", ["api", "dashboard", id_str]) => handle_get_dashboard(id_str, state),
+        ("GET", ["api", "dashboard", id_str]) => {
+            handle_get_dashboard(id_str, current_user.as_ref(), state)
+        }
         ("POST", ["api", "dashboard", id_str, "cards"]) => {
-            handle_add_dashboard_card(id_str, &req.body, state)
+            handle_add_dashboard_card(id_str, current_user.as_ref(), &req.body, state)
         }
 
-        // Dataset query & exports
+        // Dataset query, interactive drill-through & exports
         ("POST", ["api", "dataset"]) => execute_http_dataset(
             current_user.as_ref(),
             &req.body,
             state,
             DatasetExport::Contract,
         ),
+        ("POST", ["api", "dataset", "drill-through"]) => {
+            handle_drill_through(current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "dataset", "json"]) => {
             execute_http_dataset(current_user.as_ref(), &req.body, state, DatasetExport::Json)
         }
@@ -576,7 +657,7 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             execute_http_dataset(current_user.as_ref(), &req.body, state, DatasetExport::Xlsx)
         }
 
-        // Cache metrics
+        // Cache metrics & explicit invalidation
         ("GET", ["api", "cache", "stats"]) => {
             if let Ok(cache) = state.cache.lock() {
                 let s = cache.stats();
@@ -587,12 +668,16 @@ pub fn route_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                         "entries": s.entries,
                         "hits": s.hits,
                         "misses": s.misses,
-                        "evictions": s.evictions
+                        "evictions": s.evictions,
+                        "invalidations": s.invalidations
                     }),
                 )
             } else {
                 internal_error("cache lock poisoned")
             }
+        }
+        ("POST", ["api", "cache", "invalidate"]) => {
+            handle_invalidate_cache(current_user.as_ref(), &req.body, state)
         }
 
         (_, ["api", "dataset"] | ["api", "dataset", "json" | "csv" | "xlsx"]) => {
@@ -612,8 +697,9 @@ fn authenticate_request(
     required: bool,
 ) -> Result<Option<UserRecord>, HttpResponse> {
     if let Some(token) = req.session_token() {
+        let token_hash = hash_session_token(&token);
         if let Ok(sc) = state.session_cache.read() {
-            if let Some((cached_user, expires_at)) = sc.get(&token) {
+            if let Some((cached_user, expires_at)) = sc.get(&token_hash) {
                 if Instant::now() < *expires_at {
                     return Ok(Some(cached_user.clone()));
                 }
@@ -623,13 +709,21 @@ fn authenticate_request(
             .catalog
             .lock()
             .map_err(|_| internal_error("catalog lock poisoned"))?;
-        match catalog.get_user_by_session(&token) {
-            Ok(user) => {
-                if let Ok(mut sc) = state.session_cache.write() {
-                    sc.insert(
-                        token,
-                        (user.clone(), Instant::now() + Duration::from_secs(5)),
-                    );
+        match catalog.get_session_with_user(&token) {
+            Ok((user, session_exp_unix)) => {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                let remaining = session_exp_unix.saturating_sub(now_unix).max(0);
+                let ttl_secs = u64::try_from(remaining).unwrap_or(0).min(5);
+                if ttl_secs > 0 {
+                    if let Ok(mut sc) = state.session_cache.write() {
+                        sc.insert(
+                            token_hash,
+                            (user.clone(), Instant::now() + Duration::from_secs(ttl_secs)),
+                        );
+                    }
                 }
                 Ok(Some(user))
             }
@@ -710,8 +804,9 @@ fn handle_login(body: &[u8], state: &ServerState) -> HttpResponse {
 
 fn handle_logout(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     if let Some(tok) = req.session_token() {
+        let tok_hash = hash_session_token(&tok);
         if let Ok(mut sc) = state.session_cache.write() {
-            sc.remove(&tok);
+            sc.remove(&tok_hash);
         }
         if let Ok(catalog) = state.catalog.lock() {
             let _ = catalog.revoke_session(&tok);
@@ -779,7 +874,10 @@ fn handle_create_user(user: Option<&UserRecord>, body: &[u8], state: &ServerStat
     }
 }
 
-fn handle_list_groups(state: &ServerState) -> HttpResponse {
+fn handle_list_groups(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
@@ -901,18 +999,103 @@ fn handle_set_table_permission(
     }
 }
 
-fn handle_list_collections(state: &ServerState) -> HttpResponse {
+fn handle_set_collection_permission(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(group_id) = payload.get("group_id").and_then(Value::as_i64) else {
+        return bad_request("missing 'group_id'");
+    };
+    let Some(collection_id) = payload.get("collection_id").and_then(Value::as_i64) else {
+        return bad_request("missing 'collection_id'");
+    };
+    let access_str = payload
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("deny");
+    let level = match PermissionLevel::from_str_level(access_str) {
+        Ok(l) => l,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.set_collection_permission(group_id, collection_id, level) {
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            state.invalidate_dashboard_cache();
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "group_id": group_id,
+                    "collection_id": collection_id,
+                    "access": level.as_str()
+                }),
+            )
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_collections(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.list_collections() {
-        Ok(cols) => json_ok(&cols),
+        Ok(cols) => {
+            let visible: Vec<_> = cols
+                .into_iter()
+                .filter(|c| {
+                    catalog
+                        .authorize_collection_access(user, Some(c.id), PermissionLevel::Read)
+                        .is_ok()
+                })
+                .collect();
+            json_ok(&visible)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
-fn handle_create_collection(body: &[u8], state: &ServerState) -> HttpResponse {
+fn handle_get_collection(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid collection id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let col = match catalog.get_collection(id) {
+        Ok(c) => c,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Err(err) = catalog.authorize_collection_access(user, Some(col.id), PermissionLevel::Read)
+    {
+        return HttpResponse::from_error(err);
+    }
+    json_ok(&col)
+}
+
+fn handle_create_collection(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
     let payload: Value = match parse_json_body(body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -921,11 +1104,23 @@ fn handle_create_collection(body: &[u8], state: &ServerState) -> HttpResponse {
     let description = payload.get("description").and_then(Value::as_str);
     let color = payload.get("color").and_then(Value::as_str);
     let parent_id = payload.get("parent_id").and_then(Value::as_i64);
+    let is_personal = payload
+        .get("is_personal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let owner_id = if is_personal {
+        user.map(|u| u.id)
+    } else {
+        None
+    };
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
-    match catalog.create_collection(name, description, color, parent_id) {
+    if let Err(err) = catalog.authorize_collection_access(user, parent_id, PermissionLevel::Write) {
+        return HttpResponse::from_error(err);
+    }
+    match catalog.create_collection_with_owner(name, description, color, parent_id, owner_id) {
         Ok(col) => json_ok(&col),
         Err(err) => HttpResponse::from_error(err),
     }
@@ -1234,13 +1429,23 @@ fn handle_set_sandbox(user: Option<&UserRecord>, body: &[u8], state: &ServerStat
     }
 }
 
-fn handle_list_models(state: &ServerState) -> HttpResponse {
+fn handle_list_models(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.list_models() {
-        Ok(models) => json_ok(&models),
+        Ok(models) => {
+            let visible: Vec<_> = models
+                .into_iter()
+                .filter(|m| {
+                    catalog
+                        .authorize_collection_access(user, m.collection_id, PermissionLevel::Read)
+                        .is_ok()
+                })
+                .collect();
+            json_ok(&visible)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -1261,6 +1466,9 @@ fn handle_create_alert(
     body: &[u8],
     state: &ServerState,
 ) -> HttpResponse {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
     let input: CreateAlertInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => return bad_request(&format!("invalid alert payload: {err}")),
@@ -1407,7 +1615,14 @@ fn handle_database_metadata(id_str: &str, state: &ServerState) -> HttpResponse {
     }
 }
 
-fn handle_sync_database_schema(id_str: &str, state: &ServerState) -> HttpResponse {
+fn handle_sync_database_schema(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
     let Ok(db_id) = id_str.parse::<i64>() else {
         return bad_request("invalid database id");
     };
@@ -1418,7 +1633,7 @@ fn handle_sync_database_schema(id_str: &str, state: &ServerState) -> HttpRespons
     match catalog.sync_database_schema(db_id) {
         Ok(meta) => {
             if let Ok(mut cache) = state.cache.lock() {
-                cache.clear();
+                cache.invalidate_database(db_id);
             }
             json_ok(&meta)
         }
@@ -1426,18 +1641,31 @@ fn handle_sync_database_schema(id_str: &str, state: &ServerState) -> HttpRespons
     }
 }
 
-fn handle_list_cards(state: &ServerState) -> HttpResponse {
+fn handle_list_cards(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.list_cards(None) {
-        Ok(cards) => json_ok(&cards),
+        Ok(cards) => {
+            let visible: Vec<_> = cards
+                .into_iter()
+                .filter(|c| {
+                    catalog
+                        .authorize_collection_access(user, c.collection_id, PermissionLevel::Read)
+                        .is_ok()
+                })
+                .collect();
+            json_ok(&visible)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
 fn handle_create_card(user: Option<&UserRecord>, body: &[u8], state: &ServerState) -> HttpResponse {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
     let input: CreateCardInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => return bad_request(&format!("invalid card payload: {err}")),
@@ -1446,13 +1674,23 @@ fn handle_create_card(user: Option<&UserRecord>, body: &[u8], state: &ServerStat
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, input.collection_id, PermissionLevel::Write)
+    {
+        return HttpResponse::from_error(err);
+    }
     match catalog.create_card(&input, user.map(|u| u.id)) {
-        Ok(card) => json_ok(&card),
+        Ok(card) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(card.database_id);
+            }
+            json_ok(&card)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
-fn handle_get_card(id_str: &str, state: &ServerState) -> HttpResponse {
+fn handle_get_card(id_str: &str, user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
     let Ok(id) = id_str.parse::<i64>() else {
         return bad_request("invalid card id");
     };
@@ -1461,12 +1699,23 @@ fn handle_get_card(id_str: &str, state: &ServerState) -> HttpResponse {
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.get_card(id) {
-        Ok(card) => json_ok(&card),
+        Ok(card) => {
+            if let Err(err) =
+                catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+            {
+                return HttpResponse::from_error(err);
+            }
+            json_ok(&card)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
-fn handle_delete_card(id_str: &str, state: &ServerState) -> HttpResponse {
+fn handle_delete_card(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
     let Ok(id) = id_str.parse::<i64>() else {
         return bad_request("invalid card id");
     };
@@ -1474,8 +1723,36 @@ fn handle_delete_card(id_str: &str, state: &ServerState) -> HttpResponse {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
+    let card = match catalog.get_card(id) {
+        Ok(c) => c,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Some(u) = user {
+        let is_admin = u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID);
+        if !is_admin {
+            if card.collection_id.is_some() {
+                if let Err(err) = catalog.authorize_collection_access(
+                    Some(u),
+                    card.collection_id,
+                    PermissionLevel::Write,
+                ) {
+                    return HttpResponse::from_error(err);
+                }
+            } else if card.creator_id != Some(u.id) {
+                return HttpResponse::from_error(QueryError::Forbidden(
+                    "only the creator or an administrator can delete this card".to_string(),
+                ));
+            }
+        }
+    }
     match catalog.delete_card(id) {
-        Ok(()) => HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new()),
+        Ok(()) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(card.database_id);
+            }
+            state.invalidate_dashboard_cache();
+            HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new())
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -1508,11 +1785,22 @@ fn handle_card_query(
             Ok(c) => c,
             Err(err) => return HttpResponse::from_error(err),
         };
+        if let Err(err) =
+            catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+        {
+            return HttpResponse::from_error(err);
+        }
         let mappings = if let Some(dash_id) = extra.get("dashboard_id").and_then(Value::as_i64) {
             catalog
                 .get_dashboard(dash_id)
                 .ok()
                 .and_then(|d| {
+                    if catalog
+                        .authorize_collection_access(user, d.collection_id, PermissionLevel::Read)
+                        .is_err()
+                    {
+                        return None;
+                    }
                     d.dashcards
                         .into_iter()
                         .find(|dc| dc.card_id == card_id)
@@ -1539,13 +1827,23 @@ fn handle_card_query(
     execute_dataset_value(user, card.database_id, &effective_query, state, export)
 }
 
-fn handle_list_dashboards(state: &ServerState) -> HttpResponse {
+fn handle_list_dashboards(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
     let catalog = match state.catalog.lock() {
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
     match catalog.list_dashboards() {
-        Ok(ds) => json_ok(&ds),
+        Ok(ds) => {
+            let visible: Vec<_> = ds
+                .into_iter()
+                .filter(|d| {
+                    catalog
+                        .authorize_collection_access(user, d.collection_id, PermissionLevel::Read)
+                        .is_ok()
+                })
+                .collect();
+            json_ok(&visible)
+        }
         Err(err) => HttpResponse::from_error(err),
     }
 }
@@ -1555,6 +1853,9 @@ fn handle_create_dashboard(
     body: &[u8],
     state: &ServerState,
 ) -> HttpResponse {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
     let input: CreateDashboardInput = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => return bad_request(&format!("invalid dashboard payload: {err}")),
@@ -1563,18 +1864,41 @@ fn handle_create_dashboard(
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, input.collection_id, PermissionLevel::Write)
+    {
+        return HttpResponse::from_error(err);
+    }
     match catalog.create_dashboard(&input, user.map(|u| u.id)) {
         Ok(dash) => json_ok(&dash),
         Err(err) => HttpResponse::from_error(err),
     }
 }
 
-fn handle_get_dashboard(id_str: &str, state: &ServerState) -> HttpResponse {
+fn handle_get_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
     let Ok(id) = id_str.parse::<i64>() else {
         return bad_request("invalid dashboard id");
     };
     if let Ok(dc) = state.dashboard_cache.read() {
         if let Some(dash) = dc.get(&id) {
+            let is_admin =
+                user.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+            if dash.collection_id.is_none() || is_admin {
+                return json_ok(dash);
+            }
+            let catalog = match state.catalog.lock() {
+                Ok(c) => c,
+                Err(_) => return internal_error("catalog lock poisoned"),
+            };
+            if let Err(err) =
+                catalog.authorize_collection_access(user, dash.collection_id, PermissionLevel::Read)
+            {
+                return HttpResponse::from_error(err);
+            }
             return json_ok(dash);
         }
     }
@@ -1584,6 +1908,11 @@ fn handle_get_dashboard(id_str: &str, state: &ServerState) -> HttpResponse {
     };
     match catalog.get_dashboard(id) {
         Ok(dash) => {
+            if let Err(err) =
+                catalog.authorize_collection_access(user, dash.collection_id, PermissionLevel::Read)
+            {
+                return HttpResponse::from_error(err);
+            }
             if let Ok(mut dc) = state.dashboard_cache.write() {
                 dc.insert(id, dash.clone());
             }
@@ -1593,7 +1922,15 @@ fn handle_get_dashboard(id_str: &str, state: &ServerState) -> HttpResponse {
     }
 }
 
-fn handle_add_dashboard_card(id_str: &str, body: &[u8], state: &ServerState) -> HttpResponse {
+fn handle_add_dashboard_card(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
     let Ok(dash_id) = id_str.parse::<i64>() else {
         return bad_request("invalid dashboard id");
     };
@@ -1605,6 +1942,24 @@ fn handle_add_dashboard_card(id_str: &str, body: &[u8], state: &ServerState) -> 
         Ok(c) => c,
         Err(_) => return internal_error("catalog lock poisoned"),
     };
+    let dash = match catalog.get_dashboard(dash_id) {
+        Ok(d) => d,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, dash.collection_id, PermissionLevel::Write)
+    {
+        return HttpResponse::from_error(err);
+    }
+    let card = match catalog.get_card(input.card_id) {
+        Ok(c) => c,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+    {
+        return HttpResponse::from_error(err);
+    }
     match catalog.add_card_to_dashboard(dash_id, &input) {
         Ok(dc) => {
             state.invalidate_dashboard_cache();
@@ -1612,6 +1967,98 @@ fn handle_add_dashboard_card(id_str: &str, body: &[u8], state: &ServerState) -> 
         }
         Err(err) => HttpResponse::from_error(err),
     }
+}
+
+fn handle_drill_through(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(base_query) = payload
+        .get("dataset_query")
+        .or_else(|| payload.get("query"))
+    else {
+        return bad_request("missing 'dataset_query' or 'query'");
+    };
+    let Some(drill_val) = payload.get("drill") else {
+        return bad_request("missing 'drill' action payload");
+    };
+    let action: DrillThroughAction = match serde_json::from_value(drill_val.clone()) {
+        Ok(a) => a,
+        Err(err) => return bad_request(&format!("invalid drill action: {err}")),
+    };
+    let drilled = match build_drill_through_query(base_query, &action) {
+        Ok(q) => q,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let execute = payload
+        .get("execute")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !execute {
+        return HttpResponse::json(200, "OK", &json!({"dataset_query": drilled}));
+    }
+    let db_id = drilled
+        .get("database")
+        .and_then(Value::as_i64)
+        .or_else(|| payload.get("database").and_then(Value::as_i64))
+        .unwrap_or(state.default_db_id);
+
+    let resp = execute_dataset_value(user, db_id, &drilled, state, DatasetExport::Contract);
+    if resp.status_code != 200 {
+        return resp;
+    }
+    let Ok(mut val) = serde_json::from_slice::<Value>(&resp.body) else {
+        return resp;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("dataset_query".to_string(), drilled);
+    }
+    let mut out = HttpResponse::json(200, "OK", &val);
+    out.extra_headers = resp.extra_headers;
+    out
+}
+
+fn handle_invalidate_cache(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let db_id = if body.is_empty() {
+        None
+    } else {
+        match parse_json_body(body) {
+            Ok(v) => v.get("database_id").and_then(Value::as_i64),
+            Err(resp) => return resp,
+        }
+    };
+    let Ok(mut cache) = state.cache.lock() else {
+        return internal_error("cache lock poisoned");
+    };
+    let removed = if let Some(id) = db_id {
+        cache.invalidate_database(id)
+    } else {
+        let before = cache.stats().entries;
+        cache.clear();
+        before
+    };
+    let s = cache.stats();
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "invalidated": removed,
+            "entries": s.entries,
+            "invalidations": s.invalidations
+        }),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1791,6 +2238,9 @@ fn format_dataset_response(dataset: &DatasetResponse, export: DatasetExport) -> 
 }
 
 fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return Err(HttpResponse::from_error(err));
+    }
     serde_json::from_slice(body).map_err(|err| {
         HttpResponse::json(
             400,
@@ -1833,7 +2283,7 @@ fn method_not_allowed(method: &str, path: &str) -> HttpResponse {
 
 fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
         resp.status_code,
         resp.status_text,
         resp.content_type,

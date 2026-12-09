@@ -4,15 +4,16 @@ mod pg_oracle;
 
 use clap::{Parser, Subcommand};
 use metabase_rs_core::{
-    apply_drill_through, apply_parameters_to_dataset_query, compile_mbql, compile_native_sql,
-    dataset_to_csv, dataset_to_json, dataset_to_xlsx, decode_pg_date, decode_pg_numeric,
-    decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date, encode_pg_numeric,
-    encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert, hash_password,
-    pg_type_name_to_base_type, resolve_mbql_ids, verify_password, AddDashcardInput,
+    analyze_native_sql, apply_drill_through, apply_parameters_to_dataset_query,
+    build_drill_through_query, compile_mbql, compile_native_sql, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid,
+    encode_pg_date, encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert,
+    hash_password, hash_session_token, pg_type_name_to_base_type, resolve_mbql_ids,
+    validate_json_nesting_depth, verify_password, verify_session_token_hash, AddDashcardInput,
     AlertChannelType, AlertConditionType, Catalog, CreateAlertInput, CreateCardInput,
-    CreateDashboardInput, Dialect, GoalComparison, IntrospectedColumn, IntrospectedTable,
-    ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError, RecordingSink,
-    SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag,
+    CreateDashboardInput, Dialect, DrillThroughAction, GoalComparison, IntrospectedColumn,
+    IntrospectedTable, ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError,
+    RecordingSink, SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag, TemporalUnit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1742,6 +1743,637 @@ fn eval_e2e_bi_pipeline_fixture(
     ))
 }
 
+fn eval_nested_cte_transitive_sandbox_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("CTE SB DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@ctesb.local", "pw")?;
+    let grp = catalog.create_group("CTE Tenants")?;
+    let acme = catalog.create_user("acme@ctesb.local", "Acme", "U", "pw", false)?;
+    let globex = catalog.create_user("globex@ctesb.local", "Globex", "U", "pw", false)?;
+    catalog.add_user_to_group(acme.id, grp.id)?;
+    catalog.add_user_to_group(globex.id, grp.id)?;
+    catalog.set_user_attribute(acme.id, "tenant_id", "acme")?;
+    catalog.set_user_attribute(globex.id, "tenant_id", "globex")?;
+    let acme = catalog.get_user(acme.id)?;
+    let globex = catalog.get_user(globex.id)?;
+    catalog.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "id".into(),
+            "tenant_id".into(),
+            "status".into(),
+            "revenue".into(),
+        ]),
+    })?;
+
+    let m1 = catalog.create_card(
+        &CreateCardInput {
+            name: "L1 Paid Orders".into(),
+            description: None,
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: json!({
+                "database": db.id,
+                "type": "query",
+                "query": {"source-table": "orders", "filter": ["=", ["field", "status"], "paid"]}
+            }),
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(admin.id),
+    )?;
+    let m2 = catalog.create_card(
+        &CreateCardInput {
+            name: "L2 High Value".into(),
+            description: None,
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: json!({
+                "database": db.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", m1.id),
+                    "fields": [["field", "id"], ["field", "revenue"]],
+                    "filter": [">=", ["field", "revenue"], 200.0]
+                }
+            }),
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(admin.id),
+    )?;
+
+    let outer = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", m2.id),
+            "aggregation": [["count"], ["sum", ["field", "revenue"]]]
+        }
+    });
+    let p_acme =
+        catalog.authorize_and_prepare_query(Some(&acme), db.id, &outer, Dialect::Sqlite)?;
+    let p_globex =
+        catalog.authorize_and_prepare_query(Some(&globex), db.id, &outer, Dialect::Sqlite)?;
+    let p_admin =
+        catalog.authorize_and_prepare_query(Some(&admin), db.id, &outer, Dialect::Sqlite)?;
+
+    if !p_acme.compiled.sql.starts_with("WITH ") {
+        return Ok((
+            false,
+            format!(
+                "expected SQL CTE WITH clause, got `{}`",
+                p_acme.compiled.sql
+            ),
+        ));
+    }
+    let to_val =
+        |rows: &[Vec<Value>]| Value::Array(rows.iter().cloned().map(Value::Array).collect());
+    let r_acme = engine.execute_compiled(&p_acme.compiled)?;
+    let r_globex = engine.execute_compiled(&p_globex.compiled)?;
+    let r_admin = engine.execute_compiled(&p_admin.compiled)?;
+    if Some(&to_val(&r_acme.data.rows)) != fixture.get("expected_acme_rows")
+        || Some(&to_val(&r_globex.data.rows)) != fixture.get("expected_globex_rows")
+        || Some(&to_val(&r_admin.data.rows)) != fixture.get("expected_admin_rows")
+    {
+        return Ok((
+            false,
+            format!(
+                "transitive CTE rows mismatch: acme={:?}, globex={:?}, admin={:?}",
+                r_acme.data.rows, r_globex.data.rows, r_admin.data.rows
+            ),
+        ));
+    }
+
+    // Attempt to read hidden `cost` column through `m1` must fail with Forbidden
+    let bad = catalog.authorize_and_prepare_query(
+        Some(&acme),
+        db.id,
+        &json!({"database": db.id, "type": "query", "query": {"source-table": format!("card__{}", m1.id), "fields": [["field", "cost"]]}}),
+        Dialect::Sqlite,
+    );
+    if !matches!(bad, Err(QueryError::Forbidden(_))) {
+        return Ok((
+            false,
+            "restricted column 'cost' was not blocked transitively".into(),
+        ));
+    }
+
+    Ok((
+        true,
+        format!(
+            "2-level CTE models (WITH card__{}, card__{}) enforced transitive row+field sandboxes",
+            m1.id, m2.id
+        ),
+    ))
+}
+
+fn eval_native_model_cte_sandbox_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Native Model DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let admin = catalog.ensure_admin_user("admin@nm.local", "pw")?;
+    let grp = catalog.create_group("NM Tenants")?;
+    let acme = catalog.create_user("acme@nm.local", "Acme", "U", "pw", false)?;
+    let globex = catalog.create_user("globex@nm.local", "Globex", "U", "pw", false)?;
+    catalog.add_user_to_group(acme.id, grp.id)?;
+    catalog.add_user_to_group(globex.id, grp.id)?;
+    catalog.set_user_attribute(acme.id, "tenant_id", "acme")?;
+    catalog.set_user_attribute(globex.id, "tenant_id", "globex")?;
+    let acme = catalog.get_user(acme.id)?;
+    let globex = catalog.get_user(globex.id)?;
+    catalog.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: Some(vec![
+            "id".into(),
+            "tenant_id".into(),
+            "status".into(),
+            "revenue".into(),
+        ]),
+    })?;
+
+    let nm = catalog.create_card(
+        &CreateCardInput {
+            name: "Native Paid Model".into(),
+            description: None,
+            collection_id: None,
+            database_id: Some(db.id),
+            dataset_query: json!({
+                "database": db.id,
+                "type": "native",
+                "native": {
+                    "query": "SELECT * FROM orders WHERE status = {{st}}",
+                    "params": {"st": "paid"}
+                }
+            }),
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(admin.id),
+    )?;
+
+    let q = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", nm.id),
+            "aggregation": [["sum", ["field", "revenue"]]]
+        }
+    });
+    let p_a = catalog.authorize_and_prepare_query(Some(&acme), db.id, &q, Dialect::Sqlite)?;
+    let p_g = catalog.authorize_and_prepare_query(Some(&globex), db.id, &q, Dialect::Sqlite)?;
+    let r_a = engine.execute_compiled(&p_a.compiled)?;
+    let r_g = engine.execute_compiled(&p_g.compiled)?;
+    let to_val =
+        |rows: &[Vec<Value>]| Value::Array(rows.iter().cloned().map(Value::Array).collect());
+    if Some(&to_val(&r_a.data.rows)) != fixture.get("expected_acme_rows")
+        || Some(&to_val(&r_g.data.rows)) != fixture.get("expected_globex_rows")
+    {
+        return Ok((false, "native model CTE sandbox rows mismatch".into()));
+    }
+    Ok((
+        true,
+        format!(
+            "Native SQL model CTE card__{} inherited transitive row+field sandbox",
+            nm.id
+        ),
+    ))
+}
+
+fn eval_interactive_drill_through_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let base = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "filter": ["=", ["field", "status"], "paid"],
+            "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+            "aggregation": [["sum", ["field", "revenue"]]],
+            "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+        }
+    });
+
+    let zoomed = build_drill_through_query(
+        &base,
+        &DrillThroughAction::ZoomTimeBucket {
+            field: "order_date".into(),
+            bucket_start: "2025-02-01".into(),
+            from_unit: TemporalUnit::Month,
+            to_unit: None,
+        },
+    )?;
+    let r_zoom = engine.execute_mbql(&zoomed)?;
+
+    let cell = build_drill_through_query(
+        &base,
+        &DrillThroughAction::CellFilter {
+            field: "region".into(),
+            value: json!("FR"),
+            operator: None,
+        },
+    )?;
+    let r_cell = engine.execute_mbql(&cell)?;
+
+    let underlying = build_drill_through_query(
+        &zoomed,
+        &DrillThroughAction::ViewUnderlying {
+            filters: vec![json!(["=", ["field", "region"], "FR"])],
+            limit: Some(10),
+        },
+    )?;
+    let r_under = engine.execute_mbql(&underlying)?;
+
+    let to_val =
+        |rows: &[Vec<Value>]| Value::Array(rows.iter().cloned().map(Value::Array).collect());
+    if Some(&to_val(&r_zoom.data.rows)) != fixture.get("expected_zoom_rows") {
+        return Ok((false, format!("zoom mismatch: {:?}", r_zoom.data.rows)));
+    }
+    if Some(&to_val(&r_cell.data.rows)) != fixture.get("expected_cell_rows") {
+        return Ok((
+            false,
+            format!("cell filter mismatch: {:?}", r_cell.data.rows),
+        ));
+    }
+    let ids: Vec<Value> = r_under
+        .data
+        .rows
+        .iter()
+        .filter_map(|r| r.first().cloned())
+        .collect();
+    if Some(&Value::Array(ids.clone())) != fixture.get("expected_underlying_ids") {
+        return Ok((false, format!("underlying mismatch: {ids:?}")));
+    }
+    Ok((
+        true,
+        "ZoomTimeBucket (2 days) + CellFilter (2 months) + ViewUnderlying (1 row) verified".into(),
+    ))
+}
+
+fn eval_cross_tenant_cache_isolation_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Cache Iso DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let ga = catalog.create_group("Cache Group A")?;
+    let gb = catalog.create_group("Cache Group B")?;
+    let ua = catalog.create_user("a@cache.local", "A", "U", "pw", false)?;
+    let ub = catalog.create_user("b@cache.local", "B", "U", "pw", false)?;
+    catalog.add_user_to_group(ua.id, ga.id)?;
+    catalog.add_user_to_group(ub.id, gb.id)?;
+    catalog.set_user_attribute(ua.id, "tenant_id", "acme")?;
+    catalog.set_user_attribute(ub.id, "tenant_id", "globex")?;
+    let ua = catalog.get_user(ua.id)?;
+    let ub = catalog.get_user(ub.id)?;
+
+    for gid in [ga.id, gb.id] {
+        catalog.set_table_permission(gid, db.id, "orders", PermissionLevel::Read)?;
+        catalog.set_table_sandbox(&TableSandboxPolicy {
+            group_id: gid,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: None,
+        })?;
+    }
+
+    let q = json!({"type": "query", "query": {"source-table": "orders", "aggregation": [["sum", ["field", "revenue"]]]}});
+    let pa = catalog.authorize_and_prepare_query(Some(&ua), db.id, &q, Dialect::Sqlite)?;
+    let pb = catalog.authorize_and_prepare_query(Some(&ub), db.id, &q, Dialect::Sqlite)?;
+    if pa.cache_key == pb.cache_key {
+        return Ok((false, "cross-tenant cache keys collided!".into()));
+    }
+
+    let mut cache = QueryCache::new(16, Duration::from_secs(60));
+    let ra = engine.execute_compiled(&pa.compiled)?;
+    cache.put(pa.cache_key.clone(), ra);
+    if cache.get(&pb.cache_key).is_some() {
+        return Ok((false, "Group B read Group A cached result!".into()));
+    }
+    let rb = engine.execute_compiled(&pb.compiled)?;
+    cache.put(pb.cache_key.clone(), rb);
+
+    let removed = cache.invalidate_database(db.id);
+    if removed != 2 || cache.get(&pa.cache_key).is_some() || cache.stats().invalidations != 2 {
+        return Ok((false, "explicit database cache invalidation failed".into()));
+    }
+    Ok((
+        true,
+        "SHA-256 tenant cache keys isolated Group A/B + explicit DB invalidation removed 2 entries"
+            .into(),
+    ))
+}
+
+fn eval_formula_injection_defense_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let resp = engine.execute_mbql(&json!({
+        "query": {"source-table": "notes", "fields": [["field", "id"], ["field", "payload"], ["field", "amount"]], "order-by": [["asc", ["field", "id"]]]}
+    }))?;
+    let csv = dataset_to_csv(&resp)?;
+    let xlsx = dataset_to_xlsx(&resp)?;
+    let xlsx_txt = String::from_utf8_lossy(&xlsx);
+
+    for tok in [
+        "1,'=CMD|calc,-42.5",
+        "2,'+1+1,10",
+        "3,'-2+3,5",
+        "4,'@SUM(A1:A5),1",
+        "6,safe text,3",
+    ] {
+        if !csv.contains(tok) {
+            return Ok((
+                false,
+                format!("CSV missing neutralized token `{tok}` (got `{csv}`)"),
+            ));
+        }
+    }
+    for tok in [
+        "&apos;=CMD|calc",
+        "&apos;+1+1",
+        "&apos;-2+3",
+        "&apos;@SUM(A1:A5)",
+        "<v>-42.5</v>",
+    ] {
+        if !xlsx_txt.contains(tok) {
+            return Ok((false, format!("XLSX missing expected token `{tok}`")));
+        }
+    }
+    Ok((
+        true,
+        "CSV & XLSX neutralized =/+/-/@/\\t formula payloads while preserving numeric -42.5".into(),
+    ))
+}
+
+fn eval_sqli_torture_suite_fixture() -> Result<(bool, String), Box<dyn std::error::Error>> {
+    // 1. NUL bytes rejected
+    if !matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders\0evil"}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ) {
+        return Ok((false, "NUL byte in source-table was not rejected".into()));
+    }
+    // 2. Unknown join-alias without joins rejected
+    if !matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders", "fields": [["field", "id", {"join-alias": "ghost"}]]}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ) {
+        return Ok((
+            false,
+            "unknown join-alias without joins was not rejected".into(),
+        ));
+    }
+    // 3. Invalid as-of date rejected
+    if !matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders", "filter": ["time-interval", ["field", "created_at"], -7, "day", {"as-of": "2025-01-01'; DROP TABLE orders;--"}]}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ) {
+        return Ok((false, "SQLi as-of date was not rejected".into()));
+    }
+    // 4. Quoted-alias comma join detected by native SQL analyzer
+    let a = analyze_native_sql(r#"SELECT * FROM "orders" "o", "secret_payroll""#);
+    if !a.tables.contains("secret_payroll") {
+        return Ok((
+            false,
+            "quoted-alias comma join missed secret_payroll".into(),
+        ));
+    }
+    // 5. PostgreSQL COPY / DO / SET blocked as write/DDL
+    for dangerous in [
+        "COPY orders TO PROGRAM 'id'",
+        "DO $$ BEGIN DROP TABLE orders; END $$",
+        "SET ROLE superuser",
+    ] {
+        if !analyze_native_sql(dangerous).is_write_or_ddl {
+            return Ok((
+                false,
+                format!("failed to flag dangerous statement: {dangerous}"),
+            ));
+        }
+    }
+    Ok((
+        true,
+        "NUL-byte, ghost join-alias, SQLi as-of, quoted-alias comma-join & COPY/DO/SET blocked"
+            .into(),
+    ))
+}
+
+fn eval_auth_hardening_fixture() -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let catalog = Catalog::in_memory()?;
+    let user = catalog.create_user("hardened@sec.local", "Sec", "User", "Pass!1234", false)?;
+    let sess = catalog.authenticate("hardened@sec.local", "Pass!1234", 3600)?;
+    let h = hash_session_token(&sess.id);
+    if h == sess.id
+        || !verify_session_token_hash(&sess.id, &h)
+        || verify_session_token_hash("bad", &h)
+    {
+        return Ok((
+            false,
+            "constant-time session token hashing check failed".into(),
+        ));
+    }
+    let exp = catalog.authenticate_with_exact_ttl("hardened@sec.local", "Pass!1234", 0)?;
+    if !matches!(
+        catalog.get_user_by_session(&exp.id),
+        Err(QueryError::Unauthorized(_))
+    ) {
+        return Ok((false, "zero-TTL session did not expire immediately".into()));
+    }
+    if catalog.revoke_all_user_sessions(user.id)? != 1 {
+        return Ok((false, "revoke_all_user_sessions count mismatch".into()));
+    }
+    if !matches!(
+        catalog.get_user_by_session(&sess.id),
+        Err(QueryError::Unauthorized(_))
+    ) {
+        return Ok((false, "revoked session remained valid".into()));
+    }
+    catalog.set_user_active(user.id, false)?;
+    if !matches!(
+        catalog.authenticate("hardened@sec.local", "Pass!1234", 3600),
+        Err(QueryError::Unauthorized(_))
+    ) {
+        return Ok((false, "deactivated user was allowed to authenticate".into()));
+    }
+    Ok((
+        true,
+        "SHA-256 constant-time session hash, exact TTL expiry, bulk revocation & disable verified"
+            .into(),
+    ))
+}
+
+fn eval_private_collections_rbac_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let setup_sql = fixture
+        .get("setup_sql")
+        .and_then(Value::as_str)
+        .ok_or("missing setup_sql")?;
+    let engine = SqliteEngine::in_memory()?;
+    engine.execute_batch(setup_sql)?;
+
+    let catalog = Catalog::in_memory()?;
+    let db = catalog.register_sqlite_database("Priv Col DB", ":memory:")?;
+    let _ = catalog.sync_sqlite_connection(db.id, engine.connection())?;
+    let ga = catalog.create_group("Group A")?;
+    let gb = catalog.create_group("Group B")?;
+    let ua = catalog.create_user("a@priv.local", "A", "U", "pw", false)?;
+    let ub = catalog.create_user("b@priv.local", "B", "U", "pw", false)?;
+    catalog.add_user_to_group(ua.id, ga.id)?;
+    catalog.add_user_to_group(ub.id, gb.id)?;
+    let ua = catalog.get_user(ua.id)?;
+    let ub = catalog.get_user(ub.id)?;
+    catalog.set_table_permission(ga.id, db.id, "orders", PermissionLevel::Read)?;
+    catalog.set_table_permission(gb.id, db.id, "orders", PermissionLevel::Read)?;
+
+    let col_b = catalog.create_collection("Group B Private", None, None, None)?;
+    catalog.set_collection_permission(gb.id, col_b.id, PermissionLevel::Write)?;
+    let personal_b = catalog.create_personal_collection(ub.id, "Bob Personal", None, None)?;
+
+    let model_b = catalog.create_card(
+        &CreateCardInput {
+            name: "Group B Secret Model".into(),
+            description: None,
+            collection_id: Some(col_b.id),
+            database_id: Some(db.id),
+            dataset_query: json!({"database": db.id, "type": "query", "query": {"source-table": "orders"}}),
+            display: "table".into(),
+            visualization_settings: json!({}),
+            is_model: true,
+        },
+        Some(ub.id),
+    )?;
+
+    if !matches!(
+        catalog.authorize_collection_access(Some(&ua), Some(col_b.id), PermissionLevel::Read),
+        Err(QueryError::Forbidden(_))
+    ) {
+        return Ok((false, "Group A accessed Group B private collection!".into()));
+    }
+    if !matches!(
+        catalog.authorize_collection_access(Some(&ua), Some(personal_b.id), PermissionLevel::Read),
+        Err(QueryError::Forbidden(_))
+    ) {
+        return Ok((false, "Group A accessed Bob's personal collection!".into()));
+    }
+    if !matches!(
+        catalog.authorize_and_prepare_query(
+            Some(&ua),
+            db.id,
+            &json!({"database": db.id, "type": "query", "query": {"source-table": format!("card__{}", model_b.id)}}),
+            Dialect::Sqlite,
+        ),
+        Err(QueryError::Forbidden(_))
+    ) {
+        return Ok((false, "Group A queried Group B private model via card__<id>!".into()));
+    }
+    // Group B itself succeeds
+    catalog.authorize_and_prepare_query(
+        Some(&ub),
+        db.id,
+        &json!({"database": db.id, "type": "query", "query": {"source-table": format!("card__{}", model_b.id)}}),
+        Dialect::Sqlite,
+    )?;
+    Ok((
+        true,
+        "Group A blocked from Group B private/personal collections & card__<id> model; Group B OK"
+            .into(),
+    ))
+}
+
+fn eval_json_nesting_dos_defense_fixture(
+    fixture: &Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let max_depth = fixture
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(32) as usize;
+    let ok_payload = format!("{}1{}", "[".repeat(max_depth), "]".repeat(max_depth));
+    let bad_payload = format!(
+        "{}1{}",
+        "[".repeat(max_depth + 1),
+        "]".repeat(max_depth + 1)
+    );
+    validate_json_nesting_depth(ok_payload.as_bytes(), max_depth)?;
+    if validate_json_nesting_depth(bad_payload.as_bytes(), max_depth).is_ok() {
+        return Ok((
+            false,
+            "deeply nested JSON exceeded max_depth without error".into(),
+        ));
+    }
+    Ok((
+        true,
+        format!(
+            "JSON depth {max_depth} accepted, depth {} rejected pre-parse",
+            max_depth + 1
+        ),
+    ))
+}
+
 fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::Error>> {
     let kind = fixture
         .get("kind")
@@ -1775,6 +2407,15 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "audit_log" => eval_audit_log_fixture(fixture),
         "sandbox_exports" => eval_sandbox_exports_fixture(fixture),
         "e2e_bi_pipeline" => eval_e2e_bi_pipeline_fixture(fixture),
+        "nested_cte_transitive_sandbox" => eval_nested_cte_transitive_sandbox_fixture(fixture),
+        "native_model_cte_sandbox" => eval_native_model_cte_sandbox_fixture(fixture),
+        "interactive_drill_through" => eval_interactive_drill_through_fixture(fixture),
+        "cross_tenant_cache_isolation" => eval_cross_tenant_cache_isolation_fixture(fixture),
+        "formula_injection_defense" => eval_formula_injection_defense_fixture(fixture),
+        "sqli_torture_suite" => eval_sqli_torture_suite_fixture(),
+        "auth_hardening" => eval_auth_hardening_fixture(),
+        "private_collections_rbac" => eval_private_collections_rbac_fixture(fixture),
+        "json_nesting_dos_defense" => eval_json_nesting_dos_defense_fixture(fixture),
         other => Err(format!("unknown fixture kind: {other}").into()),
     }
 }

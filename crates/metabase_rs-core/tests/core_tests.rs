@@ -1,16 +1,20 @@
 use metabase_rs_core::{
     analyze_native_sql, apply_drill_through, apply_mbql_sandboxes,
-    apply_parameters_to_dataset_query, compile_dataset_request, compile_mbql,
-    compile_mbql_to_postgres, compile_native_sql, compile_native_template, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, decode_pg_date, decode_pg_numeric,
-    decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date, encode_pg_numeric,
-    encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert, excel_col_letter,
-    extract_mbql_tables, hash_password, pg_type_name_to_base_type, resolve_mbql_ids,
-    verify_password, wrap_native_sql_with_sandboxes, ActiveSandbox, AddDashcardInput,
-    AlertChannelType, AlertConditionType, Catalog, CreateAlertInput, CreateCardInput,
-    CreateDashboardInput, Dialect, GoalComparison, HttpWebhookSink, NativeParamType,
-    ParameterMapping, PermissionLevel, PostgresConfig, QueryCache, QueryError, RecordingSink,
-    SqlValue, SqliteEngine, TableSandboxPolicy, TemplateTag,
+    apply_parameters_to_dataset_query, build_drill_through_query, build_query_cache_key,
+    compile_dataset_request, compile_mbql, compile_mbql_to_postgres, compile_native_sql,
+    compile_native_template, constant_time_eq, dataset_to_csv, dataset_to_csv_with_options,
+    dataset_to_json, dataset_to_xlsx, dataset_to_xlsx_with_options, decode_pg_date,
+    decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,
+    encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, evaluate_alert,
+    excel_col_letter, extract_mbql_tables, hash_password, hash_session_token,
+    pg_type_name_to_base_type, resolve_mbql_ids, sanitize_spreadsheet_cell,
+    validate_json_nesting_depth, verify_password, verify_session_token_hash,
+    wrap_native_sql_with_sandboxes, ActiveSandbox, AddDashcardInput, AlertChannelType,
+    AlertConditionType, Catalog, CreateAlertInput, CreateCardInput, CreateDashboardInput,
+    DatasetColumn, DatasetData, DatasetResponse, Dialect, DrillThroughAction, ExportOptions,
+    GoalComparison, HttpWebhookSink, NativeForm, NativeParamType, ParameterMapping,
+    PermissionLevel, PostgresConfig, QueryCache, QueryError, RecordingSink, SqlValue, SqliteEngine,
+    TableSandboxPolicy, TemplateTag, TemporalUnit,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -398,6 +402,8 @@ fn native_optional_clauses_drop_if_any_var_missing() {
             param_type: Some(NativeParamType::Date),
             required: None,
             default: None,
+            dimension: None,
+            table: None,
         },
     );
     tags.insert(
@@ -407,6 +413,8 @@ fn native_optional_clauses_drop_if_any_var_missing() {
             param_type: Some(NativeParamType::Date),
             required: None,
             default: None,
+            dimension: None,
+            table: None,
         },
     );
     tags.insert(
@@ -416,6 +424,8 @@ fn native_optional_clauses_drop_if_any_var_missing() {
             param_type: Some(NativeParamType::Text),
             required: None,
             default: None,
+            dimension: None,
+            table: None,
         },
     );
 
@@ -459,6 +469,8 @@ fn native_type_coercion_number_text_date_and_validation() {
             param_type: Some(NativeParamType::Number),
             required: Some(true),
             default: None,
+            dimension: None,
+            table: None,
         },
     );
     tags.insert(
@@ -468,6 +480,8 @@ fn native_type_coercion_number_text_date_and_validation() {
             param_type: Some(NativeParamType::Date),
             required: Some(true),
             default: None,
+            dimension: None,
+            table: None,
         },
     );
     tags.insert(
@@ -477,6 +491,8 @@ fn native_type_coercion_number_text_date_and_validation() {
             param_type: Some(NativeParamType::Text),
             required: Some(true),
             default: None,
+            dimension: None,
+            table: None,
         },
     );
 
@@ -534,6 +550,8 @@ fn native_required_param_missing_and_default_fallback() {
             param_type: Some(NativeParamType::Text),
             required: Some(true),
             default: Some(json!("paid")),
+            dimension: None,
+            table: None,
         },
     );
     let ok = compile_native_sql(tpl, &BTreeMap::new(), &tags, Dialect::Postgres).expect("default");
@@ -1885,4 +1903,910 @@ fn saved_model_cycle_detection_and_audit_log() {
         attribute_key: "tenant_id".into(),
         allowed_fields: None,
     };
+}
+
+// =============================================================================
+// Pass 4: Advanced MBQL Expressions/Windows, Transitive CTE Models, Drill-Through,
+//         Formula-Injection Neutralization, Adversarial Security & Proptest Fuzzing
+// =============================================================================
+
+#[test]
+fn mbql_advanced_expressions_regex_datetime_add_datediff_offset() {
+    let mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "expressions": {
+                "domain": ["regex-match-first", ["field", "email"], "@([^.]+)"],
+                "due_date": ["datetime-add", ["field", "created_at"], 30, "day"],
+                "lead_days": ["datediff", ["field", "created_at"], ["field", "shipped_at"], "day"]
+            },
+            "fields": [
+                ["expression", "domain"],
+                ["expression", "due_date"],
+                ["expression", "lead_days"]
+            ]
+        }
+    });
+
+    let pg = compile_mbql(&mbql, Dialect::Postgres).expect("pg");
+    assert!(pg.sql.contains(r#"SUBSTRING("email" FROM $1) AS "domain""#));
+    assert!(pg
+        .sql
+        .contains(r#"(CAST("created_at" AS TIMESTAMP) + INTERVAL '30 day') AS "due_date""#));
+    assert!(pg
+        .sql
+        .contains(r#"(CAST("shipped_at" AS DATE) - CAST("created_at" AS DATE)) AS "lead_days""#));
+    assert_eq!(pg.params, vec![SqlValue::Text("@([^.]+)".into())]);
+
+    let sq = compile_mbql(&mbql, Dialect::Sqlite).expect("sqlite");
+    assert!(sq.sql.contains(r#"REGEXP_SUBSTR("email", ?)"#));
+    assert!(sq.sql.contains(r#"datetime("created_at", '+30 days')"#));
+
+    let my = compile_mbql(&mbql, Dialect::Mysql).expect("mysql");
+    assert!(my.sql.contains("REGEXP_SUBSTR(`email`, ?)"));
+    assert!(my.sql.contains("DATE_ADD(`created_at`, INTERVAL 30 DAY)"));
+    assert!(my
+        .sql
+        .contains("TIMESTAMPDIFF(DAY, `created_at`, `shipped_at`)"));
+
+    // Window `offset` aggregation (LAG & LEAD) + live SQLite execution!
+    let engine = seed_sales_db();
+    let offset_q = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "filter": ["=", ["field", "status"], "paid"],
+            "breakout": [["field", "created_at", {"temporal-unit": "month"}]],
+            "aggregation": [
+                ["sum", ["field", "revenue"]],
+                ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], -1], {"display-name": "prev_rev"}],
+                ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], 1], {"display-name": "next_rev"}]
+            ],
+            "order-by": [["asc", ["field", "created_at", {"temporal-unit": "month"}]]]
+        }
+    });
+    let pg_off = compile_mbql(&offset_q, Dialect::Postgres).expect("pg offset");
+    assert!(pg_off.sql.contains(
+        r#"LAG(SUM("revenue"), 1) OVER (ORDER BY DATE_TRUNC('month', "created_at")) AS "prev_rev""#
+    ));
+    assert!(pg_off.sql.contains(
+        r#"LEAD(SUM("revenue"), 1) OVER (ORDER BY DATE_TRUNC('month', "created_at")) AS "next_rev""#
+    ));
+
+    let live = engine.execute_mbql(&offset_q).expect("live sqlite offset");
+    assert_eq!(
+        live.data.rows,
+        vec![
+            vec![json!("2025-01-01"), json!(200.0), Value::Null, json!(450.0)],
+            vec![json!("2025-02-01"), json!(450.0), json!(200.0), json!(50.0)],
+            vec![json!("2025-04-01"), json!(50.0), json!(450.0), Value::Null],
+        ]
+    );
+}
+
+#[test]
+fn nested_saved_models_cte_compilation_and_transitive_sandboxing() {
+    let engine = SqliteEngine::in_memory().expect("db");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revenue REAL NOT NULL,
+                cost REAL NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'acme',   'paid',     400.0, 120.0),
+                (2, 'acme',   'paid',     150.0,  50.0),
+                (3, 'acme',   'refunded',  80.0,  20.0),
+                (4, 'globex', 'paid',     900.0, 300.0),
+                (5, 'globex', 'paid',     250.0,  70.0);
+            "#,
+        )
+        .expect("seed");
+
+    let catalog = Catalog::in_memory().expect("catalog");
+    let db1 = catalog
+        .register_sqlite_database("Primary", ":memory:")
+        .expect("db1");
+    let db2 = catalog
+        .register_sqlite_database("Secondary", ":memory:")
+        .expect("db2");
+    let _ = catalog
+        .sync_sqlite_connection(db1.id, engine.connection())
+        .expect("sync");
+
+    let admin = catalog
+        .ensure_admin_user("admin@cte.local", "pw")
+        .expect("admin");
+    let grp_a = catalog.create_group("Group A").expect("grp a");
+    let grp_b = catalog.create_group("Group B").expect("grp b");
+    let alice = catalog
+        .create_user("alice@cte.local", "Alice", "A", "pw", false)
+        .expect("alice");
+    let bob = catalog
+        .create_user("bob@cte.local", "Bob", "B", "pw", false)
+        .expect("bob");
+    catalog.add_user_to_group(alice.id, grp_a.id).expect("m1");
+    catalog.add_user_to_group(bob.id, grp_b.id).expect("m2");
+    catalog
+        .set_user_attribute(alice.id, "tenant_id", "acme")
+        .expect("a1");
+    catalog
+        .set_user_attribute(bob.id, "tenant_id", "globex")
+        .expect("a2");
+    let alice = catalog.get_user(alice.id).expect("u1");
+    let bob = catalog.get_user(bob.id).expect("u2");
+
+    for gid in [grp_a.id, grp_b.id] {
+        catalog
+            .set_table_permission(gid, db1.id, "orders", PermissionLevel::Read)
+            .expect("perm");
+        catalog
+            .set_table_sandbox(&TableSandboxPolicy {
+                group_id: gid,
+                database_id: db1.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec![
+                    "id".into(),
+                    "tenant_id".into(),
+                    "status".into(),
+                    "revenue".into(),
+                ]),
+            })
+            .expect("sb");
+    }
+
+    // Level-1 Model: paid orders (implicit SELECT * -> narrowed to allowed_fields for sandboxed users!)
+    let m1 = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "L1 Paid Orders".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db1.id),
+                dataset_query: json!({
+                    "database": db1.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "filter": ["=", ["field", "status"], "paid"]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("m1");
+
+    // Level-2 Nested Model referencing Level-1 (`card__<m1.id>`)
+    let m2 = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "L2 High Value Paid Orders".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db1.id),
+                dataset_query: json!({
+                    "database": db1.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{}", m1.id),
+                        "fields": [["field", "id"], ["field", "revenue"]],
+                        "filter": [">=", ["field", "revenue"], 200.0]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("m2");
+
+    // Outer query on Level-2 model -> must compile to WITH "card__1" AS (...), "card__2" AS (...)
+    let outer_q = json!({
+        "database": db1.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", m2.id),
+            "aggregation": [["count"], ["sum", ["field", "revenue"]]]
+        }
+    });
+
+    let p_alice_pg = catalog
+        .authorize_and_prepare_query(Some(&alice), db1.id, &outer_q, Dialect::Postgres)
+        .expect("alice pg");
+    assert!(p_alice_pg.compiled.sql.starts_with("WITH "));
+    assert!(p_alice_pg
+        .compiled
+        .sql
+        .contains(&format!(r#""card__{}" AS ("#, m1.id)));
+    assert!(p_alice_pg
+        .compiled
+        .sql
+        .contains(&format!(r#""card__{}" AS ("#, m2.id)));
+    assert!(p_alice_pg.compiled.sql.contains(r#""tenant_id" = $2"#));
+    assert!(!p_alice_pg.compiled.sql.contains(r#""cost""#));
+
+    let p_alice = catalog
+        .authorize_and_prepare_query(Some(&alice), db1.id, &outer_q, Dialect::Sqlite)
+        .expect("alice sq");
+    let p_bob = catalog
+        .authorize_and_prepare_query(Some(&bob), db1.id, &outer_q, Dialect::Sqlite)
+        .expect("bob sq");
+    let p_admin = catalog
+        .authorize_and_prepare_query(Some(&admin), db1.id, &outer_q, Dialect::Sqlite)
+        .expect("admin sq");
+
+    // Distinct cache keys across Group A, Group B, and Admin
+    assert_ne!(p_alice.cache_key, p_bob.cache_key);
+    assert_ne!(p_alice.cache_key, p_admin.cache_key);
+
+    // Exact transitive row isolation on live SQLite
+    let r_alice = engine.execute_compiled(&p_alice.compiled).expect("r_alice");
+    let r_bob = engine.execute_compiled(&p_bob.compiled).expect("r_bob");
+    let r_admin = engine.execute_compiled(&p_admin.compiled).expect("r_admin");
+    assert_eq!(r_alice.data.rows, vec![vec![json!(1), json!(400.0)]]);
+    assert_eq!(r_bob.data.rows, vec![vec![json!(2), json!(1150.0)]]);
+    assert_eq!(r_admin.data.rows, vec![vec![json!(3), json!(1550.0)]]);
+
+    // Sandbox bypass attempt #1: Admin-created model selecting restricted `cost` column -> FORBIDDEN for Alice!
+    let leaky_model = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Admin Margin Model".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db1.id),
+                dataset_query: json!({
+                    "database": db1.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "fields": [["field", "id"], ["field", "revenue"], ["field", "cost"]]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("leaky");
+    let bypass1 = catalog.authorize_and_prepare_query(
+        Some(&alice),
+        db1.id,
+        &json!({"database": db1.id, "type": "query", "query": {"source-table": format!("card__{}", leaky_model.id)}}),
+        Dialect::Sqlite,
+    );
+    assert!(matches!(bypass1, Err(QueryError::Forbidden(_))));
+
+    // Sandbox bypass attempt #2: Outer query asking for restricted `cost` on wildcard model `m1` -> FORBIDDEN!
+    let bypass2 = catalog.authorize_and_prepare_query(
+        Some(&alice),
+        db1.id,
+        &json!({"database": db1.id, "type": "query", "query": {"source-table": format!("card__{}", m1.id), "fields": [["field", "cost"]]}}),
+        Dialect::Sqlite,
+    );
+    assert!(matches!(bypass2, Err(QueryError::Forbidden(_))));
+
+    // Sandbox bypass attempt #3: Native SQL model MUST also inherit transitive row sandbox!
+    let native_model = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Native Paid Orders Model".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db1.id),
+                dataset_query: json!({
+                    "database": db1.id,
+                    "type": "native",
+                    "native": {
+                        "query": "SELECT * FROM orders WHERE status = {{st}}",
+                        "params": {"st": "paid"}
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("native model");
+    let p_nat_alice = catalog
+        .authorize_and_prepare_query(
+            Some(&alice),
+            db1.id,
+            &json!({"database": db1.id, "type": "query", "query": {"source-table": format!("card__{}", native_model.id), "aggregation": [["sum", ["field", "revenue"]]]}}),
+            Dialect::Sqlite,
+        )
+        .expect("native model alice");
+    let r_nat_alice = engine
+        .execute_compiled(&p_nat_alice.compiled)
+        .expect("exec native model");
+    assert_eq!(r_nat_alice.data.rows, vec![vec![json!(550.0)]]);
+
+    // Cross-DB model reference blocked
+    let other_db_model = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Other DB Model".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db2.id),
+                dataset_query: json!({"database": db2.id, "type": "query", "query": {"source-table": "orders"}}),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("other db");
+    let cross_db = catalog.authorize_and_prepare_query(
+        Some(&alice),
+        db1.id,
+        &json!({"database": db1.id, "type": "query", "query": {"source-table": format!("card__{}", other_db_model.id)}}),
+        Dialect::Sqlite,
+    );
+    assert!(matches!(cross_db, Err(QueryError::Forbidden(_))));
+}
+
+#[test]
+fn interactive_drill_through_cell_zoom_and_underlying() {
+    let engine = seed_sales_db();
+    let base = json!({
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "filter": ["=", ["field", "status"], "paid"],
+            "breakout": [["field", "created_at", {"temporal-unit": "month"}]],
+            "aggregation": [["sum", ["field", "revenue"]]],
+            "order-by": [["asc", ["field", "created_at", {"temporal-unit": "month"}]]]
+        }
+    });
+
+    // 1. Zoom into February 2025 -> range [2025-02-01, 2025-03-01) with daily breakout
+    let zoomed = build_drill_through_query(
+        &base,
+        &DrillThroughAction::ZoomTimeBucket {
+            field: "created_at".into(),
+            bucket_start: "2025-02-01".into(),
+            from_unit: TemporalUnit::Month,
+            to_unit: None,
+        },
+    )
+    .expect("zoom");
+    let r_zoom = engine.execute_mbql(&zoomed).expect("exec zoom");
+    assert_eq!(
+        r_zoom.data.rows,
+        vec![
+            vec![json!("2025-02-10"), json!(300.0)],
+            vec![json!("2025-02-20"), json!(150.0)],
+        ]
+    );
+
+    // Leap-year February 2024 zooms cleanly to 2024-03-01
+    let leap_zoom = build_drill_through_query(
+        &base,
+        &DrillThroughAction::ZoomTimeBucket {
+            field: "created_at".into(),
+            bucket_start: "2024-02-29".into(),
+            from_unit: TemporalUnit::Day,
+            to_unit: Some(TemporalUnit::Hour),
+        },
+    )
+    .expect("leap zoom");
+    let leap_pg = compile_mbql(&leap_zoom, Dialect::Postgres).expect("leap pg");
+    assert_eq!(
+        leap_pg.params,
+        vec![
+            SqlValue::Text("paid".into()),
+            SqlValue::Text("2024-02-29".into()),
+            SqlValue::Text("2024-03-01".into()),
+        ]
+    );
+
+    // 2. Cell filter by clicked value
+    let cell_filtered = build_drill_through_query(
+        &base,
+        &DrillThroughAction::CellFilter {
+            field: "user_id".into(),
+            value: json!(1),
+            operator: None,
+        },
+    )
+    .expect("cell filter");
+    let r_cell = engine.execute_mbql(&cell_filtered).expect("exec cell");
+    assert_eq!(
+        r_cell.data.rows,
+        vec![
+            vec![json!("2025-01-01"), json!(200.0)],
+            vec![json!("2025-02-01"), json!(300.0)],
+        ]
+    );
+
+    // 3. View underlying raw rows (strips aggregation & breakout, keeps filters)
+    let underlying = build_drill_through_query(
+        &zoomed,
+        &DrillThroughAction::ViewUnderlying {
+            filters: vec![json!(["=", ["field", "user_id"], 1])],
+            limit: Some(10),
+        },
+    )
+    .expect("underlying");
+    let r_raw = engine.execute_mbql(&underlying).expect("exec raw");
+    assert_eq!(r_raw.row_count, 1);
+    assert_eq!(r_raw.data.rows[0][0], json!(102));
+
+    // Rejects invalid drill operator
+    assert!(matches!(
+        build_drill_through_query(
+            &base,
+            &DrillThroughAction::CellFilter {
+                field: "status".into(),
+                value: json!("paid"),
+                operator: Some("OR 1=1".into()),
+            }
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ));
+}
+
+#[test]
+fn native_field_filters_and_sqli_torture() {
+    let tpl =
+        "SELECT id, status FROM orders WHERE {{status_ff}} [[AND {{note_ff}}]] ORDER BY id ASC";
+    let mut tags = BTreeMap::new();
+    tags.insert(
+        "status_ff".into(),
+        TemplateTag {
+            name: "status_ff".into(),
+            param_type: Some(NativeParamType::Dimension),
+            required: None,
+            default: None,
+            dimension: Some(json!(["field", "status"])),
+            table: Some("orders".into()),
+        },
+    );
+    tags.insert(
+        "note_ff".into(),
+        TemplateTag {
+            name: "note_ff".into(),
+            param_type: Some(NativeParamType::Dimension),
+            required: None,
+            default: None,
+            dimension: Some(json!(["field", "note"])),
+            table: None,
+        },
+    );
+
+    // Unbound Field Filter outside [[...]] -> `1 = 1`; inside [[...]] -> dropped
+    let c_empty = compile_native_sql(tpl, &BTreeMap::new(), &tags, Dialect::Postgres)
+        .expect("unbound field filter");
+    assert_eq!(
+        c_empty.sql,
+        "SELECT id, status FROM orders WHERE 1 = 1 ORDER BY id ASC"
+    );
+    assert!(c_empty.params.is_empty());
+
+    // Bound with array + adversarial SQLi contains filter
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "status_ff".into(),
+        json!(["paid", "'; DROP TABLE orders; --"]),
+    );
+    vars.insert(
+        "note_ff".into(),
+        json!({"operator": "contains", "value": "vip' OR '1'='1", "case-sensitive": false}),
+    );
+    let c_bound = compile_native_sql(tpl, &vars, &tags, Dialect::Postgres).expect("bound ff");
+    assert_eq!(
+        c_bound.sql,
+        r#"SELECT id, status FROM orders WHERE "orders"."status" IN ($1, $2) AND "note" ILIKE $3 ORDER BY id ASC"#
+    );
+    assert!(!c_bound.sql.contains("DROP TABLE"));
+    assert_eq!(c_bound.params.len(), 3);
+
+    // NUL byte in MBQL table/field/alias rejected
+    assert!(matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders\0evil"}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ));
+    assert!(matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders", "fields": [["field", "id\0drop"]]}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ));
+    // Unknown join-alias even when query has NO joins rejected
+    assert!(matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders", "fields": [["field", "id", {"join-alias": "ghost"}]]}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ));
+    // Invalid as-of date in time-interval rejected
+    assert!(matches!(
+        compile_mbql(
+            &json!({"query": {"source-table": "orders", "filter": ["time-interval", ["field", "created_at"], -7, "day", {"as-of": "2025-01-01'; DROP TABLE orders;--"}]}}),
+            Dialect::Postgres
+        ),
+        Err(QueryError::InvalidMbql(_))
+    ));
+
+    // Native SQL analyzer catches quoted-alias comma joins and PostgreSQL COPY / DO / SET
+    let a1 = analyze_native_sql(r#"SELECT * FROM "orders" "o", "secret_payroll""#);
+    assert!(a1.tables.contains("orders"));
+    assert!(a1.tables.contains("secret_payroll"));
+    assert!(analyze_native_sql("COPY orders TO PROGRAM 'id'").is_write_or_ddl);
+    assert!(analyze_native_sql("DO $$ BEGIN DROP TABLE orders; END $$").is_write_or_ddl);
+    assert!(analyze_native_sql("SET ROLE superuser").is_write_or_ddl);
+}
+
+#[test]
+fn csv_and_xlsx_formula_injection_neutralization() {
+    let ds = DatasetResponse {
+        data: DatasetData {
+            cols: vec![
+                DatasetColumn {
+                    name: "id".into(),
+                    display_name: "id".into(),
+                    base_type: "type/Integer".into(),
+                    effective_type: "type/Integer".into(),
+                    source: "native".into(),
+                },
+                DatasetColumn {
+                    name: "=EVIL_HDR()".into(),
+                    display_name: "=EVIL_HDR()".into(),
+                    base_type: "type/Text".into(),
+                    effective_type: "type/Text".into(),
+                    source: "native".into(),
+                },
+                DatasetColumn {
+                    name: "delta".into(),
+                    display_name: "delta".into(),
+                    base_type: "type/Float".into(),
+                    effective_type: "type/Float".into(),
+                    source: "native".into(),
+                },
+            ],
+            rows: vec![
+                vec![json!(1), json!("=CMD|' /C calc'!A0"), json!(-42.5)],
+                vec![json!(2), json!("+1+1"), json!(10.0)],
+                vec![json!(3), json!("-2+3"), json!(0.0)],
+                vec![json!(4), json!("@SUM(A1:A5)"), json!(5.0)],
+                vec![json!(5), json!("\t=HYPERLINK(\"http://evil\")"), json!(1.0)],
+                vec![json!(6), json!("\r=1+1"), json!(2.0)],
+                vec![json!(7), json!("normal safe text"), json!(3.0)],
+            ],
+            native_form: NativeForm {
+                query: "SELECT 1".into(),
+                params: Vec::new(),
+            },
+        },
+        row_count: 7,
+        status: "completed".into(),
+        running_time: 0,
+    };
+
+    let csv = dataset_to_csv(&ds).expect("safe csv");
+    assert!(csv.starts_with("id,'=EVIL_HDR(),delta\n"));
+    assert!(csv.contains("1,'=CMD|' /C calc'!A0,-42.5\n"));
+    assert!(csv.contains("2,'+1+1,10.0\n") || csv.contains("2,'+1+1,10\n"));
+    assert!(csv.contains("3,'-2+3,"));
+    assert!(csv.contains("4,'@SUM(A1:A5),"));
+    assert!(csv.contains("5,\"'\t=HYPERLINK"));
+    assert!(csv.contains("6,\"'\r=1+1"));
+    assert!(csv.contains("7,normal safe text,"));
+
+    // Opt-out mode preserves raw values when explicitly disabled
+    let raw_csv = dataset_to_csv_with_options(
+        &ds,
+        ExportOptions {
+            neutralize_formulas: false,
+        },
+    )
+    .expect("raw csv");
+    assert!(raw_csv.starts_with("id,=EVIL_HDR(),delta\n"));
+    assert!(raw_csv.contains("1,=CMD|' /C calc'!A0,-42.5\n"));
+
+    // XLSX neutralizes formula strings and headers while keeping numeric cells as `<v>-42.5</v>`
+    let xlsx = dataset_to_xlsx(&ds).expect("safe xlsx");
+    assert!(xlsx.starts_with(b"PK\x03\x04"));
+    let xlsx_txt = String::from_utf8_lossy(&xlsx);
+    assert!(xlsx_txt.contains("&apos;=EVIL_HDR()"));
+    assert!(xlsx_txt.contains("&apos;=CMD|"));
+    assert!(xlsx_txt.contains("&apos;+1+1"));
+    assert!(xlsx_txt.contains("&apos;-2+3"));
+    assert!(xlsx_txt.contains("&apos;@SUM(A1:A5)"));
+    assert!(xlsx_txt.contains("<v>-42.5</v>"));
+    assert!(xlsx_txt.contains("normal safe text"));
+
+    let raw_xlsx = dataset_to_xlsx_with_options(
+        &ds,
+        ExportOptions {
+            neutralize_formulas: false,
+        },
+    )
+    .expect("raw xlsx");
+    let raw_xlsx_txt = String::from_utf8_lossy(&raw_xlsx);
+    assert!(raw_xlsx_txt.contains("<t>=EVIL_HDR()</t>"));
+}
+
+#[test]
+fn auth_constant_time_session_expiry_revocation_and_private_collections() {
+    let catalog = Catalog::in_memory().expect("catalog");
+    let alice = catalog
+        .create_user("alice@sec.local", "Alice", "A", "StrongPass1!", false)
+        .expect("alice");
+    let bob = catalog
+        .create_user("bob@sec.local", "Bob", "B", "StrongPass2!", false)
+        .expect("bob");
+
+    // Constant-time session hash verification
+    let sess = catalog
+        .authenticate("alice@sec.local", "StrongPass1!", 3600)
+        .expect("login");
+    let digest = hash_session_token(&sess.id);
+    assert_ne!(digest, sess.id);
+    assert!(verify_session_token_hash(&sess.id, &digest));
+    assert!(!verify_session_token_hash("tampered-token", &digest));
+    assert!(constant_time_eq(digest.as_bytes(), digest.as_bytes()));
+
+    // Immediate expiry via exact TTL = 0
+    let expired_sess = catalog
+        .authenticate_with_exact_ttl("alice@sec.local", "StrongPass1!", 0)
+        .expect("zero ttl");
+    assert!(matches!(
+        catalog.get_user_by_session(&expired_sess.id),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // Revoking all sessions invalidates active token immediately
+    assert_eq!(catalog.revoke_all_user_sessions(alice.id).expect("rev"), 1);
+    assert!(matches!(
+        catalog.get_user_by_session(&sess.id),
+        Err(QueryError::Unauthorized(_))
+    ));
+
+    // Deactivating user blocks future logins
+    catalog.set_user_active(bob.id, false).expect("disable");
+    assert!(matches!(
+        catalog.authenticate("bob@sec.local", "StrongPass2!", 3600),
+        Err(QueryError::Unauthorized(_))
+    ));
+    catalog.set_user_active(bob.id, true).expect("reenable");
+
+    // Private collections: personal collection + group-restricted collection
+    let grp_a = catalog.create_group("Team A").expect("ga");
+    let grp_b = catalog.create_group("Team B").expect("gb");
+    catalog.add_user_to_group(alice.id, grp_a.id).expect("ma");
+    catalog.add_user_to_group(bob.id, grp_b.id).expect("mb");
+    let alice = catalog.get_user(alice.id).expect("ua");
+    let bob = catalog.get_user(bob.id).expect("ub");
+
+    let alice_personal = catalog
+        .create_personal_collection(alice.id, "Alice Personal", None, None)
+        .expect("personal");
+    assert!(catalog
+        .authorize_collection_access(
+            Some(&alice),
+            Some(alice_personal.id),
+            PermissionLevel::Write
+        )
+        .is_ok());
+    assert!(matches!(
+        catalog.authorize_collection_access(
+            Some(&bob),
+            Some(alice_personal.id),
+            PermissionLevel::Read
+        ),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    let team_b_col = catalog
+        .create_collection("Team B Private", None, None, None)
+        .expect("tb col");
+    catalog
+        .set_collection_permission(grp_b.id, team_b_col.id, PermissionLevel::Write)
+        .expect("tb perm");
+    assert!(catalog
+        .authorize_collection_access(Some(&bob), Some(team_b_col.id), PermissionLevel::Read)
+        .is_ok());
+    assert!(matches!(
+        catalog.authorize_collection_access(
+            Some(&alice),
+            Some(team_b_col.id),
+            PermissionLevel::Read
+        ),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Deterministic tenant-isolated cache keys & explicit invalidation
+    let compiled = compile_mbql(
+        &json!({"query": {"source-table": "orders"}}),
+        Dialect::Postgres,
+    )
+    .expect("compiled");
+    let sb_a = vec![ActiveSandbox {
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_value: SqlValue::Text("acme".into()),
+        allowed_fields: None,
+    }];
+    let sb_b = vec![ActiveSandbox {
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_value: SqlValue::Text("globex".into()),
+        allowed_fields: None,
+    }];
+    let k_a = build_query_cache_key(1, Dialect::Postgres, &compiled, &[grp_a.id], false, &sb_a);
+    let k_b = build_query_cache_key(1, Dialect::Postgres, &compiled, &[grp_b.id], false, &sb_b);
+    assert_ne!(k_a, k_b);
+    assert!(k_a.starts_with("db:1|"));
+
+    let mut cache = QueryCache::new(16, Duration::from_secs(60));
+    let dummy_resp = DatasetResponse {
+        data: DatasetData {
+            rows: vec![vec![json!(1)]],
+            cols: Vec::new(),
+            native_form: NativeForm {
+                query: compiled.sql.clone(),
+                params: Vec::new(),
+            },
+        },
+        row_count: 1,
+        status: "completed".into(),
+        running_time: 0,
+    };
+    cache.put(k_a.clone(), dummy_resp.clone());
+    cache.put(k_b.clone(), dummy_resp);
+    assert_eq!(cache.invalidate_database(1), 2);
+    assert!(cache.get(&k_a).is_none());
+    assert_eq!(cache.stats().invalidations, 2);
+}
+
+fn arb_adversarial_json() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        (-1000i64..1000i64).prop_map(|i| json!(i)),
+        prop_oneof![
+            Just("field".to_string()),
+            Just("case".to_string()),
+            Just("coalesce".to_string()),
+            Just("regex-match-first".to_string()),
+            Just("datetime-add".to_string()),
+            Just("datediff".to_string()),
+            Just("offset".to_string()),
+            Just("'; DROP TABLE orders; --".to_string()),
+            Just("card__1".to_string()),
+            Just("bad\0ident".to_string()),
+            ".{0,24}",
+        ]
+        .prop_map(Value::String),
+    ];
+    leaf.prop_recursive(5, 48, 5, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..5).prop_map(Value::Array),
+            prop::collection::btree_map(
+                prop_oneof![
+                    Just("source-table".to_string()),
+                    Just("source-query".to_string()),
+                    Just("fields".to_string()),
+                    Just("filter".to_string()),
+                    Just("breakout".to_string()),
+                    Just("aggregation".to_string()),
+                    Just("expressions".to_string()),
+                    Just("order-by".to_string()),
+                    Just("joins".to_string()),
+                    Just("stages".to_string()),
+                    Just("query".to_string()),
+                    "[a-z_-]{1,10}",
+                ],
+                inner,
+                0..4,
+            )
+            .prop_map(|m| Value::Object(m.into_iter().collect())),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn prop_adversarial_mbql_json_tree_never_panics(tree in arb_adversarial_json()) {
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let _ = compile_mbql(&tree, dialect);
+        }
+    }
+
+    #[test]
+    fn prop_native_field_filter_sqli_always_parameterized(
+        payload in "[a-zA-Z0-9 '\"`;()=*_/-]{1,40}"
+    ) {
+        let tpl = "SELECT * FROM orders WHERE {{ff}} [[AND status = {{st}}]]";
+        let mut tags = BTreeMap::new();
+        tags.insert("ff".into(), TemplateTag {
+            name: "ff".into(),
+            param_type: Some(NativeParamType::Dimension),
+            required: None,
+            default: None,
+            dimension: Some(json!(["field", "note"])),
+            table: Some("orders".into()),
+        });
+        let mut vars = BTreeMap::new();
+        let marked = format!("SQLI_MARK_{payload}_DROP_TABLE");
+        vars.insert("ff".into(), json!({"operator": "contains", "value": marked}));
+        vars.insert("st".into(), json!(marked));
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            let compiled = compile_native_sql(tpl, &vars, &tags, dialect).expect("ff compiles");
+            prop_assert!(!compiled.sql.contains("SQLI_MARK_"));
+            prop_assert_eq!(compiled.params.len(), 2);
+        }
+    }
+
+    #[test]
+    fn prop_csv_xlsx_formula_injection_always_neutralized(
+        prefix in prop_oneof![Just('='), Just('+'), Just('-'), Just('@'), Just('\t'), Just('\r')],
+        tail in "[a-zA-Z0-9 ()'\"_,;|&<>]{0,30}"
+    ) {
+        let cell = format!("{prefix}{tail}");
+        let sanitized = sanitize_spreadsheet_cell(&cell);
+        prop_assert!(sanitized.starts_with('\''));
+
+        let ds = DatasetResponse {
+            data: DatasetData {
+                cols: vec![DatasetColumn {
+                    name: "c".into(),
+                    display_name: "c".into(),
+                    base_type: "type/Text".into(),
+                    effective_type: "type/Text".into(),
+                    source: "native".into(),
+                }],
+                rows: vec![vec![Value::String(cell)]],
+                native_form: NativeForm { query: "SELECT 1".into(), params: Vec::new() },
+            },
+            row_count: 1,
+            status: "completed".into(),
+            running_time: 0,
+        };
+        let csv = dataset_to_csv(&ds).expect("csv");
+        let data_line = csv.lines().nth(1).unwrap_or("");
+        prop_assert!(data_line.starts_with('\'') || data_line.starts_with("\"'"));
+        let xlsx = dataset_to_xlsx(&ds).expect("xlsx");
+        prop_assert!(xlsx.starts_with(b"PK\x03\x04"));
+        let txt = String::from_utf8_lossy(&xlsx);
+        prop_assert!(txt.contains("<t>&apos;"));
+    }
+
+    #[test]
+    fn prop_json_nesting_depth_enforces_bound(depth in 1usize..50) {
+        let mut payload = String::new();
+        for _ in 0..depth {
+            payload.push('[');
+        }
+        payload.push('1');
+        for _ in 0..depth {
+            payload.push(']');
+        }
+        let res = validate_json_nesting_depth(payload.as_bytes(), 32);
+        if depth <= 32 {
+            prop_assert!(res.is_ok());
+        } else {
+            prop_assert!(res.is_err());
+        }
+    }
 }

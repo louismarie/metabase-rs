@@ -1,0 +1,4 @@
+{
+  "kind": "private_collections_rbac",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, revenue REAL NOT NULL); INSERT INTO orders VALUES (1, 'acme', 100.0), (2, 'globex', 200.0);"
+}

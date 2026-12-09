@@ -2,6 +2,7 @@ use crate::dialect::Dialect;
 use crate::error::QueryError;
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::security::sanitize_spreadsheet_cell;
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,22 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
+
+/// Options controlling CSV and XLSX spreadsheet exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Neutralize leading formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`) in exported string
+    /// cells and headers by prefixing a single quote (`'`). Enabled by default.
+    pub neutralize_formulas: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            neutralize_formulas: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatasetColumn {
@@ -397,10 +414,26 @@ pub fn compile_dataset_request(req: &Value, dialect: Dialect) -> Result<Compiled
     }
 }
 
-struct ParsedNativeRequest {
-    template: String,
-    tags: BTreeMap<String, TemplateTag>,
-    vars: BTreeMap<String, Value>,
+pub(crate) struct ParsedNativeRequest {
+    pub(crate) template: String,
+    pub(crate) tags: BTreeMap<String, TemplateTag>,
+    pub(crate) vars: BTreeMap<String, Value>,
+}
+
+pub(crate) fn extract_native_request_with_params(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ParsedNativeRequest, QueryError> {
+    let mut parsed = extract_native_request(obj)?;
+    if let Some(params_arr) = obj.get("parameters").and_then(Value::as_array) {
+        for p in params_arr {
+            if let Some(name) = extract_parameter_tag_name(p) {
+                if let Some(val) = p.get("value") {
+                    parsed.vars.insert(name, val.clone());
+                }
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn extract_native_request(
@@ -469,8 +502,11 @@ fn extract_parameter_tag_name(param: &Value) -> Option<String> {
         return Some(name.to_string());
     }
     let target = obj.get("target")?.as_array()?;
-    // ["variable", ["template-tag", "name"]]
-    if target.first().and_then(Value::as_str) == Some("variable") {
+    // ["variable", ["template-tag", "name"]] or ["dimension", ["template-tag", "name"]]
+    if matches!(
+        target.first().and_then(Value::as_str),
+        Some("variable" | "dimension")
+    ) {
         let inner = target.get(1)?.as_array()?;
         if inner.first().and_then(Value::as_str) == Some("template-tag") {
             return inner.get(1)?.as_str().map(ToString::to_string);
@@ -530,10 +566,20 @@ fn resolve_metabase_type(decl: Option<&str>, runtime: Option<&'static str>) -> &
     runtime.unwrap_or("type/*")
 }
 
-/// Stream a `DatasetResponse` as RFC 4180 CSV matching Metabase `/api/dataset/csv`.
+/// Stream a `DatasetResponse` as RFC 4180 CSV matching Metabase `/api/dataset/csv` with
+/// spreadsheet formula-injection neutralization enabled by default.
 pub fn write_dataset_csv<W: Write>(
     dataset: &DatasetResponse,
     writer: &mut W,
+) -> Result<(), QueryError> {
+    write_dataset_csv_with_options(dataset, writer, ExportOptions::default())
+}
+
+/// Stream a `DatasetResponse` as RFC 4180 CSV with explicit `ExportOptions`.
+pub fn write_dataset_csv_with_options<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+    options: ExportOptions,
 ) -> Result<(), QueryError> {
     for (idx, col) in dataset.data.cols.iter().enumerate() {
         if idx > 0 {
@@ -541,7 +587,12 @@ pub fn write_dataset_csv<W: Write>(
                 .write_all(b",")
                 .map_err(|e| QueryError::Io(e.to_string()))?;
         }
-        write_csv_field(&col.display_name, writer)?;
+        if options.neutralize_formulas {
+            let safe = sanitize_spreadsheet_cell(&col.display_name);
+            write_csv_field(&safe, writer)?;
+        } else {
+            write_csv_field(&col.display_name, writer)?;
+        }
     }
     writer
         .write_all(b"\n")
@@ -554,8 +605,16 @@ pub fn write_dataset_csv<W: Write>(
                     .write_all(b",")
                     .map_err(|e| QueryError::Io(e.to_string()))?;
             }
-            let text = json_cell_to_csv_text(cell);
-            write_csv_field(&text, writer)?;
+            match cell {
+                Value::String(s) if options.neutralize_formulas => {
+                    let safe = sanitize_spreadsheet_cell(s);
+                    write_csv_field(&safe, writer)?;
+                }
+                _ => {
+                    let text = json_cell_to_csv_text(cell);
+                    write_csv_field(&text, writer)?;
+                }
+            }
         }
         writer
             .write_all(b"\n")
@@ -566,8 +625,15 @@ pub fn write_dataset_csv<W: Write>(
 }
 
 pub fn dataset_to_csv(dataset: &DatasetResponse) -> Result<String, QueryError> {
+    dataset_to_csv_with_options(dataset, ExportOptions::default())
+}
+
+pub fn dataset_to_csv_with_options(
+    dataset: &DatasetResponse,
+    options: ExportOptions,
+) -> Result<String, QueryError> {
     let mut buf = Vec::new();
-    write_dataset_csv(dataset, &mut buf)?;
+    write_dataset_csv_with_options(dataset, &mut buf, options)?;
     String::from_utf8(buf).map_err(|e| QueryError::Serialization(e.to_string()))
 }
 

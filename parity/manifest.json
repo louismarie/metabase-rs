@@ -278,6 +278,102 @@
       "category": "End-to-End BI",
       "description": "Full BI pipeline: multi-DB catalog, saved model, derived card, dashboard params, alert & audit trail",
       "fixture": "fixtures/46_live_sqlite_multidb_card_dashboard_alert_e2e.json"
+    },
+    {
+      "id": "47_mbql_regex_match_first_all_dialects",
+      "category": "Expressions",
+      "description": "MBQL regex-match-first parameterized extraction across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/47_mbql_regex_match_first_all_dialects.json"
+    },
+    {
+      "id": "48_mbql_datetime_add_datediff_all_dialects",
+      "category": "Temporal Math",
+      "description": "MBQL datetime-add, datetime-subtract, and datediff alias across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/48_mbql_datetime_add_datediff_all_dialects.json"
+    },
+    {
+      "id": "49_mbql_window_offset_lag_lead_dialects",
+      "category": "Window Functions",
+      "description": "MBQL offset window function (LAG/LEAD) combined with cum-sum across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/49_mbql_window_offset_lag_lead_dialects.json"
+    },
+    {
+      "id": "50_live_sqlite_window_offset_and_datetime_add",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of offset (LAG/LEAD), datetime-add, and datediff expressions",
+      "fixture": "fixtures/50_live_sqlite_window_offset_and_datetime_add.json"
+    },
+    {
+      "id": "51_native_field_filters_and_optional_clauses",
+      "category": "Native SQL",
+      "description": "Native SQL Field Filters (type=dimension: IN, between, contains/ILIKE, unbound 1=1) with SQLi safety",
+      "fixture": "fixtures/51_native_field_filters_and_optional_clauses.json"
+    },
+    {
+      "id": "52_live_sqlite_native_field_filters",
+      "category": "Live Execution",
+      "description": "Live SQLite execution of Native SQL Field Filters with parameter targets & optional clauses",
+      "fixture": "fixtures/52_live_sqlite_native_field_filters.json"
+    },
+    {
+      "id": "53_nested_cte_models_transitive_sandboxing",
+      "category": "Transitive Sandbox",
+      "description": "Multi-level nested card__<id> SQL CTE models inheriting transitive row-level & field-level sandboxing",
+      "fixture": "fixtures/53_nested_cte_models_transitive_sandboxing.json"
+    },
+    {
+      "id": "54_native_model_cte_transitive_sandboxing",
+      "category": "Transitive Sandbox",
+      "description": "Native SQL Saved Model compiled as CTE with transitive row-level & field-level sandbox enforcement",
+      "fixture": "fixtures/54_native_model_cte_transitive_sandboxing.json"
+    },
+    {
+      "id": "55_interactive_drill_through_cell_zoom_underlying",
+      "category": "Drill-Through",
+      "description": "Interactive drill-through API: zoom-time-bucket, cell-filter, and view-underlying live execution",
+      "fixture": "fixtures/55_interactive_drill_through_cell_zoom_underlying.json"
+    },
+    {
+      "id": "56_cross_tenant_cache_isolation_and_invalidation",
+      "category": "Cache Security",
+      "description": "Deterministic SHA-256 tenant/sandbox cache key isolation, TTL expiry, and explicit DB invalidation",
+      "fixture": "fixtures/56_cross_tenant_cache_isolation_and_invalidation.json"
+    },
+    {
+      "id": "57_csv_xlsx_formula_injection_defense",
+      "category": "Export Security",
+      "description": "CSV and OpenXML XLSX formula-injection neutralization (=, +, -, @, \\t, \\r) preserving numeric cells",
+      "fixture": "fixtures/57_csv_xlsx_formula_injection_defense.json"
+    },
+    {
+      "id": "58_sqli_torture_mbql_identifiers_and_native_analyzer",
+      "category": "Security / SQLi",
+      "description": "SQLi torture: NUL-byte rejection, join-alias validation, quoted-alias comma joins & PG COPY/DO/SET blocks",
+      "fixture": "fixtures/58_sqli_torture_mbql_identifiers_and_native_analyzer.json"
+    },
+    {
+      "id": "59_auth_session_hashing_expiry_and_revocation",
+      "category": "Auth Security",
+      "description": "SHA-256 constant-time session token hashing, zero-TTL expiry, bulk revocation & account deactivation",
+      "fixture": "fixtures/59_auth_session_hashing_expiry_and_revocation.json"
+    },
+    {
+      "id": "60_private_collections_horizontal_privilege_escalation",
+      "category": "RBAC Security",
+      "description": "Horizontal privilege escalation defense across private/personal collections and nested model references",
+      "fixture": "fixtures/60_private_collections_horizontal_privilege_escalation.json"
+    },
+    {
+      "id": "61_json_nesting_depth_dos_defense",
+      "category": "DoS Hardening",
+      "description": "Strict pre-parse JSON nesting depth validation rejecting deeply nested JSON bombs (> 32 levels)",
+      "fixture": "fixtures/61_json_nesting_depth_dos_defense.json"
+    },
+    {
+      "id": "62_postgres_mbql_advanced_expressions_windows_cte",
+      "category": "PostgreSQL Dialect",
+      "description": "PostgreSQL compilation of CASE breakout + cum-sum + offset (LAG) with deterministic $1..$N parameter reuse",
+      "fixture": "fixtures/62_postgres_mbql_advanced_expressions_windows_cte.json"
     }
   ]
 }

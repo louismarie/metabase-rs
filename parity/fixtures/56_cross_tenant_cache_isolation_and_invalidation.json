@@ -1,0 +1,4 @@
+{
+  "kind": "cross_tenant_cache_isolation",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, revenue REAL NOT NULL); INSERT INTO orders VALUES (1, 'acme', 300.0), (2, 'acme', 200.0), (3, 'globex', 900.0);"
+}

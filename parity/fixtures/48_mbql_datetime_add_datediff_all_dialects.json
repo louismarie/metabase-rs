@@ -1,0 +1,45 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "expressions": {
+        "due_date": ["datetime-add", ["field", "order_date"], 30, "day"],
+        "reminder_date": ["datetime-subtract", ["field", "order_date"], 1, "week"],
+        "lead_days": ["datediff", ["field", "order_date"], ["field", "shipped_date"], "day"]
+      },
+      "fields": [
+        ["expression", "due_date"],
+        ["expression", "reminder_date"],
+        ["expression", "lead_days"]
+      ]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "(CAST(\"order_date\" AS TIMESTAMP) + INTERVAL '30 day') AS \"due_date\"",
+        "(CAST(\"order_date\" AS TIMESTAMP) - INTERVAL '7 day') AS \"reminder_date\"",
+        "(CAST(\"shipped_date\" AS DATE) - CAST(\"order_date\" AS DATE)) AS \"lead_days\""
+      ],
+      "expected_params": []
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "datetime(\"order_date\", '+30 days') AS \"due_date\"",
+        "datetime(\"order_date\", '-7 days') AS \"reminder_date\"",
+        "CAST(julianday(\"shipped_date\") - julianday(\"order_date\") AS INTEGER) AS \"lead_days\""
+      ],
+      "expected_params": []
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "DATE_ADD(`order_date`, INTERVAL 30 DAY) AS `due_date`",
+        "DATE_SUB(`order_date`, INTERVAL 7 DAY) AS `reminder_date`",
+        "TIMESTAMPDIFF(DAY, `order_date`, `shipped_date`) AS `lead_days`"
+      ],
+      "expected_params": []
+    }
+  }
+}

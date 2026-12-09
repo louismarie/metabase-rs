@@ -1,0 +1,4 @@
+{
+  "kind": "formula_injection_defense",
+  "setup_sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, amount REAL NOT NULL); INSERT INTO notes VALUES (1, '=CMD|calc', -42.5), (2, '+1+1', 10.0), (3, '-2+3', 5.0), (4, '@SUM(A1:A5)', 1.0), (5, char(9) || '=1+1', 2.0), (6, 'safe text', 3.0);"
+}

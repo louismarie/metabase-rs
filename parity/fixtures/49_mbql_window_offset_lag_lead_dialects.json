@@ -1,0 +1,43 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "filter": ["=", ["field", "status"], "paid"],
+      "breakout": [["field", "created_at", {"temporal-unit": "month"}]],
+      "aggregation": [
+        ["sum", ["field", "revenue"]],
+        ["cum-sum", ["field", "revenue"]],
+        ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], -1], {"display-name": "prev_month_rev"}],
+        ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], 1], {"display-name": "next_month_rev"}]
+      ],
+      "order-by": [["asc", ["field", "created_at", {"temporal-unit": "month"}]]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "DATE_TRUNC('month', \"created_at\") AS \"created_at\"",
+        "SUM(SUM(\"revenue\")) OVER (ORDER BY DATE_TRUNC('month', \"created_at\") ROWS UNBOUNDED PRECEDING) AS \"cum_sum\"",
+        "LAG(SUM(\"revenue\"), 1) OVER (ORDER BY DATE_TRUNC('month', \"created_at\")) AS \"prev_month_rev\"",
+        "LEAD(SUM(\"revenue\"), 1) OVER (ORDER BY DATE_TRUNC('month', \"created_at\")) AS \"next_month_rev\""
+      ],
+      "expected_params": ["paid"]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "LAG(SUM(\"revenue\"), 1) OVER (ORDER BY strftime('%Y-%m-01', \"created_at\")) AS \"prev_month_rev\"",
+        "LEAD(SUM(\"revenue\"), 1) OVER (ORDER BY strftime('%Y-%m-01', \"created_at\")) AS \"next_month_rev\""
+      ],
+      "expected_params": ["paid"]
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "LAG(SUM(`revenue`), 1) OVER (ORDER BY DATE_FORMAT(`created_at`, '%Y-%m-01')) AS `prev_month_rev`",
+        "LEAD(SUM(`revenue`), 1) OVER (ORDER BY DATE_FORMAT(`created_at`, '%Y-%m-01')) AS `next_month_rev`"
+      ],
+      "expected_params": ["paid"]
+    }
+  }
+}

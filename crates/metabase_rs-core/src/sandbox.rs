@@ -303,14 +303,25 @@ fn check_field_refs_in_value(
     Ok(())
 }
 
-/// Wrap a compiled native SQL statement with parameterized row-level sandbox predicates:
-/// `SELECT * FROM (<inner_sql>) AS "_mb_sandbox" WHERE "<col>" = $N`.
+/// Wrap a compiled native SQL statement with parameterized row-level sandbox predicates
+/// (and column-level field projection when `allowed_fields` is configured):
+/// `SELECT <cols_or_*> FROM (<inner_sql>) AS "_mb_sandbox" WHERE "<col>" = $N`.
 ///
 /// Works across PostgreSQL (`$N`), SQLite (`?`), and MySQL (`` `col` = ? ``) without ever
 /// interpolating raw values into SQL.
 pub fn wrap_native_sql_with_sandboxes(
     compiled: &CompiledSql,
     sandboxes: &[ActiveSandbox],
+) -> CompiledSql {
+    wrap_native_sql_with_sandboxes_offset(compiled, sandboxes, 0)
+}
+
+/// Like `wrap_native_sql_with_sandboxes`, shifting newly added PostgreSQL `$N` placeholders by
+/// `param_offset` (used when embedding a sandboxed native model inside a multi-CTE query).
+pub fn wrap_native_sql_with_sandboxes_offset(
+    compiled: &CompiledSql,
+    sandboxes: &[ActiveSandbox],
+    param_offset: usize,
 ) -> CompiledSql {
     if sandboxes.is_empty() {
         return compiled.clone();
@@ -320,9 +331,26 @@ pub fn wrap_native_sql_with_sandboxes(
     let mut params = compiled.params.clone();
     let mut clauses = Vec::with_capacity(sandboxes.len());
 
+    // Compute intersection of any configured `allowed_fields` whitelists.
+    let mut allowed_set: Option<BTreeSet<String>> = None;
+    let mut allowed_ordered: Option<Vec<String>> = None;
+
     // Deduplicate identical (column_name, value) predicates deterministically.
     let mut seen_cols: BTreeSet<String> = BTreeSet::new();
     for sb in sandboxes {
+        if let Some(fields) = &sb.allowed_fields {
+            let set: BTreeSet<String> = fields
+                .iter()
+                .map(|f| f.trim().to_ascii_lowercase())
+                .collect();
+            allowed_set = Some(match allowed_set {
+                Some(existing) => existing.intersection(&set).cloned().collect(),
+                None => set,
+            });
+            if allowed_ordered.is_none() {
+                allowed_ordered = Some(fields.clone());
+            }
+        }
         let col_key = format!(
             "{}={}",
             sb.column_name.to_ascii_lowercase(),
@@ -332,14 +360,42 @@ pub fn wrap_native_sql_with_sandboxes(
             continue;
         }
         params.push(sb.attribute_value.clone());
-        let ph = compiled.dialect.placeholder(params.len());
+        let ph = compiled.dialect.placeholder(param_offset + params.len());
         let qcol = compiled.dialect.quote_ident(&sb.column_name);
         clauses.push(format!("{qcol} = {ph}"));
     }
 
+    let is_select_star = {
+        let upper = inner.to_ascii_uppercase();
+        upper.starts_with("SELECT * ")
+            || upper.starts_with("SELECT *\n")
+            || upper.starts_with("SELECT *\t")
+            || upper.starts_with("SELECT DISTINCT * ")
+    };
+
+    let projection = if is_select_star {
+        match (allowed_ordered, allowed_set) {
+            (Some(ordered), Some(set)) => {
+                let cols: Vec<String> = ordered
+                    .into_iter()
+                    .filter(|f| set.contains(&f.trim().to_ascii_lowercase()))
+                    .map(|f| compiled.dialect.quote_ident(f.trim()))
+                    .collect();
+                if cols.is_empty() {
+                    "*".to_string()
+                } else {
+                    cols.join(", ")
+                }
+            }
+            _ => "*".to_string(),
+        }
+    } else {
+        "*".to_string()
+    };
+
     let alias = compiled.dialect.quote_ident("_mb_sandbox");
     let wrapped_sql = format!(
-        "SELECT * FROM ({inner}) AS {alias} WHERE {}",
+        "SELECT {projection} FROM ({inner}) AS {alias} WHERE {}",
         clauses.join(" AND ")
     );
 

@@ -18,6 +18,19 @@ pub fn compile_native_sql(
     tags: &BTreeMap<String, TemplateTag>,
     dialect: Dialect,
 ) -> Result<CompiledSql, QueryError> {
+    compile_native_sql_with_offset(template, vars, tags, dialect, 0)
+}
+
+/// Compile a Metabase native SQL template starting PostgreSQL `$N` placeholders at `param_offset + 1`.
+/// Supports standard scalar `{{var}}` tags, Field Filters (`type: "dimension"`), and `[[...]]`
+/// optional clauses without ever interpolating raw user values into SQL.
+pub fn compile_native_sql_with_offset(
+    template: &str,
+    vars: &BTreeMap<String, Value>,
+    tags: &BTreeMap<String, TemplateTag>,
+    dialect: Dialect,
+    param_offset: usize,
+) -> Result<CompiledSql, QueryError> {
     let mut out = String::with_capacity(template.len());
     let mut params: Vec<SqlValue> = Vec::new();
     let mut rest = template;
@@ -26,7 +39,15 @@ pub fn compile_native_sql(
         let prefix = rest
             .get(..start)
             .ok_or_else(|| QueryError::InvalidNativeTemplate("invalid slice before '[['".into()))?;
-        render_required_segment(prefix, vars, tags, dialect, &mut out, &mut params)?;
+        render_required_segment(
+            prefix,
+            vars,
+            tags,
+            dialect,
+            param_offset,
+            &mut out,
+            &mut params,
+        )?;
 
         let after_open = rest
             .get(start + 2..)
@@ -41,13 +62,34 @@ pub fn compile_native_sql(
         let clause = after_open
             .get(..end)
             .ok_or_else(|| QueryError::InvalidNativeTemplate("invalid optional clause".into()))?;
+        if clause.contains("[[") {
+            return Err(QueryError::InvalidNativeTemplate(
+                "nested '[[' optional clauses are not supported".to_string(),
+            ));
+        }
 
-        render_optional_clause(clause, vars, tags, dialect, &mut out, &mut params)?;
+        render_optional_clause(
+            clause,
+            vars,
+            tags,
+            dialect,
+            param_offset,
+            &mut out,
+            &mut params,
+        )?;
 
         rest = after_open.get(end + 2..).unwrap_or("");
     }
 
-    render_required_segment(rest, vars, tags, dialect, &mut out, &mut params)?;
+    render_required_segment(
+        rest,
+        vars,
+        tags,
+        dialect,
+        param_offset,
+        &mut out,
+        &mut params,
+    )?;
 
     Ok(CompiledSql {
         dialect,
@@ -99,6 +141,9 @@ fn coerce_param(
         Some(NativeParamType::Number) => coerce_number(name, raw),
         Some(NativeParamType::Text) => coerce_text(name, raw),
         Some(NativeParamType::Date) => coerce_date(name, raw),
+        Some(NativeParamType::Dimension) => Err(QueryError::InvalidNativeTemplate(format!(
+            "dimension tag '{name}' must be rendered as a Field Filter predicate"
+        ))),
         None => SqlValue::from_json(raw),
     }
 }
@@ -192,7 +237,7 @@ fn coerce_date(name: &str, raw: &Value) -> Result<SqlValue, QueryError> {
     }
 }
 
-fn is_valid_iso_date_or_datetime(s: &str) -> bool {
+pub fn is_valid_iso_date_or_datetime(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 10 {
         return false;
@@ -370,6 +415,11 @@ fn parse_clause_pieces(segment: &str) -> Result<Vec<ClausePiece<'_>>, QueryError
                 "empty template tag '{{}}'".to_string(),
             ));
         }
+        if name.contains('\0') {
+            return Err(QueryError::InvalidNativeTemplate(
+                "template tag name cannot contain NUL bytes".to_string(),
+            ));
+        }
         pieces.push(ClausePiece::Var(name));
         rest = after_open.get(ve + 2..).unwrap_or("");
     }
@@ -381,11 +431,186 @@ fn parse_clause_pieces(segment: &str) -> Result<Vec<ClausePiece<'_>>, QueryError
     Ok(pieces)
 }
 
+fn extract_field_filter_column(tag: &TemplateTag, dialect: Dialect) -> Result<String, QueryError> {
+    let dim = tag.dimension.as_ref().ok_or_else(|| {
+        QueryError::InvalidNativeTemplate(format!(
+            "field filter tag '{}' missing 'dimension' field reference",
+            tag.name
+        ))
+    })?;
+
+    let (table_opt, col_name) = match dim {
+        Value::String(col) => (tag.table.clone(), col.clone()),
+        Value::Array(arr) => {
+            if arr.first().and_then(Value::as_str) != Some("field") {
+                return Err(QueryError::InvalidNativeTemplate(format!(
+                    "field filter '{}' dimension array must start with 'field'",
+                    tag.name
+                )));
+            }
+            let col = match arr.get(1) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => {
+                    let id = n.as_u64().ok_or_else(|| {
+                        QueryError::InvalidNativeTemplate(format!(
+                            "field filter '{}' has invalid numeric field id",
+                            tag.name
+                        ))
+                    })?;
+                    format!("field_{id}")
+                }
+                _ => {
+                    return Err(QueryError::InvalidNativeTemplate(format!(
+                        "field filter '{}' missing column name in dimension",
+                        tag.name
+                    )))
+                }
+            };
+            let tbl = tag.table.clone().or_else(|| {
+                arr.get(2)
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("table").or_else(|| o.get("join-alias")))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+            (tbl, col)
+        }
+        _ => {
+            return Err(QueryError::InvalidNativeTemplate(format!(
+                "field filter '{}' dimension must be a column string or ['field', name]",
+                tag.name
+            )))
+        }
+    };
+
+    if col_name.trim().is_empty() || col_name.contains('\0') {
+        return Err(QueryError::InvalidNativeTemplate(format!(
+            "field filter '{}' has invalid column name",
+            tag.name
+        )));
+    }
+    let quoted_col = dialect.quote_ident(&col_name);
+    if let Some(tbl) = table_opt {
+        if tbl.trim().is_empty() || tbl.contains('\0') {
+            return Err(QueryError::InvalidNativeTemplate(format!(
+                "field filter '{}' has invalid table name",
+                tag.name
+            )));
+        }
+        Ok(format!("{}.{quoted_col}", dialect.quote_ident(&tbl)))
+    } else {
+        Ok(quoted_col)
+    }
+}
+
+fn render_field_filter(
+    tag: &TemplateTag,
+    raw: &Value,
+    dialect: Dialect,
+    param_offset: usize,
+    params: &mut Vec<SqlValue>,
+) -> Result<String, QueryError> {
+    let col_sql = extract_field_filter_column(tag, dialect)?;
+    match raw {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Ok("1 = 1".to_string());
+            }
+            let mut phs = Vec::with_capacity(items.len());
+            for item in items {
+                let sv = SqlValue::from_json(item)?;
+                params.push(sv);
+                phs.push(dialect.placeholder(param_offset + params.len()));
+            }
+            if phs.len() == 1 {
+                Ok(format!("{col_sql} = {}", phs[0]))
+            } else {
+                Ok(format!("{col_sql} IN ({})", phs.join(", ")))
+            }
+        }
+        Value::Object(map) => {
+            let op = map
+                .get("operator")
+                .and_then(Value::as_str)
+                .unwrap_or("=")
+                .trim()
+                .to_ascii_lowercase();
+            match op.as_str() {
+                "=" | "!=" | "<" | "<=" | ">" | ">=" => {
+                    let val = map.get("value").ok_or_else(|| {
+                        QueryError::InvalidNativeTemplate(format!(
+                            "field filter '{}' missing 'value'",
+                            tag.name
+                        ))
+                    })?;
+                    let sv = SqlValue::from_json(val)?;
+                    params.push(sv);
+                    let ph = dialect.placeholder(param_offset + params.len());
+                    Ok(format!("{col_sql} {op} {ph}"))
+                }
+                "between" => {
+                    let vals = map.get("values").and_then(Value::as_array).ok_or_else(|| {
+                        QueryError::InvalidNativeTemplate(format!(
+                            "field filter '{}' between requires 'values': [low, high]",
+                            tag.name
+                        ))
+                    })?;
+                    let (Some(low), Some(high)) = (vals.first(), vals.get(1)) else {
+                        return Err(QueryError::InvalidNativeTemplate(format!(
+                            "field filter '{}' between requires exactly 2 bounds",
+                            tag.name
+                        )));
+                    };
+                    let low_sv = SqlValue::from_json(low)?;
+                    let high_sv = SqlValue::from_json(high)?;
+                    params.push(low_sv);
+                    let p1 = dialect.placeholder(param_offset + params.len());
+                    params.push(high_sv);
+                    let p2 = dialect.placeholder(param_offset + params.len());
+                    Ok(format!("{col_sql} BETWEEN {p1} AND {p2}"))
+                }
+                "contains" | "starts-with" | "ends-with" => {
+                    let s = map.get("value").and_then(Value::as_str).ok_or_else(|| {
+                        QueryError::InvalidNativeTemplate(format!(
+                            "field filter '{}' '{op}' requires a string 'value'",
+                            tag.name
+                        ))
+                    })?;
+                    let cs = map
+                        .get("case-sensitive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let pat = match op.as_str() {
+                        "contains" => format!("%{s}%"),
+                        "starts-with" => format!("{s}%"),
+                        "ends-with" => format!("%{s}"),
+                        _ => s.to_string(),
+                    };
+                    params.push(SqlValue::Text(pat));
+                    let ph = dialect.placeholder(param_offset + params.len());
+                    Ok(dialect.like_expr(&col_sql, &ph, cs))
+                }
+                other => Err(QueryError::InvalidNativeTemplate(format!(
+                    "unsupported field filter operator '{other}' for tag '{}'",
+                    tag.name
+                ))),
+            }
+        }
+        scalar => {
+            let sv = SqlValue::from_json(scalar)?;
+            params.push(sv);
+            let ph = dialect.placeholder(param_offset + params.len());
+            Ok(format!("{col_sql} = {ph}"))
+        }
+    }
+}
+
 fn render_required_segment(
     segment: &str,
     vars: &BTreeMap<String, Value>,
     tags: &BTreeMap<String, TemplateTag>,
     dialect: Dialect,
+    param_offset: usize,
     out: &mut String,
     params: &mut Vec<SqlValue>,
 ) -> Result<(), QueryError> {
@@ -394,11 +619,29 @@ fn render_required_segment(
         match piece {
             ClausePiece::Literal(lit) => out.push_str(lit),
             ClausePiece::Var(name) => {
+                if let Some(tag) = tags.get(name) {
+                    if tag.param_type == Some(NativeParamType::Dimension) {
+                        match lookup_param(name, vars, tags) {
+                            Some(raw) => {
+                                let pred =
+                                    render_field_filter(tag, raw, dialect, param_offset, params)?;
+                                out.push_str(&pred);
+                            }
+                            None => {
+                                if tag.required == Some(true) {
+                                    return Err(QueryError::MissingRequiredParam(name.to_string()));
+                                }
+                                out.push_str("1 = 1");
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let raw = lookup_param(name, vars, tags)
                     .ok_or_else(|| QueryError::MissingRequiredParam(name.to_string()))?;
                 let coerced = coerce_param(name, raw, tags)?;
                 params.push(coerced);
-                out.push_str(&dialect.placeholder(params.len()));
+                out.push_str(&dialect.placeholder(param_offset + params.len()));
             }
         }
     }
@@ -410,6 +653,7 @@ fn render_optional_clause(
     vars: &BTreeMap<String, Value>,
     tags: &BTreeMap<String, TemplateTag>,
     dialect: Dialect,
+    param_offset: usize,
     out: &mut String,
     params: &mut Vec<SqlValue>,
 ) -> Result<(), QueryError> {
@@ -418,31 +662,39 @@ fn render_optional_clause(
     // First verify that EVERY variable in the optional clause is present.
     // If ANY variable is missing (or null), drop the entire optional clause
     // without mutating `out` or `params`.
-    let mut bound_values: Vec<SqlValue> = Vec::new();
-    for piece in &pieces {
-        if let ClausePiece::Var(name) = piece {
-            let Some(raw) = lookup_param(name, vars, tags) else {
-                return Ok(());
-            };
-            let coerced = coerce_param(name, raw, tags)?;
-            bound_values.push(coerced);
-        }
-    }
+    let mut staged_out = String::with_capacity(clause.len());
+    let mut staged_params: Vec<SqlValue> = Vec::new();
+    let base_offset = param_offset + params.len();
 
-    // All variables are present and validated — emit the clause and bind parameters.
-    let mut val_iter = bound_values.into_iter();
     for piece in pieces {
         match piece {
-            ClausePiece::Literal(lit) => out.push_str(lit),
-            ClausePiece::Var(_) => {
-                if let Some(val) = val_iter.next() {
-                    params.push(val);
-                    out.push_str(&dialect.placeholder(params.len()));
+            ClausePiece::Literal(lit) => staged_out.push_str(lit),
+            ClausePiece::Var(name) => {
+                let Some(raw) = lookup_param(name, vars, tags) else {
+                    return Ok(());
+                };
+                if let Some(tag) = tags.get(name) {
+                    if tag.param_type == Some(NativeParamType::Dimension) {
+                        let pred = render_field_filter(
+                            tag,
+                            raw,
+                            dialect,
+                            base_offset,
+                            &mut staged_params,
+                        )?;
+                        staged_out.push_str(&pred);
+                        continue;
+                    }
                 }
+                let coerced = coerce_param(name, raw, tags)?;
+                staged_params.push(coerced);
+                staged_out.push_str(&dialect.placeholder(base_offset + staged_params.len()));
             }
         }
     }
 
+    out.push_str(&staged_out);
+    params.extend(staged_params);
     Ok(())
 }
 

@@ -1,0 +1,37 @@
+{
+  "kind": "native_compile",
+  "native_sql": "SELECT id, status, revenue FROM orders WHERE {{status_ff}} [[AND {{date_ff}}]] [[AND {{note_ff}}]] ORDER BY id ASC",
+  "template-tags": {
+    "status_ff": {"name": "status_ff", "type": "dimension", "dimension": ["field", "status"], "table": "orders"},
+    "date_ff": {"name": "date_ff", "type": "dimension", "dimension": ["field", "order_date"]},
+    "note_ff": {"name": "note_ff", "type": "dimension", "dimension": ["field", "note"]}
+  },
+  "scenarios": [
+    {
+      "dialect": "postgres",
+      "params": {},
+      "expected_sql": "SELECT id, status, revenue FROM orders WHERE 1 = 1 ORDER BY id ASC",
+      "expected_params": []
+    },
+    {
+      "dialect": "postgres",
+      "params": {
+        "status_ff": ["paid", "pending"],
+        "date_ff": {"operator": "between", "values": ["2025-01-01", "2025-03-31"]},
+        "note_ff": {"operator": "contains", "value": "vip'; DROP TABLE orders;--", "case-sensitive": false}
+      },
+      "expected_sql": "SELECT id, status, revenue FROM orders WHERE \"orders\".\"status\" IN ($1, $2) AND \"order_date\" BETWEEN $3 AND $4 AND \"note\" ILIKE $5 ORDER BY id ASC",
+      "expected_sql_not_contains": ["DROP TABLE"],
+      "expected_params": ["paid", "pending", "2025-01-01", "2025-03-31", "%vip'; DROP TABLE orders;--%"]
+    },
+    {
+      "dialect": "mysql",
+      "params": {
+        "status_ff": "paid",
+        "note_ff": {"operator": "starts-with", "value": "VIP", "case-sensitive": true}
+      },
+      "expected_sql": "SELECT id, status, revenue FROM orders WHERE `orders`.`status` = ? AND `note` LIKE ? ORDER BY id ASC",
+      "expected_params": ["paid", "VIP%"]
+    }
+  ]
+}

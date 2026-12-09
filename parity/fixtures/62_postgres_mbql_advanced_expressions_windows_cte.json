@@ -1,0 +1,37 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "expressions": {
+        "tier": [
+          "case",
+          [[[">=", ["field", "revenue"], 500], "enterprise"]],
+          {"default": "standard"}
+        ]
+      },
+      "filter": ["=", ["field", "status"], "paid"],
+      "breakout": [
+        ["field", "order_date", {"temporal-unit": "month"}],
+        ["expression", "tier"]
+      ],
+      "aggregation": [
+        ["sum", ["field", "revenue"]],
+        ["cum-sum", ["field", "revenue"]],
+        ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], -1], {"display-name": "prev_rev"}]
+      ],
+      "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+    }
+  },
+  "expected_sql_contains": [
+    "DATE_TRUNC('month', \"order_date\") AS \"order_date\"",
+    "CASE WHEN \"revenue\" >= $1 THEN $2 ELSE $3 END AS \"tier\"",
+    "SUM(\"revenue\") AS \"sum\"",
+    "SUM(SUM(\"revenue\")) OVER (ORDER BY DATE_TRUNC('month', \"order_date\"), CASE WHEN \"revenue\" >= $1 THEN $2 ELSE $3 END ROWS UNBOUNDED PRECEDING) AS \"cum_sum\"",
+    "LAG(SUM(\"revenue\"), 1) OVER (ORDER BY DATE_TRUNC('month', \"order_date\"), CASE WHEN \"revenue\" >= $1 THEN $2 ELSE $3 END) AS \"prev_rev\"",
+    "WHERE \"status\" = $4"
+  ],
+  "expected_params": [500, "enterprise", "standard", "paid"]
+}

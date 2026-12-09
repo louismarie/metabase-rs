@@ -1,5 +1,6 @@
-use crate::engine::DatasetResponse;
+use crate::engine::{DatasetResponse, ExportOptions};
 use crate::error::QueryError;
+use crate::security::sanitize_spreadsheet_cell;
 use serde_json::Value;
 use std::io::Write;
 
@@ -53,12 +54,22 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
 </styleSheet>"#;
 
 /// Export a `DatasetResponse` as a minimal, valid OpenXML `.xlsx` archive (matching
-/// Metabase `/api/dataset/xlsx`). Output bytes are 100% deterministic.
+/// Metabase `/api/dataset/xlsx`) with formula-injection neutralization enabled by default.
+/// Output bytes are 100% deterministic.
 pub fn write_dataset_xlsx<W: Write>(
     dataset: &DatasetResponse,
     writer: &mut W,
 ) -> Result<(), QueryError> {
-    let sheet_xml = build_sheet_xml(dataset);
+    write_dataset_xlsx_with_options(dataset, writer, ExportOptions::default())
+}
+
+/// Export a `DatasetResponse` as OpenXML `.xlsx` with explicit `ExportOptions`.
+pub fn write_dataset_xlsx_with_options<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+    options: ExportOptions,
+) -> Result<(), QueryError> {
+    let sheet_xml = build_sheet_xml(dataset, options);
     let entries: [(&str, &[u8]); 6] = [
         ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
         ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
@@ -71,8 +82,15 @@ pub fn write_dataset_xlsx<W: Write>(
 }
 
 pub fn dataset_to_xlsx(dataset: &DatasetResponse) -> Result<Vec<u8>, QueryError> {
+    dataset_to_xlsx_with_options(dataset, ExportOptions::default())
+}
+
+pub fn dataset_to_xlsx_with_options(
+    dataset: &DatasetResponse,
+    options: ExportOptions,
+) -> Result<Vec<u8>, QueryError> {
     let mut buf = Vec::new();
-    write_dataset_xlsx(dataset, &mut buf)?;
+    write_dataset_xlsx_with_options(dataset, &mut buf, options)?;
     Ok(buf)
 }
 
@@ -90,7 +108,7 @@ pub fn excel_col_letter(mut idx: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn build_sheet_xml(dataset: &DatasetResponse) -> String {
+fn build_sheet_xml(dataset: &DatasetResponse, options: ExportOptions) -> String {
     let mut xml = String::with_capacity(512 + dataset.data.rows.len() * 64);
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     xml.push_str(
@@ -102,7 +120,12 @@ fn build_sheet_xml(dataset: &DatasetResponse) -> String {
     for (col_idx, col) in dataset.data.cols.iter().enumerate() {
         let cell_ref = format!("{}1", excel_col_letter(col_idx));
         xml.push_str(&format!(r#"<c r="{cell_ref}" s="1" t="inlineStr"><is><t>"#));
-        push_xml_escaped(&mut xml, &col.display_name);
+        if options.neutralize_formulas {
+            let safe = sanitize_spreadsheet_cell(&col.display_name);
+            push_xml_escaped(&mut xml, &safe);
+        } else {
+            push_xml_escaped(&mut xml, &col.display_name);
+        }
         xml.push_str("</t></is></c>");
     }
     xml.push_str("</row>");
@@ -124,13 +147,23 @@ fn build_sheet_xml(dataset: &DatasetResponse) -> String {
                 }
                 Value::String(s) => {
                     xml.push_str(&format!(r#"<c r="{cell_ref}" t="inlineStr"><is><t>"#));
-                    push_xml_escaped(&mut xml, s);
+                    if options.neutralize_formulas {
+                        let safe = sanitize_spreadsheet_cell(s);
+                        push_xml_escaped(&mut xml, &safe);
+                    } else {
+                        push_xml_escaped(&mut xml, s);
+                    }
                     xml.push_str("</t></is></c>");
                 }
                 other => {
                     let s = other.to_string();
                     xml.push_str(&format!(r#"<c r="{cell_ref}" t="inlineStr"><is><t>"#));
-                    push_xml_escaped(&mut xml, &s);
+                    if options.neutralize_formulas {
+                        let safe = sanitize_spreadsheet_cell(&s);
+                        push_xml_escaped(&mut xml, &safe);
+                    } else {
+                        push_xml_escaped(&mut xml, &s);
+                    }
                     xml.push_str("</t></is></c>");
                 }
             }

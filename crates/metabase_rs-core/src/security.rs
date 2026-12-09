@@ -1,4 +1,5 @@
 use crate::error::QueryError;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
@@ -8,6 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 10_000;
 const SALT_LEN: usize = 16;
 const DERIVED_LEN: usize = 32;
+pub const MAX_JSON_NESTING_DEPTH: usize = 32;
+
+// Fixed dummy hash used to equalize login timing when a user email does not exist or is disabled.
+const DUMMY_PBKDF2_SALT: [u8; SALT_LEN] = [
+    0x4d, 0x65, 0x74, 0x61, 0x62, 0x61, 0x73, 0x65, 0x52, 0x73, 0x44, 0x75, 0x6d, 0x6d, 0x79, 0x21,
+];
 
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -350,11 +357,91 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     constant_time_eq(&actual, &expected)
 }
 
-/// Generate a 256-bit cryptographically random session token (UUID-formatted hex).
+/// Run a full-cost PBKDF2-HMAC-SHA256 derivation against a dummy salt to prevent timing-based
+/// user account enumeration when an email is unknown or disabled.
+pub fn dummy_password_verify(password: &str) {
+    let actual = pbkdf2_hmac_sha256(
+        password.as_bytes(),
+        &DUMMY_PBKDF2_SALT,
+        DEFAULT_PBKDF2_ITERATIONS,
+    );
+    let _ = constant_time_eq(&actual, &[0u8; DERIVED_LEN]);
+}
+
+/// Generate a 256-bit cryptographically random session token (hex-encoded).
 pub fn generate_session_token() -> String {
     let mut raw = [0u8; 32];
     fill_random_bytes(&mut raw);
     hex_encode(&raw)
+}
+
+/// Hash a session token with SHA-256 so raw bearer tokens are never persisted in storage.
+pub fn hash_session_token(token: &str) -> String {
+    let digest = sha256(token.trim().as_bytes());
+    hex_encode(&digest)
+}
+
+/// Verify a session token against its stored SHA-256 hex digest in constant time.
+pub fn verify_session_token_hash(token: &str, stored_hash_hex: &str) -> bool {
+    let actual = sha256(token.trim().as_bytes());
+    let Some(expected) = hex_decode(stored_hash_hex) else {
+        return false;
+    };
+    constant_time_eq(&actual, &expected)
+}
+
+/// Neutralize spreadsheet formula injection (CSV / Excel / LibreOffice Calc) on string cells.
+/// Any text beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` is prefixed with a leading single
+/// quote (`'`) so spreadsheet engines treat it strictly as literal text.
+pub fn sanitize_spreadsheet_cell(value: &str) -> Cow<'_, str> {
+    let Some(first) = value.chars().next() else {
+        return Cow::Borrowed(value);
+    };
+    if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+        let mut out = String::with_capacity(value.len() + 1);
+        out.push('\'');
+        out.push_str(value);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+/// Verify that a raw JSON payload does not exceed `max_depth` nested objects/arrays before passing
+/// it to `serde_json`, defending against deeply nested JSON DoS payloads.
+pub fn validate_json_nesting_depth(body: &[u8], max_depth: usize) -> Result<(), QueryError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for &b in body {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "JSON nesting depth exceeds maximum limit of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Static analysis result of a native SQL query for RBAC & safety enforcement.
@@ -394,14 +481,53 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
         // Block comment: /* ... */
         if ch == '/' && chars.get(i + 1) == Some(&'*') {
             i += 2;
+            let mut closed = false;
             while i + 1 < chars.len() {
                 if chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'/') {
                     i += 2;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
+            if !closed {
+                i = chars.len();
+            }
             continue;
+        }
+        // PostgreSQL dollar-quoted string literal: $$...$$ or $tag$...$tag$
+        if ch == '$' {
+            let mut tag_end = i + 1;
+            while tag_end < chars.len() {
+                let c = chars.get(tag_end).copied().unwrap_or('\0');
+                if c == '$' {
+                    break;
+                }
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    tag_end += 1;
+                } else {
+                    tag_end = chars.len();
+                    break;
+                }
+            }
+            if tag_end < chars.len() && chars.get(tag_end) == Some(&'$') {
+                let tag: Vec<char> = chars.get(i..=tag_end).unwrap_or(&[]).to_vec();
+                let tag_len = tag.len();
+                i = tag_end + 1;
+                let mut found_end = false;
+                while i + tag_len <= chars.len() {
+                    if chars.get(i..i + tag_len) == Some(tag.as_slice()) {
+                        i += tag_len;
+                        found_end = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found_end {
+                    i = chars.len();
+                }
+                continue;
+            }
         }
         // Single-quoted string literal: skip contents completely.
         if ch == '\'' {
@@ -491,6 +617,18 @@ fn is_keyword(tok: &SqlToken, kw: &str) -> bool {
     matches!(tok, SqlToken::Word(w) if w.eq_ignore_ascii_case(kw))
 }
 
+/// Return the set of lowercased identifier tokens (both bare words and quoted identifiers)
+/// appearing in a SQL query, ignoring string literals and comments.
+pub fn extract_sql_identifiers(sql: &str) -> BTreeSet<String> {
+    tokenize_sql(sql)
+        .into_iter()
+        .filter_map(|tok| match tok {
+            SqlToken::Word(w) | SqlToken::QuotedIdent(w) => Some(w.to_ascii_lowercase()),
+            SqlToken::Punct(_) => None,
+        })
+        .collect()
+}
+
 /// Analyze a compiled native SQL statement to extract referenced physical tables and detect
 /// DDL/DML writes or stacked multi-statement payloads.
 pub fn analyze_native_sql(sql: &str) -> NativeSqlAnalysis {
@@ -513,6 +651,7 @@ pub fn analyze_native_sql(sql: &str) -> NativeSqlAnalysis {
                     | "UPDATE"
                     | "DELETE"
                     | "REPLACE"
+                    | "MERGE"
                     | "DROP"
                     | "ALTER"
                     | "CREATE"
@@ -524,6 +663,26 @@ pub fn analyze_native_sql(sql: &str) -> NativeSqlAnalysis {
                     | "TRUNCATE"
                     | "GRANT"
                     | "REVOKE"
+                    | "COPY"
+                    | "DO"
+                    | "CALL"
+                    | "EXECUTE"
+                    | "PREPARE"
+                    | "DEALLOCATE"
+                    | "SET"
+                    | "RESET"
+                    | "LOCK"
+                    | "CLUSTER"
+                    | "REFRESH"
+                    | "ANALYZE"
+                    | "COMMENT"
+                    | "SECURITY"
+                    | "LOAD"
+                    | "LISTEN"
+                    | "NOTIFY"
+                    | "DISCARD"
+                    | "IMPORT"
+                    | "REASSIGN"
             ) {
                 is_write_or_ddl = true;
             }
@@ -632,9 +791,11 @@ pub fn analyze_native_sql(sql: &str) -> NativeSqlAnalysis {
                     break;
                 }
 
-                // Skip optional alias: [AS] alias
+                // Skip optional alias: [AS] alias (including quoted aliases)
                 if tokens.get(idx).is_some_and(|t| is_keyword(t, "AS")) {
                     idx += 2;
+                } else if matches!(tokens.get(idx), Some(SqlToken::QuotedIdent(_))) {
+                    idx += 1;
                 } else if let Some(SqlToken::Word(w)) = tokens.get(idx) {
                     let upper = w.to_ascii_uppercase();
                     if !matches!(

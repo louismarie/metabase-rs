@@ -84,6 +84,7 @@ pub enum NativeParamType {
     Number,
     Text,
     Date,
+    Dimension,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -95,4 +96,10 @@ pub struct TemplateTag {
     pub required: Option<bool>,
     #[serde(default)]
     pub default: Option<Value>,
+    /// Optional Metabase Field Filter dimension reference, e.g. `["field", "status"]` or `"status"`.
+    #[serde(default)]
+    pub dimension: Option<Value>,
+    /// Optional explicit table qualifier for Field Filter dimension tags.
+    #[serde(default)]
+    pub table: Option<String>,
 }

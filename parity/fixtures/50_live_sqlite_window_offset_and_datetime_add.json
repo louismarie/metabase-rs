@@ -1,0 +1,47 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, revenue REAL NOT NULL, order_date TEXT NOT NULL, shipped_date TEXT NOT NULL); INSERT INTO orders VALUES (1, 'paid', 200.0, '2025-01-10', '2025-01-13'), (2, 'paid', 350.0, '2025-02-05', '2025-02-10'), (3, 'paid', 150.0, '2025-02-20', '2025-02-22'), (4, 'paid', 400.0, '2025-03-01', '2025-03-02');",
+  "checks": [
+    {
+      "request": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "filter": ["=", ["field", "status"], "paid"],
+          "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+          "aggregation": [
+            ["sum", ["field", "revenue"]],
+            ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], -1], {"display-name": "prev_rev"}],
+            ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], 1], {"display-name": "next_rev"}]
+          ],
+          "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+        }
+      },
+      "expected_status": "completed",
+      "expected_row_count": 3,
+      "expected_rows": [
+        ["2025-01-01", 200.0, null, 500.0],
+        ["2025-02-01", 500.0, 200.0, 400.0],
+        ["2025-03-01", 400.0, 500.0, null]
+      ]
+    },
+    {
+      "request": {
+        "type": "query",
+        "query": {
+          "source-table": "orders",
+          "expressions": {
+            "due": ["datetime-add", ["field", "order_date"], 10, "day"],
+            "lead_days": ["datediff", ["field", "order_date"], ["field", "shipped_date"], "day"]
+          },
+          "fields": [["field", "id"], ["expression", "due"], ["expression", "lead_days"]],
+          "filter": ["=", ["field", "id"], 1]
+        }
+      },
+      "expected_status": "completed",
+      "expected_rows": [
+        [1, "2025-01-20 00:00:00", 3]
+      ]
+    }
+  ]
+}

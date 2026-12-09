@@ -1,22 +1,135 @@
 use crate::dialect::{Dialect, TemporalUnit};
 use crate::error::QueryError;
-use crate::types::{CompiledSql, SqlValue};
-use serde_json::Value;
+use crate::native::{compile_native_sql_with_offset, is_valid_iso_date_or_datetime};
+use crate::sandbox::{wrap_native_sql_with_sandboxes_offset, ActiveSandbox};
+use crate::types::{CompiledSql, SqlValue, TemplateTag};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEPTH: usize = 32;
+
+/// Source definition for a pre-authorized, sandbox-enforced Saved Model CTE.
+#[derive(Debug, Clone)]
+pub enum ModelCteSource {
+    /// Already-sandboxed MBQL query JSON compiled directly into the shared parameter stream.
+    Mbql(Value),
+    /// Native SQL model compiled with exact parameter offset and sandbox-wrapped.
+    Native {
+        template: String,
+        vars: BTreeMap<String, Value>,
+        tags: BTreeMap<String, TemplateTag>,
+        sandboxes: Vec<ActiveSandbox>,
+    },
+}
+
+/// A named SQL CTE backing a resolved Saved Question / Model (`source-table: "card__<id>"`).
+#[derive(Debug, Clone)]
+pub struct ModelCte {
+    pub name: String,
+    pub source: ModelCteSource,
+}
+
+/// Interactive drill-through action applied to an existing MBQL query.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum DrillThroughAction {
+    /// Filter by a clicked cell value (defaults to `"="`, or `is-null` if value is null).
+    CellFilter {
+        field: String,
+        value: Value,
+        #[serde(default)]
+        operator: Option<String>,
+    },
+    /// Zoom into a temporal bucket (`[bucket_start, bucket_end)`) and refine breakout granularity.
+    ZoomTimeBucket {
+        field: String,
+        bucket_start: String,
+        from_unit: TemporalUnit,
+        #[serde(default)]
+        to_unit: Option<TemporalUnit>,
+    },
+    /// View underlying raw records for a clicked aggregate cell (strips aggregation & breakout).
+    ViewUnderlying {
+        #[serde(default)]
+        filters: Vec<Value>,
+        #[serde(default)]
+        limit: Option<u64>,
+    },
+}
+
+fn validate_identifier(ident: &str, label: &str) -> Result<(), QueryError> {
+    if ident.trim().is_empty() {
+        return Err(QueryError::InvalidMbql(format!("{label} cannot be empty")));
+    }
+    if ident.contains('\0') {
+        return Err(QueryError::InvalidMbql(format!(
+            "{label} cannot contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
 
 /// Compile a Metabase MBQL JSON query into parameterized SQL for the requested dialect.
 /// Supports both classic single-stage (`{"query": {...}}`) and multi-stage CTE pipelines
 /// (`{"stages": [...]}` or `{"query": {"stages": [...]}}`).
 pub fn compile_mbql(mbql: &Value, dialect: Dialect) -> Result<CompiledSql, QueryError> {
+    compile_mbql_with_ctes(mbql, dialect, &[])
+}
+
+/// Compile an MBQL query together with pre-authorized Saved Model CTEs (`WITH "card__<id>" AS (...)`),
+/// seamlessly merging any multi-stage `stages` CTEs and maintaining exact `$1..$N` parameter order.
+pub fn compile_mbql_with_ctes(
+    mbql: &Value,
+    dialect: Dialect,
+    model_ctes: &[ModelCte],
+) -> Result<CompiledSql, QueryError> {
     let mut ctx = CompilerCtx::new(dialect);
-    let sql = if let Some(stages) = extract_stages_array(mbql)? {
-        compile_stages(stages, &mut ctx, 0)?
+    let mut prefix_ctes: Vec<String> = Vec::with_capacity(model_ctes.len());
+
+    for cte in model_ctes {
+        validate_identifier(&cte.name, "CTE name")?;
+        let cte_sql = match &cte.source {
+            ModelCteSource::Mbql(inner_mbql) => {
+                if let Some(stages) = extract_stages_array(inner_mbql)? {
+                    compile_stages(stages, &mut ctx, 0, &mut prefix_ctes)?
+                } else {
+                    let query_obj = extract_query_object(inner_mbql)?;
+                    compile_query_inner(query_obj, &mut ctx, 0)?
+                }
+            }
+            ModelCteSource::Native {
+                template,
+                vars,
+                tags,
+                sandboxes,
+            } => {
+                let offset = ctx.params.len();
+                let compiled_base =
+                    compile_native_sql_with_offset(template, vars, tags, dialect, offset)?;
+                let wrapped =
+                    wrap_native_sql_with_sandboxes_offset(&compiled_base, sandboxes, offset);
+                ctx.params.extend(wrapped.params);
+                wrapped.sql
+            }
+        };
+        let quoted_cte = ctx.dialect.quote_ident(&cte.name);
+        prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));
+    }
+
+    let main_sql = if let Some(stages) = extract_stages_array(mbql)? {
+        compile_stages(stages, &mut ctx, 0, &mut prefix_ctes)?
     } else {
         let query_obj = extract_query_object(mbql)?;
         compile_query_inner(query_obj, &mut ctx, 0)?
     };
+
+    let sql = if prefix_ctes.is_empty() {
+        main_sql
+    } else {
+        format!("WITH {} {main_sql}", prefix_ctes.join(", "))
+    };
+
     Ok(CompiledSql {
         dialect,
         sql,
@@ -54,6 +167,7 @@ fn compile_stages(
     stages: &[Value],
     ctx: &mut CompilerCtx,
     depth: usize,
+    ctes_out: &mut Vec<String>,
 ) -> Result<String, QueryError> {
     if stages.is_empty() {
         return Err(QueryError::InvalidMbql("'stages' cannot be empty".into()));
@@ -66,7 +180,6 @@ fn compile_stages(
         return compile_query_inner(first, ctx, depth);
     }
 
-    let mut ctes: Vec<String> = Vec::with_capacity(stages.len().saturating_sub(1));
     let last_idx = stages.len().saturating_sub(1);
     for (idx, stage_val) in stages.iter().enumerate() {
         let stage_obj = stage_val.as_object().ok_or_else(|| {
@@ -85,9 +198,9 @@ fn compile_stages(
         let stage_sql = compile_query_inner(&effective, ctx, depth + 1)?;
         if idx < last_idx {
             let cte_name = ctx.dialect.quote_ident(&format!("stage_{idx}"));
-            ctes.push(format!("{cte_name} AS ({stage_sql})"));
+            ctes_out.push(format!("{cte_name} AS ({stage_sql})"));
         } else {
-            return Ok(format!("WITH {} {stage_sql}", ctes.join(", ")));
+            return Ok(stage_sql);
         }
     }
 
@@ -232,11 +345,7 @@ fn compile_query_inner(
             .as_object()
             .ok_or_else(|| QueryError::InvalidMbql("'expressions' must be a JSON object".into()))?;
         for (name, expr) in exprs_obj {
-            if name.trim().is_empty() {
-                return Err(QueryError::InvalidMbql(
-                    "expression name cannot be empty".into(),
-                ));
-            }
+            validate_identifier(name, "expression name")?;
             expressions.insert(name.clone(), expr.clone());
         }
     }
@@ -407,11 +516,7 @@ fn compile_query_inner(
 
 fn parse_table_ident(val: &Value) -> Result<String, QueryError> {
     if let Some(s) = val.as_str() {
-        if s.trim().is_empty() {
-            return Err(QueryError::InvalidMbql(
-                "'source-table' name cannot be empty".into(),
-            ));
-        }
+        validate_identifier(s, "'source-table' name")?;
         Ok(s.to_string())
     } else if let Some(id) = val.as_u64() {
         Ok(format!("table_{id}"))
@@ -467,11 +572,13 @@ fn compile_join(
         }
     };
 
-    let explicit_alias = obj
-        .get("alias")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string);
+    let explicit_alias = match obj.get("alias").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => {
+            validate_identifier(s, "join alias")?;
+            Some(s.to_string())
+        }
+        _ => None,
+    };
 
     let target_sql = if let Some(st) = obj.get("source-table") {
         let table = parse_table_ident(st)?;
@@ -557,11 +664,7 @@ fn compile_field_ref(
         .get(1)
         .ok_or_else(|| QueryError::InvalidMbql("field ref missing column identifier".into()))?;
     let col_name = if let Some(s) = col_val.as_str() {
-        if s.trim().is_empty() {
-            return Err(QueryError::InvalidMbql(
-                "field column name cannot be empty".into(),
-            ));
-        }
+        validate_identifier(s, "field column name")?;
         s.to_string()
     } else if let Some(id) = col_val.as_u64() {
         format!("field_{id}")
@@ -577,7 +680,8 @@ fn compile_field_ref(
         .and_then(Value::as_str);
 
     if let Some(alias) = join_alias {
-        if !scope.valid_join_aliases.is_empty() && !scope.valid_join_aliases.contains(alias) {
+        validate_identifier(alias, "join-alias")?;
+        if !scope.valid_join_aliases.contains(alias) {
             return Err(QueryError::InvalidMbql(format!(
                 "unknown join-alias '{alias}'"
             )));
@@ -789,20 +893,89 @@ fn compile_value_expr(
                         .dialect
                         .substring_expr(&target_sql, &start_sql, len_sql.as_deref()))
                 }
-                "datetime-diff" => {
-                    let start = arr.get(1).ok_or_else(|| {
-                        QueryError::InvalidMbql("'datetime-diff' missing start operand".into())
+                "regex-match-first" => {
+                    let target = arr.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql("'regex-match-first' missing string operand".into())
                     })?;
-                    let end = arr.get(2).ok_or_else(|| {
-                        QueryError::InvalidMbql("'datetime-diff' missing end operand".into())
+                    let pattern = arr.get(2).and_then(Value::as_str).ok_or_else(|| {
+                        QueryError::InvalidMbql(
+                            "'regex-match-first' requires a regex pattern string".into(),
+                        )
+                    })?;
+                    if pattern.contains('\0') {
+                        return Err(QueryError::InvalidMbql(
+                            "'regex-match-first' pattern cannot contain NUL bytes".into(),
+                        ));
+                    }
+                    let target_sql = compile_value_expr(target, scope, ctx, visiting, depth + 1)?;
+                    let pat_ph = ctx.bind(SqlValue::Text(pattern.to_string()));
+                    Ok(ctx.dialect.regex_match_first_expr(&target_sql, &pat_ph))
+                }
+                "datetime-add" | "datetime-subtract" => {
+                    let target = arr.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing datetime operand"))
+                    })?;
+                    let amount_val = arr.get(2).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing amount operand"))
                     })?;
                     let unit_str = arr.get(3).and_then(Value::as_str).ok_or_else(|| {
-                        QueryError::InvalidMbql("'datetime-diff' missing unit string".into())
+                        QueryError::InvalidMbql(format!("'{op}' missing unit string"))
+                    })?;
+                    let unit = TemporalUnit::from_name(unit_str)?;
+                    let target_sql = compile_value_expr(target, scope, ctx, visiting, depth + 1)?;
+                    if let Some(n) = amount_val.as_i64() {
+                        let signed = if op == "datetime-subtract" {
+                            n.saturating_neg()
+                        } else {
+                            n
+                        };
+                        Ok(ctx.dialect.datetime_add_expr(&target_sql, signed, unit))
+                    } else {
+                        let amt_sql =
+                            compile_value_expr(amount_val, scope, ctx, visiting, depth + 1)?;
+                        let effective_amt = if op == "datetime-subtract" {
+                            format!("(-({amt_sql}))")
+                        } else {
+                            amt_sql
+                        };
+                        Ok(ctx
+                            .dialect
+                            .datetime_add_dynamic_expr(&target_sql, &effective_amt, unit))
+                    }
+                }
+                "datetime-diff" | "datediff" => {
+                    let start = arr.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing start operand"))
+                    })?;
+                    let end = arr.get(2).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing end operand"))
+                    })?;
+                    let unit_str = arr.get(3).and_then(Value::as_str).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing unit string"))
                     })?;
                     let unit = TemporalUnit::from_name(unit_str)?;
                     let start_sql = compile_value_expr(start, scope, ctx, visiting, depth + 1)?;
                     let end_sql = compile_value_expr(end, scope, ctx, visiting, depth + 1)?;
                     Ok(ctx.dialect.datetime_diff_expr(&start_sql, &end_sql, unit))
+                }
+                "offset" => {
+                    let target = arr.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql("'offset' missing target operand".into())
+                    })?;
+                    let offset_n = arr.get(2).and_then(Value::as_i64).ok_or_else(|| {
+                        QueryError::InvalidMbql("'offset' requires an integer offset".into())
+                    })?;
+                    let target_sql = compile_value_expr(target, scope, ctx, visiting, depth + 1)?;
+                    if offset_n == 0 {
+                        Ok(target_sql)
+                    } else if offset_n < 0 {
+                        Ok(format!(
+                            "LAG({target_sql}, {}) OVER ()",
+                            offset_n.unsigned_abs()
+                        ))
+                    } else {
+                        Ok(format!("LEAD({target_sql}, {offset_n}) OVER ()"))
+                    }
                 }
                 "lower" | "upper" | "trim" | "length" | "abs" | "floor" | "ceil" => {
                     let arg = arr.get(1).ok_or_else(|| {
@@ -872,12 +1045,17 @@ fn compile_aggregation(
         let opts = arr.get(2).and_then(Value::as_object).ok_or_else(|| {
             QueryError::InvalidMbql("aggregation-options missing options object".into())
         })?;
-        let custom_name = opts
+        let custom_name = match opts
             .get("display-name")
             .and_then(Value::as_str)
             .or_else(|| opts.get("name").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
+        {
+            Some(s) if !s.trim().is_empty() => {
+                validate_identifier(s, "aggregation display-name")?;
+                Some(s.to_string())
+            }
+            _ => None,
+        };
 
         let mut compiled = compile_aggregation_raw(inner, group_by_items, scope, ctx, depth + 1)?;
         if let Some(name) = custom_name {
@@ -1012,6 +1190,56 @@ fn compile_aggregation_raw(
                 alias: "cum_count".to_string(),
             })
         }
+        "offset" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("offset window aggregation requires an operand".into())
+            })?;
+            let offset_n = arr.get(2).and_then(Value::as_i64).ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "offset window aggregation requires an integer offset".into(),
+                )
+            })?;
+            let inner_is_agg = arg
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .is_some_and(|tag| {
+                    matches!(
+                        tag,
+                        "count"
+                            | "sum"
+                            | "avg"
+                            | "min"
+                            | "max"
+                            | "distinct"
+                            | "aggregation-options"
+                    )
+                });
+            let inner_sql = if inner_is_agg {
+                compile_aggregation_raw(arg, group_by_items, scope, ctx, depth + 1)?.sql_expr
+            } else {
+                compile_value_expr(arg, scope, ctx, &mut visiting, depth + 1)?
+            };
+            let order_clause = if group_by_items.is_empty() {
+                String::new()
+            } else {
+                format!("ORDER BY {}", group_by_items.join(", "))
+            };
+            let sql_expr = if offset_n == 0 {
+                inner_sql
+            } else if offset_n < 0 {
+                format!(
+                    "LAG({inner_sql}, {}) OVER ({order_clause})",
+                    offset_n.unsigned_abs()
+                )
+            } else {
+                format!("LEAD({inner_sql}, {offset_n}) OVER ({order_clause})")
+            };
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: "offset".to_string(),
+            })
+        }
         other => Err(QueryError::InvalidMbql(format!(
             "unsupported aggregation operator: {other}"
         ))),
@@ -1035,7 +1263,12 @@ fn is_field_or_expr_node(val: &Value) -> bool {
                     | "coalesce"
                     | "concat"
                     | "substring"
+                    | "regex-match-first"
+                    | "datetime-add"
+                    | "datetime-subtract"
                     | "datetime-diff"
+                    | "datediff"
+                    | "offset"
                     | "lower"
                     | "upper"
                     | "trim"
@@ -1330,13 +1563,18 @@ fn compile_filter(
 
             let lhs_sql = compile_filter_operand(lhs, scope, ctx, depth + 1)?;
             if let Some(as_of_date) = as_of {
+                if !is_valid_iso_date_or_datetime(as_of_date.trim()) {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "'time-interval' as-of date must be ISO-8601, got '{as_of_date}'"
+                    )));
+                }
                 let sql = ctx.dialect.time_interval_filter(
                     &lhs_sql,
                     amount,
                     unit,
                     include_current,
                     is_current,
-                    Some(|| ctx.bind(SqlValue::Text(as_of_date.clone()))),
+                    Some(|| ctx.bind(SqlValue::Text(as_of_date.trim().to_string()))),
                 );
                 Ok(sql)
             } else {
@@ -1415,13 +1653,12 @@ pub fn extract_mbql_tables(mbql: &Value) -> BTreeSet<String> {
     let mut tables = BTreeSet::new();
     let mut synthetic_stages = BTreeSet::new();
     if let Ok(Some(stages)) = extract_stages_array(mbql) {
-        for idx in 0..stages.len() {
-            synthetic_stages.insert(format!("stage_{idx}"));
-        }
-        for stage in stages {
+        for (idx, stage) in stages.iter().enumerate() {
             if let Some(obj) = stage.as_object() {
                 collect_tables_from_query_obj(obj, &synthetic_stages, &mut tables, 0);
             }
+            // Only earlier stages (0..=idx) exist as CTEs for subsequent stages.
+            synthetic_stages.insert(format!("stage_{idx}"));
         }
     } else if let Ok(query_obj) = extract_query_object(mbql) {
         collect_tables_from_query_obj(query_obj, &synthetic_stages, &mut tables, 0);
@@ -1593,4 +1830,370 @@ pub fn apply_drill_through(
     }
 
     Ok(cloned)
+}
+
+/// Interactive drill-through query builder supporting:
+/// - `CellFilter`: filter by a clicked cell value (`=`, `!=`, `<`, `<=`, `>`, `>=`, or `is-null`)
+/// - `ZoomTimeBucket`: zoom into `[bucket_start, bucket_end)` and refine temporal breakout unit
+/// - `ViewUnderlying`: strip aggregations/breakouts and return raw underlying records for a clicked cell
+pub fn build_drill_through_query(
+    mbql: &Value,
+    action: &DrillThroughAction,
+) -> Result<Value, QueryError> {
+    match action {
+        DrillThroughAction::CellFilter {
+            field,
+            value,
+            operator,
+        } => {
+            validate_identifier(field, "drill-through field")?;
+            let filter = if value.is_null() {
+                match operator.as_deref() {
+                    Some("!=") => json!(["not-null", ["field", field]]),
+                    None | Some("=") => json!(["is-null", ["field", field]]),
+                    Some(other) => {
+                        return Err(QueryError::InvalidMbql(format!(
+                            "unsupported drill-through operator for null: {other}"
+                        )))
+                    }
+                }
+            } else {
+                let op = operator.as_deref().unwrap_or("=");
+                if !matches!(op, "=" | "!=" | "<" | "<=" | ">" | ">=") {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "unsupported drill-through operator: {op}"
+                    )));
+                }
+                json!([op, ["field", field], value])
+            };
+            apply_drill_through(mbql, &[filter], None)
+        }
+        DrillThroughAction::ZoomTimeBucket {
+            field,
+            bucket_start,
+            from_unit,
+            to_unit,
+        } => {
+            validate_identifier(field, "drill-through time field")?;
+            let trimmed_start = bucket_start.trim();
+            if !is_valid_iso_date_or_datetime(trimmed_start) {
+                return Err(QueryError::InvalidMbql(format!(
+                    "drill-through bucket_start must be ISO-8601, got '{bucket_start}'"
+                )));
+            }
+            let bucket_end = advance_iso_bucket(trimmed_start, *from_unit)?;
+            let next_unit = to_unit.unwrap_or_else(|| finer_temporal_unit(*from_unit));
+            let next_unit_str = temporal_unit_name(next_unit);
+
+            let range_filter = json!([
+                "and",
+                [">=", ["field", field], trimmed_start],
+                ["<", ["field", field], bucket_end]
+            ]);
+            let mut drilled = apply_drill_through(mbql, &[range_filter], None)?;
+
+            let target_obj = mutable_target_query_obj(&mut drilled)?;
+            let updated_breakout =
+                if let Some(existing_bo) = target_obj.get("breakout").and_then(Value::as_array) {
+                    let mut replaced = false;
+                    let mut out_bo = Vec::with_capacity(existing_bo.len());
+                    for item in existing_bo {
+                        if let Some(arr) = item.as_array() {
+                            if arr.first().and_then(Value::as_str) == Some("field")
+                                && arr.get(1).and_then(Value::as_str) == Some(field.as_str())
+                            {
+                                let mut opts = arr
+                                    .get(2)
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                opts.insert(
+                                    "temporal-unit".to_string(),
+                                    Value::String(next_unit_str.to_string()),
+                                );
+                                out_bo.push(json!(["field", field, Value::Object(opts)]));
+                                replaced = true;
+                                continue;
+                            }
+                        }
+                        out_bo.push(item.clone());
+                    }
+                    if !replaced {
+                        out_bo.push(json!(["field", field, {"temporal-unit": next_unit_str}]));
+                    }
+                    out_bo
+                } else {
+                    vec![json!(["field", field, {"temporal-unit": next_unit_str}])]
+                };
+            target_obj.insert("breakout".to_string(), Value::Array(updated_breakout));
+
+            // Update matching temporal order-by clauses so ORDER BY stays aligned with GROUP BY.
+            if let Some(order_by) = target_obj.get_mut("order-by").and_then(Value::as_array_mut) {
+                for entry in order_by.iter_mut() {
+                    if let Some(arr) = entry.as_array_mut() {
+                        if let Some(target_arr) = arr.get_mut(1).and_then(Value::as_array_mut) {
+                            if target_arr.first().and_then(Value::as_str) == Some("field")
+                                && target_arr.get(1).and_then(Value::as_str) == Some(field.as_str())
+                            {
+                                let mut opts = target_arr
+                                    .get(2)
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                opts.insert(
+                                    "temporal-unit".to_string(),
+                                    Value::String(next_unit_str.to_string()),
+                                );
+                                *target_arr = vec![
+                                    Value::String("field".to_string()),
+                                    Value::String(field.clone()),
+                                    Value::Object(opts),
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(drilled)
+        }
+        DrillThroughAction::ViewUnderlying { filters, limit } => {
+            let mut drilled = apply_drill_through(mbql, filters, None)?;
+            let target_obj = mutable_target_query_obj(&mut drilled)?;
+            target_obj.remove("aggregation");
+            target_obj.remove("breakout");
+            if let Some(order_by) = target_obj.get("order-by").and_then(Value::as_array) {
+                let kept: Vec<Value> = order_by
+                    .iter()
+                    .filter(|entry| {
+                        entry
+                            .as_array()
+                            .and_then(|a| a.get(1))
+                            .and_then(Value::as_array)
+                            .and_then(|t| t.first())
+                            .and_then(Value::as_str)
+                            != Some("aggregation")
+                    })
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    target_obj.remove("order-by");
+                } else {
+                    target_obj.insert("order-by".to_string(), Value::Array(kept));
+                }
+            }
+            if let Some(lim) = limit {
+                target_obj.insert("limit".to_string(), Value::Number((*lim).into()));
+            }
+            Ok(drilled)
+        }
+    }
+}
+
+fn mutable_target_query_obj(
+    mbql: &mut Value,
+) -> Result<&mut serde_json::Map<String, Value>, QueryError> {
+    if mbql.get("stages").and_then(Value::as_array).is_some() {
+        mbql.get_mut("stages")
+            .and_then(Value::as_array_mut)
+            .and_then(|s| s.last_mut())
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| QueryError::InvalidMbql("cannot drill through empty 'stages'".into()))
+    } else if mbql
+        .get("query")
+        .and_then(Value::as_object)
+        .and_then(|q| q.get("stages"))
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        mbql.get_mut("query")
+            .and_then(Value::as_object_mut)
+            .and_then(|q| q.get_mut("stages"))
+            .and_then(Value::as_array_mut)
+            .and_then(|s| s.last_mut())
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| QueryError::InvalidMbql("cannot drill through empty 'stages'".into()))
+    } else if mbql.get("query").and_then(Value::as_object).is_some() {
+        mbql.get_mut("query")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| QueryError::InvalidMbql("'query' must be a JSON object".into()))
+    } else {
+        mbql.as_object_mut()
+            .ok_or_else(|| QueryError::InvalidMbql("MBQL root must be a JSON object".into()))
+    }
+}
+
+fn finer_temporal_unit(unit: TemporalUnit) -> TemporalUnit {
+    match unit {
+        TemporalUnit::Year => TemporalUnit::Quarter,
+        TemporalUnit::Quarter => TemporalUnit::Month,
+        TemporalUnit::Month | TemporalUnit::Week => TemporalUnit::Day,
+        TemporalUnit::Day => TemporalUnit::Hour,
+        TemporalUnit::Hour => TemporalUnit::Minute,
+        TemporalUnit::Minute | TemporalUnit::Second => TemporalUnit::Second,
+    }
+}
+
+fn temporal_unit_name(unit: TemporalUnit) -> &'static str {
+    match unit {
+        TemporalUnit::Second => "second",
+        TemporalUnit::Minute => "minute",
+        TemporalUnit::Hour => "hour",
+        TemporalUnit::Day => "day",
+        TemporalUnit::Week => "week",
+        TemporalUnit::Month => "month",
+        TemporalUnit::Quarter => "quarter",
+        TemporalUnit::Year => "year",
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn add_days_ymd(mut year: i32, mut month: u32, mut day: u32, mut add: u32) -> (i32, u32, u32) {
+    while add > 0 {
+        let dim = days_in_month(year, month);
+        if day + add <= dim {
+            day += add;
+            break;
+        }
+        add -= dim - day + 1;
+        day = 1;
+        month += 1;
+        if month > 12 {
+            month = 1;
+            year += 1;
+        }
+    }
+    (year, month, day)
+}
+
+fn advance_iso_bucket(start: &str, unit: TemporalUnit) -> Result<String, QueryError> {
+    let year: i32 = start
+        .get(0..4)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| QueryError::InvalidMbql("invalid ISO year in bucket_start".into()))?;
+    let month: u32 = start
+        .get(5..7)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| QueryError::InvalidMbql("invalid ISO month in bucket_start".into()))?;
+    let day: u32 = start
+        .get(8..10)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| QueryError::InvalidMbql("invalid ISO day in bucket_start".into()))?;
+
+    let has_time = start.len() > 10;
+    let sep = if start.as_bytes().get(10) == Some(&b' ') {
+        ' '
+    } else {
+        'T'
+    };
+    let tz_suffix = if start.ends_with('Z') { "Z" } else { "" };
+    let (mut hour, mut min, mut sec) = if has_time && start.len() >= 19 {
+        (
+            start
+                .get(11..13)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+            start
+                .get(14..16)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+            start
+                .get(17..19)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+
+    let (ny, nm, nd) = match unit {
+        TemporalUnit::Year => (year + 1, month, day.min(days_in_month(year + 1, month))),
+        TemporalUnit::Quarter => {
+            let total_m = (month - 1) + 3;
+            let ny = year + i32::try_from(total_m / 12).unwrap_or(0);
+            let nm = (total_m % 12) + 1;
+            (ny, nm, day.min(days_in_month(ny, nm)))
+        }
+        TemporalUnit::Month => {
+            let total_m = month;
+            let ny = year + i32::try_from(total_m / 12).unwrap_or(0);
+            let nm = (total_m % 12) + 1;
+            (ny, nm, day.min(days_in_month(ny, nm)))
+        }
+        TemporalUnit::Week => add_days_ymd(year, month, day, 7),
+        TemporalUnit::Day => add_days_ymd(year, month, day, 1),
+        TemporalUnit::Hour => {
+            hour += 1;
+            if hour >= 24 {
+                hour = 0;
+                add_days_ymd(year, month, day, 1)
+            } else {
+                (year, month, day)
+            }
+        }
+        TemporalUnit::Minute => {
+            min += 1;
+            if min >= 60 {
+                min = 0;
+                hour += 1;
+                if hour >= 24 {
+                    hour = 0;
+                    add_days_ymd(year, month, day, 1)
+                } else {
+                    (year, month, day)
+                }
+            } else {
+                (year, month, day)
+            }
+        }
+        TemporalUnit::Second => {
+            sec += 1;
+            if sec >= 60 {
+                sec = 0;
+                min += 1;
+                if min >= 60 {
+                    min = 0;
+                    hour += 1;
+                    if hour >= 24 {
+                        hour = 0;
+                        add_days_ymd(year, month, day, 1)
+                    } else {
+                        (year, month, day)
+                    }
+                } else {
+                    (year, month, day)
+                }
+            } else {
+                (year, month, day)
+            }
+        }
+    };
+
+    if has_time
+        || matches!(
+            unit,
+            TemporalUnit::Hour | TemporalUnit::Minute | TemporalUnit::Second
+        )
+    {
+        Ok(format!(
+            "{ny:04}-{nm:02}-{nd:02}{sep}{hour:02}:{min:02}:{sec:02}{tz_suffix}"
+        ))
+    } else {
+        Ok(format!("{ny:04}-{nm:02}-{nd:02}"))
+    }
 }

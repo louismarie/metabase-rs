@@ -1,0 +1,41 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, note TEXT, revenue REAL NOT NULL, order_date TEXT NOT NULL); INSERT INTO orders VALUES (1, 'paid', 'VIP rush', 400.0, '2025-01-15'), (2, 'paid', 'Standard', 250.0, '2025-02-10'), (3, 'pending', 'VIP hold', 150.0, '2025-02-20'), (4, 'refunded', 'Cancelled', 80.0, '2025-03-01');",
+  "checks": [
+    {
+      "request": {
+        "type": "native",
+        "native": {
+          "query": "SELECT id, status FROM orders WHERE {{status_ff}} [[AND {{date_ff}}]] [[AND {{note_ff}}]] ORDER BY id ASC",
+          "template-tags": {
+            "status_ff": {"name": "status_ff", "type": "dimension", "dimension": ["field", "status"]},
+            "date_ff": {"name": "date_ff", "type": "dimension", "dimension": ["field", "order_date"]},
+            "note_ff": {"name": "note_ff", "type": "dimension", "dimension": ["field", "note"]}
+          }
+        },
+        "parameters": [
+          {"target": ["dimension", ["template-tag", "status_ff"]], "value": ["paid", "pending"]},
+          {"target": ["dimension", ["template-tag", "note_ff"]], "value": {"operator": "contains", "value": "vip", "case-sensitive": false}}
+        ]
+      },
+      "expected_status": "completed",
+      "expected_rows": [
+        [1, "paid"],
+        [3, "pending"]
+      ]
+    },
+    {
+      "request": {
+        "type": "native",
+        "native": {
+          "query": "SELECT COUNT(*) AS cnt FROM orders WHERE {{status_ff}}",
+          "template-tags": {
+            "status_ff": {"name": "status_ff", "type": "dimension", "dimension": ["field", "status"]}
+          }
+        }
+      },
+      "expected_status": "completed",
+      "expected_rows": [[4]]
+    }
+  ]
+}

@@ -19,7 +19,7 @@ pub use alerts::{
     AlertConditionType, AlertEvaluationResult, AlertNotification, AlertRecord, CreateAlertInput,
     GoalComparison, HttpWebhookSink, NotificationSink, RecordingSink,
 };
-pub use cache::{CacheStats, QueryCache};
+pub use cache::{build_query_cache_key, CacheStats, QueryCache};
 pub use catalog::{
     apply_parameters_to_dataset_query, AddDashcardInput, AuditLogEntry, CardRecord, Catalog,
     CollectionRecord, CreateCardInput, CreateDashboardInput, DashboardRecord, DashcardRecord,
@@ -29,16 +29,21 @@ pub use catalog::{
 };
 pub use dialect::{Dialect, TemporalUnit};
 pub use engine::{
-    compile_dataset_request, dataset_to_csv, dataset_to_json, introspect_sqlite_connection,
-    write_dataset_csv, write_dataset_json, DatasetColumn, DatasetData, DatasetResponse,
+    compile_dataset_request, dataset_to_csv, dataset_to_csv_with_options, dataset_to_json,
+    introspect_sqlite_connection, write_dataset_csv, write_dataset_csv_with_options,
+    write_dataset_json, DatasetColumn, DatasetData, DatasetResponse, ExportOptions,
     IntrospectedColumn, IntrospectedTable, NativeForm, QueryDriver, SqliteEngine,
 };
 pub use error::QueryError;
 pub use mbql::{
-    apply_drill_through, compile_mbql, compile_mbql_to_postgres, extract_mbql_tables,
-    resolve_mbql_ids,
+    apply_drill_through, build_drill_through_query, compile_mbql, compile_mbql_to_postgres,
+    compile_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids, DrillThroughAction, ModelCte,
+    ModelCteSource,
 };
-pub use native::{compile_native_sql, compile_native_template};
+pub use native::{
+    compile_native_sql, compile_native_sql_with_offset, compile_native_template,
+    is_valid_iso_date_or_datetime,
+};
 pub use postgres_driver::{
     decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,
     encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, pg_type_name_to_base_type,
@@ -46,10 +51,17 @@ pub use postgres_driver::{
 };
 pub use sandbox::{
     apply_mbql_sandboxes, parse_attribute_sql_value, sandbox_cache_fingerprint,
-    wrap_native_sql_with_sandboxes, ActiveSandbox, TableSandboxPolicy,
+    wrap_native_sql_with_sandboxes, wrap_native_sql_with_sandboxes_offset, ActiveSandbox,
+    TableSandboxPolicy,
 };
 pub use security::{
-    analyze_native_sql, generate_session_token, hash_password, verify_password, NativeSqlAnalysis,
+    analyze_native_sql, constant_time_eq, dummy_password_verify, extract_sql_identifiers,
+    generate_session_token, hash_password, hash_session_token, sanitize_spreadsheet_cell,
+    validate_json_nesting_depth, verify_password, verify_session_token_hash, NativeSqlAnalysis,
+    MAX_JSON_NESTING_DEPTH,
 };
 pub use types::{CompiledSql, NativeParamType, SqlValue, TemplateTag};
-pub use xlsx::{dataset_to_xlsx, excel_col_letter, write_dataset_xlsx};
+pub use xlsx::{
+    dataset_to_xlsx, dataset_to_xlsx_with_options, excel_col_letter, write_dataset_xlsx,
+    write_dataset_xlsx_with_options,
+};

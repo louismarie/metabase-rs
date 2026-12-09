@@ -130,6 +130,123 @@ impl Dialect {
         }
     }
 
+    pub fn regex_match_first_expr(self, expr_sql: &str, pattern_placeholder: &str) -> String {
+        match self {
+            Self::Postgres => format!("SUBSTRING({expr_sql} FROM {pattern_placeholder})"),
+            Self::Mysql | Self::Sqlite => {
+                format!("REGEXP_SUBSTR({expr_sql}, {pattern_placeholder})")
+            }
+        }
+    }
+
+    pub fn datetime_add_expr(self, expr_sql: &str, amount: i64, unit: TemporalUnit) -> String {
+        match self {
+            Self::Postgres => {
+                if amount == 0 {
+                    return format!("CAST({expr_sql} AS TIMESTAMP)");
+                }
+                let (sign, abs_d) = if amount < 0 {
+                    ("-", amount.unsigned_abs())
+                } else {
+                    ("+", amount.unsigned_abs())
+                };
+                match unit {
+                    TemporalUnit::Quarter => format!(
+                        "(CAST({expr_sql} AS TIMESTAMP) {sign} INTERVAL '{} month')",
+                        abs_d.saturating_mul(3)
+                    ),
+                    TemporalUnit::Week => format!(
+                        "(CAST({expr_sql} AS TIMESTAMP) {sign} INTERVAL '{} day')",
+                        abs_d.saturating_mul(7)
+                    ),
+                    other => format!(
+                        "(CAST({expr_sql} AS TIMESTAMP) {sign} INTERVAL '{abs_d} {}')",
+                        pg_unit_name(other)
+                    ),
+                }
+            }
+            Self::Sqlite => {
+                let modifier = match unit {
+                    TemporalUnit::Day => format!("{amount:+} days"),
+                    TemporalUnit::Week => format!("{:+} days", amount.saturating_mul(7)),
+                    TemporalUnit::Month => format!("{amount:+} months"),
+                    TemporalUnit::Quarter => format!("{:+} months", amount.saturating_mul(3)),
+                    TemporalUnit::Year => format!("{amount:+} years"),
+                    TemporalUnit::Hour => format!("{amount:+} hours"),
+                    TemporalUnit::Minute => format!("{amount:+} minutes"),
+                    TemporalUnit::Second => format!("{amount:+} seconds"),
+                };
+                format!("datetime({expr_sql}, '{modifier}')")
+            }
+            Self::Mysql => {
+                let (fn_name, abs_d) = if amount < 0 {
+                    ("DATE_SUB", amount.unsigned_abs())
+                } else {
+                    ("DATE_ADD", amount.unsigned_abs())
+                };
+                let (qty, u) = match unit {
+                    TemporalUnit::Quarter => (abs_d.saturating_mul(3), "MONTH"),
+                    TemporalUnit::Week => (abs_d.saturating_mul(7), "DAY"),
+                    TemporalUnit::Day => (abs_d, "DAY"),
+                    TemporalUnit::Month => (abs_d, "MONTH"),
+                    TemporalUnit::Year => (abs_d, "YEAR"),
+                    TemporalUnit::Hour => (abs_d, "HOUR"),
+                    TemporalUnit::Minute => (abs_d, "MINUTE"),
+                    TemporalUnit::Second => (abs_d, "SECOND"),
+                };
+                format!("{fn_name}({expr_sql}, INTERVAL {qty} {u})")
+            }
+        }
+    }
+
+    pub fn datetime_add_dynamic_expr(
+        self,
+        expr_sql: &str,
+        amount_sql: &str,
+        unit: TemporalUnit,
+    ) -> String {
+        match self {
+            Self::Postgres => match unit {
+                TemporalUnit::Quarter => {
+                    format!(
+                        "(CAST({expr_sql} AS TIMESTAMP) + (({amount_sql}) * INTERVAL '3 month'))"
+                    )
+                }
+                TemporalUnit::Week => {
+                    format!("(CAST({expr_sql} AS TIMESTAMP) + (({amount_sql}) * INTERVAL '7 day'))")
+                }
+                other => format!(
+                    "(CAST({expr_sql} AS TIMESTAMP) + (({amount_sql}) * INTERVAL '1 {}'))",
+                    pg_unit_name(other)
+                ),
+            },
+            Self::Sqlite => match unit {
+                TemporalUnit::Quarter => {
+                    format!("datetime({expr_sql}, CAST(({amount_sql}) * 3 AS TEXT) || ' months')")
+                }
+                TemporalUnit::Week => {
+                    format!("datetime({expr_sql}, CAST(({amount_sql}) * 7 AS TEXT) || ' days')")
+                }
+                other => {
+                    let plural = format!("{}s", pg_unit_name(other));
+                    format!("datetime({expr_sql}, CAST({amount_sql} AS TEXT) || ' {plural}')")
+                }
+            },
+            Self::Mysql => match unit {
+                TemporalUnit::Quarter => {
+                    format!("DATE_ADD({expr_sql}, INTERVAL (({amount_sql}) * 3) MONTH)")
+                }
+                TemporalUnit::Week => {
+                    format!("DATE_ADD({expr_sql}, INTERVAL (({amount_sql}) * 7) DAY)")
+                }
+                other => {
+                    let upper = pg_unit_name(other).to_ascii_uppercase();
+                    format!("DATE_ADD({expr_sql}, INTERVAL ({amount_sql}) {upper})")
+                }
+            },
+        }
+    }
+
     pub fn datetime_diff_expr(self, start_sql: &str, end_sql: &str, unit: TemporalUnit) -> String {
         match (self, unit) {
             (Self::Postgres, TemporalUnit::Day) => {

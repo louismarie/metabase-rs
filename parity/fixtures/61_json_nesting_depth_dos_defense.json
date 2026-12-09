@@ -1,0 +1,4 @@
+{
+  "kind": "json_nesting_dos_defense",
+  "max_depth": 32
+}

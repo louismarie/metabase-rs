@@ -1185,3 +1185,564 @@ fn live_server_pass3_sandboxing_alerts_models_validate_and_audit() {
         "expected >= 5 audit events, got {total_audit}"
     );
 }
+
+#[test]
+fn live_server_pass4_adversarial_security_drill_through_private_collections_and_limits() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_path = std::env::temp_dir().join(format!("metabase_rs_p4_db_{nanos}.sqlite"));
+    let meta_path = std::env::temp_dir().join(format!("metabase_rs_p4_meta_{nanos}.sqlite"));
+
+    let engine = SqliteEngine::open(&db_path).expect("create db");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                note TEXT,
+                revenue REAL NOT NULL,
+                cost REAL NOT NULL,
+                order_date TEXT NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'acme',   'paid',     '=CMD|calc',   400.0, 120.0, '2025-01-15'),
+                (2, 'acme',   'paid',     '+1+1',        250.0,  70.0, '2025-02-10'),
+                (3, 'acme',   'refunded', 'safe note',    50.0,  10.0, '2025-02-20'),
+                (4, 'globex', 'paid',     '@SUM(A1:A9)', 900.0, 300.0, '2025-02-15');
+            "#,
+        )
+        .expect("seed");
+    drop(engine);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@p4.local",
+            "--admin-password",
+            "p4-secret",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("ready");
+    let port: u16 = ready_line
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("port")
+        .parse()
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path, meta_path],
+    };
+
+    // Admin login + verify defensive response headers
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@p4.local", "password": "p4-secret"})),
+    );
+    assert_eq!(login.status, 200);
+    assert_eq!(
+        login
+            .headers
+            .get("x-content-type-options")
+            .map(String::as_str),
+        Some("nosniff")
+    );
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Create Group A (acme) and Group B (globex) + users
+    let ga = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Group A"})),
+        )
+        .body,
+    )
+    .expect("ga")["id"]
+        .as_i64()
+        .expect("ga id");
+    let gb = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Group B"})),
+        )
+        .body,
+    )
+    .expect("gb")["id"]
+        .as_i64()
+        .expect("gb id");
+
+    let u_a = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({
+                "email": "a@p4.local", "first_name": "Alice", "last_name": "A",
+                "password": "pw-a", "group_ids": [ga]
+            })),
+        )
+        .body,
+    )
+    .expect("ua")["id"]
+        .as_i64()
+        .expect("ua id");
+    let u_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({
+                "email": "b@p4.local", "first_name": "Bob", "last_name": "B",
+                "password": "pw-b", "group_ids": [gb]
+            })),
+        )
+        .body,
+    )
+    .expect("ub")["id"]
+        .as_i64()
+        .expect("ub id");
+
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{u_a}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "acme"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{u_b}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "globex"})),
+        )
+        .status,
+        200
+    );
+
+    for gid in [ga, gb] {
+        assert_eq!(
+            http_call(
+                port,
+                "PUT",
+                "/api/permissions/table",
+                Some(&admin_tok),
+                Some(&json!({"group_id": gid, "database_id": 1, "table_name": "orders", "access": "read"})),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_call(
+                port,
+                "PUT",
+                "/api/permissions/sandbox",
+                Some(&admin_tok),
+                Some(&json!({
+                    "group_id": gid, "database_id": 1, "table_name": "orders",
+                    "column_name": "tenant_id", "attribute_key": "tenant_id",
+                    "allowed_fields": ["id", "tenant_id", "status", "note", "revenue", "order_date"]
+                })),
+            )
+            .status,
+            200
+        );
+    }
+
+    let tok_a = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "a@p4.local", "password": "pw-a"})),
+        )
+        .body,
+    )
+    .expect("la")["id"]
+        .as_str()
+        .expect("ta")
+        .to_string();
+    let tok_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "b@p4.local", "password": "pw-b"})),
+        )
+        .body,
+    )
+    .expect("lb")["id"]
+        .as_str()
+        .expect("tb")
+        .to_string();
+
+    // 1. Private Collection & Horizontal Privilege Escalation tests
+    let col_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/collection",
+            Some(&admin_tok),
+            Some(&json!({"name": "Group B Secret Collection"})),
+        )
+        .body,
+    )
+    .expect("col_b")["id"]
+        .as_i64()
+        .expect("col_b id");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/collection",
+            Some(&admin_tok),
+            Some(&json!({"group_id": gb, "collection_id": col_b, "access": "write"})),
+        )
+        .status,
+        200
+    );
+
+    let card_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&tok_b),
+            Some(&json!({
+                "name": "Group B Private Model",
+                "collection_id": col_b,
+                "database_id": 1,
+                "is_model": true,
+                "dataset_query": {"database": 1, "type": "query", "query": {"source-table": "orders"}}
+            })),
+        )
+        .body,
+    )
+    .expect("card_b")["id"]
+        .as_i64()
+        .expect("card_b id");
+    let dash_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/dashboard",
+            Some(&tok_b),
+            Some(&json!({"name": "Group B Exec", "collection_id": col_b})),
+        )
+        .body,
+    )
+    .expect("dash_b")["id"]
+        .as_i64()
+        .expect("dash_b id");
+
+    // Group A CANNOT read Group B's collection, card, model, dashboard, or delete Group B's card
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/collection/{col_b}"),
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/card/{card_b}"),
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/card/{card_b}/query"),
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "DELETE",
+            &format!("/api/card/{card_b}"),
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/dashboard/{dash_b}"),
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    // Group A CANNOT reference Group B's private model via source-table: "card__<id>"
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/dataset",
+            Some(&tok_a),
+            Some(&json!({"database": 1, "type": "query", "query": {"source-table": format!("card__{card_b}")}})),
+        )
+        .status,
+        403
+    );
+    // Group A CANNOT call admin endpoints
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/database/1/sync_schema",
+            Some(&tok_a),
+            None
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(port, "POST", "/api/cache/invalidate", Some(&tok_a), None).status,
+        403
+    );
+
+    // 2. Cross-tenant cache isolation + explicit admin cache invalidation
+    let shared_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "filter": ["=", ["field", "status"], "paid"],
+            "aggregation": [["sum", ["field", "revenue"]]]
+        }
+    });
+    let r_a1 = http_call(port, "POST", "/api/dataset", Some(&tok_a), Some(&shared_q));
+    assert_eq!(r_a1.status, 200);
+    assert_eq!(
+        r_a1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_a1.body).expect("a1")["data"]["rows"],
+        json!([[650.0]])
+    );
+
+    let r_a2 = http_call(port, "POST", "/api/dataset", Some(&tok_a), Some(&shared_q));
+    assert_eq!(
+        r_a2.headers.get("x-metabase-cache").map(String::as_str),
+        Some("HIT")
+    );
+
+    // Tenant B executes identical query -> MUST be MISS and return 900.0 (NOT Acme's 650.0!)
+    let r_b1 = http_call(port, "POST", "/api/dataset", Some(&tok_b), Some(&shared_q));
+    assert_eq!(r_b1.status, 200);
+    assert_eq!(
+        r_b1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_b1.body).expect("b1")["data"]["rows"],
+        json!([[900.0]])
+    );
+
+    // Explicit cache invalidation clears entries -> next query is MISS
+    let inv = http_call(
+        port,
+        "POST",
+        "/api/cache/invalidate",
+        Some(&admin_tok),
+        Some(&json!({"database_id": 1})),
+    );
+    assert_eq!(inv.status, 200);
+    let r_a3 = http_call(port, "POST", "/api/dataset", Some(&tok_a), Some(&shared_q));
+    assert_eq!(
+        r_a3.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+
+    // 3. Interactive Drill-Through endpoint (zoom time bucket + view underlying) with sandbox enforced!
+    let drill_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/drill-through",
+        Some(&tok_a),
+        Some(&json!({
+            "query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                    "aggregation": [["sum", ["field", "revenue"]]]
+                }
+            },
+            "drill": {
+                "action": "zoom-time-bucket",
+                "field": "order_date",
+                "bucket_start": "2025-02-01",
+                "from_unit": "month"
+            }
+        })),
+    );
+    assert_eq!(drill_resp.status, 200);
+    let drill_json: Value = serde_json::from_slice(&drill_resp.body).expect("drill json");
+    // Only Acme's February rows (250 + 50), NOT Globex's 900!
+    assert_eq!(
+        drill_json["data"]["rows"],
+        json!([["2025-02-10", 250.0], ["2025-02-20", 50.0]])
+    );
+
+    // 4. CSV & XLSX formula injection neutralization over HTTP
+    let export_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "fields": [["field", "id"], ["field", "note"]],
+            "order-by": [["asc", ["field", "id"]]]
+        }
+    });
+    let csv_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/csv",
+        Some(&tok_a),
+        Some(&export_q),
+    );
+    assert_eq!(csv_resp.status, 200);
+    let csv_text = String::from_utf8(csv_resp.body).expect("csv");
+    assert!(csv_text.contains("1,'=CMD|calc\n"));
+    assert!(csv_text.contains("2,'+1+1\n"));
+    assert!(!csv_text.contains("@SUM")); // Globex row never leaked!
+
+    let xlsx_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/xlsx",
+        Some(&tok_a),
+        Some(&export_q),
+    );
+    assert_eq!(xlsx_resp.status, 200);
+    assert!(xlsx_resp.body.starts_with(b"PK\x03\x04"));
+    let xlsx_txt = String::from_utf8_lossy(&xlsx_resp.body);
+    assert!(xlsx_txt.contains("&apos;=CMD|calc"));
+    assert!(xlsx_txt.contains("&apos;+1+1"));
+
+    // 5. Strict HTTP request size, invalid Content-Length, header limit & JSON nesting limit tests!
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.write_all(raw.as_bytes()).expect("write");
+        let _ = s.flush();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 413 Payload Too Large (> 2 MiB)
+    let r_413 = send_raw(&format!(
+        "POST /api/dataset HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Metabase-Session: {admin_tok}\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r_413.starts_with("HTTP/1.1 413 "),
+        "expected 413, got: {r_413}"
+    );
+
+    // 400 Bad Request on invalid Content-Length
+    let r_bad_cl = send_raw(
+        "POST /api/dataset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: notanumber\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        r_bad_cl.starts_with("HTTP/1.1 400 "),
+        "expected 400, got: {r_bad_cl}"
+    );
+
+    // 431 Too Many Headers (> 64)
+    let mut too_many_hdrs = String::from("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    for i in 0..70 {
+        too_many_hdrs.push_str(&format!("X-Flood-{i}: val\r\n"));
+    }
+    too_many_hdrs.push_str("Connection: close\r\n\r\n");
+    let r_431 = send_raw(&too_many_hdrs);
+    assert!(
+        r_431.starts_with("HTTP/1.1 431 "),
+        "expected 431, got: {r_431}"
+    );
+
+    // 400 Bad Request on deeply nested JSON (> 32 nesting levels)
+    let mut deep_json = String::new();
+    for _ in 0..40 {
+        deep_json.push_str("{\"a\":");
+    }
+    deep_json.push('1');
+    for _ in 0..40 {
+        deep_json.push('}');
+    }
+    let r_deep = send_raw(&format!(
+        "POST /api/dataset HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Metabase-Session: {admin_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        deep_json.len(),
+        deep_json
+    ));
+    assert!(
+        r_deep.starts_with("HTTP/1.1 400 "),
+        "expected 400 for deep JSON, got: {r_deep}"
+    );
+    assert!(r_deep.contains("nesting depth"));
+}

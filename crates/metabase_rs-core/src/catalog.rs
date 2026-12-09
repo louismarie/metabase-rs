@@ -1,18 +1,26 @@
 use crate::alerts::{
     AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput, GoalComparison,
 };
+use crate::cache::build_query_cache_key;
 use crate::dialect::Dialect;
 use crate::engine::{
-    compile_dataset_request, introspect_sqlite_connection, IntrospectedTable, QueryDriver,
+    compile_dataset_request, extract_native_request_with_params, introspect_sqlite_connection,
+    IntrospectedTable, QueryDriver,
 };
 use crate::error::QueryError;
-use crate::mbql::{apply_drill_through, extract_mbql_tables, resolve_mbql_ids};
+use crate::mbql::{
+    apply_drill_through, compile_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids, ModelCte,
+    ModelCteSource,
+};
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
 use crate::sandbox::{
-    apply_mbql_sandboxes, parse_attribute_sql_value, sandbox_cache_fingerprint,
-    wrap_native_sql_with_sandboxes, ActiveSandbox, TableSandboxPolicy,
+    apply_mbql_sandboxes, parse_attribute_sql_value, wrap_native_sql_with_sandboxes, ActiveSandbox,
+    TableSandboxPolicy,
 };
-use crate::security::{analyze_native_sql, generate_session_token, hash_password, verify_password};
+use crate::security::{
+    analyze_native_sql, dummy_password_verify, extract_sql_identifiers, generate_session_token,
+    hash_password, hash_session_token, verify_password, verify_session_token_hash,
+};
 use crate::types::CompiledSql;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -162,6 +170,8 @@ pub struct CollectionRecord {
     pub description: Option<String>,
     pub color: String,
     pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub owner_id: Option<i64>,
     pub created_at: i64,
 }
 
@@ -412,7 +422,15 @@ impl Catalog {
                     description TEXT,
                     color TEXT NOT NULL DEFAULT '#509EE3',
                     parent_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                    owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
                     created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS collection_permissions (
+                    group_id INTEGER NOT NULL REFERENCES permission_groups(id) ON DELETE CASCADE,
+                    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    access TEXT NOT NULL,
+                    PRIMARY KEY (group_id, collection_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS cards (
@@ -506,9 +524,13 @@ impl Catalog {
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
-        // Forward-compatible migration for existing metadata catalogs created before `is_model`.
+        // Forward-compatible migrations for existing metadata catalogs.
         let _ = self.conn.execute(
             "ALTER TABLE cards ADD COLUMN is_model INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE collections ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL",
             [],
         );
         Ok(())
@@ -1070,6 +1092,18 @@ impl Catalog {
         password: &str,
         ttl_secs: i64,
     ) -> Result<SessionRecord, QueryError> {
+        self.authenticate_with_exact_ttl(email, password, ttl_secs.max(60))
+    }
+
+    /// Authenticate with an exact session TTL in seconds (useful for short-lived tokens and
+    /// deterministic expiration testing). Runs constant-time PBKDF2 even when the email does not
+    /// exist to prevent user-enumeration timing leaks, and persists only the SHA-256 token hash.
+    pub fn authenticate_with_exact_ttl(
+        &self,
+        email: &str,
+        password: &str,
+        ttl_secs: i64,
+    ) -> Result<SessionRecord, QueryError> {
         let norm_email = email.trim().to_ascii_lowercase();
         let found: Option<(i64, String, i64)> = self
             .conn
@@ -1082,24 +1116,32 @@ impl Catalog {
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
         let Some((user_id, stored_hash, is_active)) = found else {
+            dummy_password_verify(password);
             return Err(QueryError::Unauthorized(
                 "invalid email or password".to_string(),
             ));
         };
-        if is_active == 0 || !verify_password(password, &stored_hash) {
+        if is_active == 0 {
+            dummy_password_verify(password);
+            return Err(QueryError::Unauthorized(
+                "invalid email or password".to_string(),
+            ));
+        }
+        if !verify_password(password, &stored_hash) {
             return Err(QueryError::Unauthorized(
                 "invalid email or password".to_string(),
             ));
         }
 
         let token = generate_session_token();
+        let token_hash = hash_session_token(&token);
         let now = now_unix_secs();
-        let expires_at = now.saturating_add(ttl_secs.max(60));
+        let expires_at = now.saturating_add(ttl_secs);
         self.conn
             .execute(
                 "INSERT INTO sessions (id, user_id, created_at, expires_at)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![token, user_id, now, expires_at],
+                params![token_hash, user_id, now, expires_at],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
@@ -1111,29 +1153,35 @@ impl Catalog {
         })
     }
 
-    pub fn get_user_by_session(&self, token: &str) -> Result<UserRecord, QueryError> {
+    pub fn get_session_with_user(&self, token: &str) -> Result<(UserRecord, i64), QueryError> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Err(QueryError::Unauthorized(
                 "missing session token".to_string(),
             ));
         }
-        let row_opt: Option<(i64, i64)> = self
+        let token_hash = hash_session_token(trimmed);
+        let row_opt: Option<(String, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT user_id, expires_at FROM sessions WHERE id = ?1",
-                params![trimmed],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT id, user_id, expires_at FROM sessions WHERE id = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
-        let Some((user_id, expires_at)) = row_opt else {
+        let Some((stored_hash, user_id, expires_at)) = row_opt else {
             return Err(QueryError::Unauthorized(
                 "invalid session token".to_string(),
             ));
         };
-        if now_unix_secs() > expires_at {
+        if !verify_session_token_hash(trimmed, &stored_hash) {
+            return Err(QueryError::Unauthorized(
+                "invalid session token".to_string(),
+            ));
+        }
+        if now_unix_secs() >= expires_at {
             let _ = self.revoke_session(trimmed);
             return Err(QueryError::Unauthorized("session expired".to_string()));
         }
@@ -1143,13 +1191,53 @@ impl Catalog {
                 "user account disabled".to_string(),
             ));
         }
+        Ok((user, expires_at))
+    }
+
+    pub fn get_user_by_session(&self, token: &str) -> Result<UserRecord, QueryError> {
+        let (user, _) = self.get_session_with_user(token)?;
         Ok(user)
     }
 
     pub fn revoke_session(&self, token: &str) -> Result<(), QueryError> {
+        let token_hash = hash_session_token(token);
         self.conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![token.trim()])
+            .execute("DELETE FROM sessions WHERE id = ?1", params![token_hash])
             .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn revoke_all_user_sessions(&self, user_id: i64) -> Result<usize, QueryError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(n)
+    }
+
+    pub fn purge_expired_sessions(&self) -> Result<usize, QueryError> {
+        let now = now_unix_secs();
+        let n = self
+            .conn
+            .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(n)
+    }
+
+    pub fn set_user_active(&self, user_id: i64, active: bool) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE users SET is_active = ?1 WHERE id = ?2",
+                params![if active { 1i64 } else { 0i64 }, user_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("user {user_id} not found")));
+        }
+        if !active {
+            let _ = self.revoke_all_user_sessions(user_id);
+        }
         Ok(())
     }
 
@@ -1448,6 +1536,28 @@ impl Catalog {
         color: Option<&str>,
         parent_id: Option<i64>,
     ) -> Result<CollectionRecord, QueryError> {
+        self.create_collection_with_owner(name, description, color, parent_id, None)
+    }
+
+    pub fn create_personal_collection(
+        &self,
+        owner_id: i64,
+        name: &str,
+        description: Option<&str>,
+        color: Option<&str>,
+    ) -> Result<CollectionRecord, QueryError> {
+        let _ = self.get_user(owner_id)?;
+        self.create_collection_with_owner(name, description, color, None, Some(owner_id))
+    }
+
+    pub fn create_collection_with_owner(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        color: Option<&str>,
+        parent_id: Option<i64>,
+        owner_id: Option<i64>,
+    ) -> Result<CollectionRecord, QueryError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(QueryError::InvalidMbql(
@@ -1463,9 +1573,9 @@ impl Catalog {
         let col_color = color.unwrap_or("#509EE3");
 
         let res = self.conn.execute(
-            "INSERT INTO collections (name, slug, description, color, parent_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![trimmed, slug, description, col_color, parent_id, now],
+            "INSERT INTO collections (name, slug, description, color, parent_id, owner_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![trimmed, slug, description, col_color, parent_id, owner_id, now],
         );
         if let Err(err) = res {
             let msg = err.to_string();
@@ -1483,7 +1593,7 @@ impl Catalog {
     pub fn get_collection(&self, id: i64) -> Result<CollectionRecord, QueryError> {
         self.conn
             .query_row(
-                "SELECT id, name, slug, description, color, parent_id, created_at
+                "SELECT id, name, slug, description, color, parent_id, owner_id, created_at
                  FROM collections WHERE id = ?1",
                 params![id],
                 |r| {
@@ -1494,7 +1604,8 @@ impl Catalog {
                         description: r.get(3)?,
                         color: r.get(4)?,
                         parent_id: r.get(5)?,
-                        created_at: r.get(6)?,
+                        owner_id: r.get(6)?,
+                        created_at: r.get(7)?,
                     })
                 },
             )
@@ -1507,7 +1618,7 @@ impl Catalog {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, slug, description, color, parent_id, created_at
+                "SELECT id, name, slug, description, color, parent_id, owner_id, created_at
                  FROM collections ORDER BY id ASC",
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
@@ -1520,7 +1631,8 @@ impl Catalog {
                     description: r.get(3)?,
                     color: r.get(4)?,
                     parent_id: r.get(5)?,
-                    created_at: r.get(6)?,
+                    owner_id: r.get(6)?,
+                    created_at: r.get(7)?,
                 })
             })
             .map_err(|e| QueryError::Database(e.to_string()))?;
@@ -1529,6 +1641,101 @@ impl Catalog {
             out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
         }
         Ok(out)
+    }
+
+    /// Grant or deny a permission group access to a collection (`deny`, `read`, `write`).
+    /// Once any group permission is configured on a collection, groups without an explicit grant
+    /// fail closed (`Deny`), turning the collection into a group-private collection.
+    pub fn set_collection_permission(
+        &self,
+        group_id: i64,
+        collection_id: i64,
+        level: PermissionLevel,
+    ) -> Result<(), QueryError> {
+        let _ = self.get_collection(collection_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO collection_permissions (group_id, collection_id, access)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(group_id, collection_id) DO UPDATE SET access = excluded.access",
+                params![group_id, collection_id, level.as_str()],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn effective_collection_permission(
+        &self,
+        user: &UserRecord,
+        collection_id: i64,
+    ) -> Result<PermissionLevel, QueryError> {
+        if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
+            return Ok(PermissionLevel::Write);
+        }
+        let col = self.get_collection(collection_id)?;
+        if let Some(owner_id) = col.owner_id {
+            return if owner_id == user.id {
+                Ok(PermissionLevel::Write)
+            } else {
+                Ok(PermissionLevel::Deny)
+            };
+        }
+
+        let total_rules: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM collection_permissions WHERE collection_id = ?1",
+                params![collection_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if total_rules == 0 {
+            return Ok(PermissionLevel::Write);
+        }
+
+        let mut levels = Vec::new();
+        for &gid in &user.group_ids {
+            if let Some(level_str) = self
+                .conn
+                .query_row(
+                    "SELECT access FROM collection_permissions
+                     WHERE group_id = ?1 AND collection_id = ?2",
+                    params![gid, collection_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| QueryError::Database(e.to_string()))?
+            {
+                levels.push(PermissionLevel::from_str_level(&level_str)?);
+            }
+        }
+        if levels.is_empty() || levels.contains(&PermissionLevel::Deny) {
+            return Ok(PermissionLevel::Deny);
+        }
+        if levels.contains(&PermissionLevel::Write) {
+            return Ok(PermissionLevel::Write);
+        }
+        Ok(PermissionLevel::Read)
+    }
+
+    pub fn authorize_collection_access(
+        &self,
+        user: Option<&UserRecord>,
+        collection_id: Option<i64>,
+        required: PermissionLevel,
+    ) -> Result<(), QueryError> {
+        let (Some(u), Some(cid)) = (user, collection_id) else {
+            return Ok(());
+        };
+        let perm = self.effective_collection_permission(u, cid)?;
+        if perm < required {
+            return Err(QueryError::Forbidden(format!(
+                "user '{}' denied {} access to private collection {cid}",
+                u.email,
+                required.as_str()
+            )));
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -2113,8 +2320,90 @@ impl Catalog {
         }
     }
 
-    /// Full authorization + model expansion + ID resolution + row/field sandboxing + compilation
-    /// pipeline for executing a query against `database_id` in `dialect`.
+    fn collect_model_cards_topo(
+        &self,
+        node: &Value,
+        database_id: i64,
+        user: Option<&UserRecord>,
+        state: &mut ModelCollectState,
+        depth: usize,
+    ) -> Result<(), QueryError> {
+        if depth >= 12 {
+            return Err(QueryError::InvalidMbql(
+                "maximum saved model nesting depth exceeded".to_string(),
+            ));
+        }
+        match node {
+            Value::Object(map) => {
+                if let Some(s) = map.get("source-table").and_then(Value::as_str) {
+                    if let Some(id_str) = s.strip_prefix("card__") {
+                        if let Ok(card_id) = id_str.parse::<i64>() {
+                            if state.visiting.contains(&card_id) {
+                                return Err(QueryError::InvalidMbql(format!(
+                                    "cyclic saved model reference 'card__{card_id}'"
+                                )));
+                            }
+                            if !state.visited.contains(&card_id) {
+                                state.visiting.insert(card_id);
+                                let card = self.get_card(card_id)?;
+                                if card.database_id != database_id {
+                                    return Err(QueryError::Forbidden(format!(
+                                        "cannot reference saved model 'card__{card_id}' from a different database"
+                                    )));
+                                }
+                                self.authorize_collection_access(
+                                    user,
+                                    card.collection_id,
+                                    PermissionLevel::Read,
+                                )?;
+                                self.collect_model_cards_topo(
+                                    &card.dataset_query,
+                                    database_id,
+                                    user,
+                                    state,
+                                    depth + 1,
+                                )?;
+                                state.visiting.remove(&card_id);
+                                state.visited.insert(card_id);
+                                state.ordered.push(card);
+                            }
+                        }
+                    }
+                }
+                for (k, v) in map {
+                    if k != "source-table" {
+                        self.collect_model_cards_topo(v, database_id, user, state, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    self.collect_model_cards_topo(item, database_id, user, state, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn table_columns_map(&self, database_id: i64) -> BTreeMap<String, BTreeSet<String>> {
+        let mut map = BTreeMap::new();
+        if let Ok(meta) = self.get_database_metadata(database_id) {
+            for tbl in meta.tables {
+                let cols: BTreeSet<String> = tbl
+                    .fields
+                    .into_iter()
+                    .map(|f| f.name.to_ascii_lowercase())
+                    .collect();
+                map.insert(tbl.name.to_ascii_lowercase(), cols);
+            }
+        }
+        map
+    }
+
+    /// Full authorization + CTE saved-model compilation + ID resolution + transitive row/field
+    /// sandboxing + tenant-isolated cache key pipeline for executing a query against `database_id`.
     pub fn authorize_and_prepare_query(
         &self,
         user: Option<&UserRecord>,
@@ -2122,16 +2411,16 @@ impl Catalog {
         query_req: &Value,
         dialect: Dialect,
     ) -> Result<PreparedQuery, QueryError> {
-        let expanded = self.resolve_model_references(query_req)?;
         let (table_ids, field_ids) = self.id_maps_for_database(database_id)?;
-        let resolved = resolve_mbql_ids(&expanded, &table_ids, &field_ids);
+        let resolved = resolve_mbql_ids(query_req, &table_ids, &field_ids);
 
         let obj = resolved.as_object().ok_or_else(|| {
             QueryError::InvalidMbql("dataset query payload must be a JSON object".into())
         })?;
-        let is_native = obj.get("type").and_then(Value::as_str) == Some("native")
-            || obj.contains_key("native")
-            || obj.contains_key("native_sql");
+        let is_native = is_native_query_obj(obj);
+
+        let is_admin = user.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+        let group_ids: Vec<i64> = user.map(|u| u.group_ids.clone()).unwrap_or_default();
 
         if is_native {
             let compiled_base = compile_dataset_request(&resolved, dialect)?;
@@ -2144,7 +2433,7 @@ impl Catalog {
             }
 
             let sandboxes = if let Some(u) = user {
-                if !u.is_superuser && !u.group_ids.contains(&ADMIN_GROUP_ID) {
+                if !is_admin {
                     let native_perm =
                         self.effective_table_permission(u, database_id, NATIVE_PERMISSION_TARGET)?;
                     if native_perm == PermissionLevel::Deny {
@@ -2181,11 +2470,19 @@ impl Catalog {
                 Vec::new()
             };
 
+            if !sandboxes.is_empty() {
+                let table_cols = self.table_columns_map(database_id);
+                validate_native_field_sandboxes(&compiled_base.sql, &table_cols, &sandboxes)?;
+            }
+
             let compiled = wrap_native_sql_with_sandboxes(&compiled_base, &sandboxes);
-            let fp = sandbox_cache_fingerprint(&sandboxes);
-            let cache_key = format!(
-                "db:{database_id}|{dialect}|{}{fp}",
-                serde_json::to_string(&resolved).unwrap_or_default()
+            let cache_key = build_query_cache_key(
+                database_id,
+                dialect,
+                &compiled,
+                &group_ids,
+                is_admin,
+                &sandboxes,
             );
             Ok(PreparedQuery {
                 resolved_query: resolved,
@@ -2194,15 +2491,96 @@ impl Catalog {
                 cache_key,
             })
         } else {
-            let tables = extract_mbql_tables(&resolved);
+            // 1. Recursively collect all referenced Saved Models (`card__<id>`) in topological order,
+            //    enforcing database boundaries, cycle detection, and private collection permissions.
+            let mut collect_state = ModelCollectState::default();
+            self.collect_model_cards_topo(&resolved, database_id, user, &mut collect_state, 0)?;
+            let ordered_models = collect_state.ordered;
+
+            let cte_names: BTreeSet<String> = ordered_models
+                .iter()
+                .map(|c| format!("card__{}", c.id))
+                .collect();
+
+            // 2. Collect ALL transitive underlying physical tables across outer query + all models.
+            let mut physical_tables: BTreeSet<String> = extract_mbql_tables(&resolved)
+                .into_iter()
+                .filter(|t| !cte_names.contains(t))
+                .collect();
+
+            enum ParsedModelBody {
+                Mbql(Value),
+                Native {
+                    template: String,
+                    vars: BTreeMap<String, Value>,
+                    tags: BTreeMap<String, crate::types::TemplateTag>,
+                    tables: BTreeSet<String>,
+                    base_sql: String,
+                },
+            }
+
+            let mut parsed_models: Vec<(String, ParsedModelBody)> =
+                Vec::with_capacity(ordered_models.len());
+
+            for card in &ordered_models {
+                let resolved_card = resolve_mbql_ids(&card.dataset_query, &table_ids, &field_ids);
+                let card_obj = resolved_card.as_object().ok_or_else(|| {
+                    QueryError::InvalidMbql(format!(
+                        "saved model 'card__{}' has invalid dataset_query",
+                        card.id
+                    ))
+                })?;
+                if is_native_query_obj(card_obj) {
+                    let parsed = extract_native_request_with_params(card_obj)?;
+                    let compiled_base = compile_dataset_request(&resolved_card, dialect)?;
+                    let analysis = analyze_native_sql(&compiled_base.sql);
+                    if analysis.has_multiple_statements {
+                        return Err(QueryError::Forbidden(
+                            "saved model contains multiple SQL statements".to_string(),
+                        ));
+                    }
+                    if analysis.is_write_or_ddl && !is_admin {
+                        return Err(QueryError::Forbidden(
+                            "saved model write/DDL statements are not permitted".to_string(),
+                        ));
+                    }
+                    for t in &analysis.tables {
+                        if !cte_names.contains(t) {
+                            physical_tables.insert(t.clone());
+                        }
+                    }
+                    parsed_models.push((
+                        format!("card__{}", card.id),
+                        ParsedModelBody::Native {
+                            template: parsed.template,
+                            vars: parsed.vars,
+                            tags: parsed.tags,
+                            tables: analysis.tables,
+                            base_sql: compiled_base.sql,
+                        },
+                    ));
+                } else {
+                    for t in extract_mbql_tables(&resolved_card) {
+                        if !cte_names.contains(&t) {
+                            physical_tables.insert(t);
+                        }
+                    }
+                    parsed_models.push((
+                        format!("card__{}", card.id),
+                        ParsedModelBody::Mbql(resolved_card),
+                    ));
+                }
+            }
+
+            // 3. Enforce table-level RBAC and resolve transitive sandboxes on ALL physical tables.
             let sandboxes = if let Some(u) = user {
-                if !u.is_superuser && !u.group_ids.contains(&ADMIN_GROUP_ID) {
-                    if tables.is_empty() {
+                if !is_admin {
+                    if physical_tables.is_empty() {
                         return Err(QueryError::Forbidden(
                             "MBQL query does not reference an authorized table".to_string(),
                         ));
                     }
-                    for tbl in &tables {
+                    for tbl in &physical_tables {
                         let perm = self.effective_table_permission(u, database_id, tbl)?;
                         if perm < PermissionLevel::Read {
                             return Err(QueryError::Forbidden(format!(
@@ -2211,7 +2589,7 @@ impl Catalog {
                             )));
                         }
                     }
-                    self.active_sandboxes_for_user(u, database_id, &tables)?
+                    self.active_sandboxes_for_user(u, database_id, &physical_tables)?
                 } else {
                     Vec::new()
                 }
@@ -2219,12 +2597,72 @@ impl Catalog {
                 Vec::new()
             };
 
+            let table_cols = if !sandboxes.is_empty() {
+                self.table_columns_map(database_id)
+            } else {
+                BTreeMap::new()
+            };
+
+            // 4. Build sandbox-enforced SQL CTEs for every referenced Saved Model.
+            let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
+            for (cte_name, body) in parsed_models {
+                match body {
+                    ParsedModelBody::Mbql(model_mbql) => {
+                        let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
+                        model_ctes.push(ModelCte {
+                            name: cte_name,
+                            source: ModelCteSource::Mbql(sandboxed_model),
+                        });
+                    }
+                    ParsedModelBody::Native {
+                        template,
+                        vars,
+                        tags,
+                        tables,
+                        base_sql,
+                    } => {
+                        let tables_lower: BTreeSet<String> =
+                            tables.iter().map(|t| t.to_ascii_lowercase()).collect();
+                        let model_sbs: Vec<ActiveSandbox> = sandboxes
+                            .iter()
+                            .filter(|sb| tables_lower.contains(&sb.table_name.to_ascii_lowercase()))
+                            .cloned()
+                            .collect();
+                        if !model_sbs.is_empty() {
+                            validate_native_field_sandboxes(&base_sql, &table_cols, &model_sbs)?;
+                        }
+                        model_ctes.push(ModelCte {
+                            name: cte_name,
+                            source: ModelCteSource::Native {
+                                template,
+                                vars,
+                                tags,
+                                sandboxes: model_sbs,
+                            },
+                        });
+                    }
+                }
+            }
+
+            // 5. Apply sandboxes to outer query + transitive field-level enforcement across models.
             let sandboxed_query = apply_mbql_sandboxes(&resolved, &sandboxes)?;
-            let compiled = compile_dataset_request(&sandboxed_query, dialect)?;
-            let fp = sandbox_cache_fingerprint(&sandboxes);
-            let cache_key = format!(
-                "db:{database_id}|{dialect}|{}{fp}",
-                serde_json::to_string(&sandboxed_query).unwrap_or_default()
+            if !model_ctes.is_empty() && !sandboxes.is_empty() {
+                validate_transitive_model_disallowed_fields(
+                    &sandboxed_query,
+                    &table_cols,
+                    &sandboxes,
+                )?;
+            }
+
+            // 6. Compile outer query + model CTEs (`WITH "card__1" AS (...)`) in a single pass.
+            let compiled = compile_mbql_with_ctes(&sandboxed_query, dialect, &model_ctes)?;
+            let cache_key = build_query_cache_key(
+                database_id,
+                dialect,
+                &compiled,
+                &group_ids,
+                is_admin,
+                &sandboxes,
             );
             Ok(PreparedQuery {
                 resolved_query: sandboxed_query,
@@ -2764,4 +3202,107 @@ fn infer_semantic_type(
     }
 
     None
+}
+
+#[derive(Default)]
+struct ModelCollectState {
+    visiting: BTreeSet<i64>,
+    visited: BTreeSet<i64>,
+    ordered: Vec<CardRecord>,
+}
+
+fn is_native_query_obj(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("type").and_then(Value::as_str) == Some("native")
+        || obj.contains_key("native")
+        || obj.contains_key("native_sql")
+}
+
+fn disallowed_columns_for_sandboxes(
+    table_cols: &BTreeMap<String, BTreeSet<String>>,
+    sandboxes: &[ActiveSandbox],
+) -> BTreeSet<String> {
+    let mut disallowed = BTreeSet::new();
+    for sb in sandboxes {
+        let Some(allowed) = &sb.allowed_fields else {
+            continue;
+        };
+        let allowed_set: BTreeSet<String> = allowed
+            .iter()
+            .map(|f| f.trim().to_ascii_lowercase())
+            .collect();
+        if let Some(cols) = table_cols.get(&sb.table_name.to_ascii_lowercase()) {
+            for c in cols {
+                if !allowed_set.contains(c) {
+                    disallowed.insert(c.clone());
+                }
+            }
+        }
+    }
+    disallowed
+}
+
+fn validate_native_field_sandboxes(
+    sql: &str,
+    table_cols: &BTreeMap<String, BTreeSet<String>>,
+    sandboxes: &[ActiveSandbox],
+) -> Result<(), QueryError> {
+    let disallowed = disallowed_columns_for_sandboxes(table_cols, sandboxes);
+    if disallowed.is_empty() {
+        return Ok(());
+    }
+    let idents = extract_sql_identifiers(sql);
+    for col in &disallowed {
+        if idents.contains(col) {
+            return Err(QueryError::Forbidden(format!(
+                "field '{col}' is restricted by field-level sandbox policy"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_transitive_model_disallowed_fields(
+    node: &Value,
+    table_cols: &BTreeMap<String, BTreeSet<String>>,
+    sandboxes: &[ActiveSandbox],
+) -> Result<(), QueryError> {
+    let disallowed = disallowed_columns_for_sandboxes(table_cols, sandboxes);
+    if disallowed.is_empty() {
+        return Ok(());
+    }
+    check_disallowed_field_nodes(node, &disallowed, 0)
+}
+
+fn check_disallowed_field_nodes(
+    node: &Value,
+    disallowed: &BTreeSet<String>,
+    depth: usize,
+) -> Result<(), QueryError> {
+    if depth >= 32 {
+        return Ok(());
+    }
+    match node {
+        Value::Array(arr) => {
+            if arr.first().and_then(Value::as_str) == Some("field") {
+                if let Some(col_name) = arr.get(1).and_then(Value::as_str) {
+                    let lower = col_name.to_ascii_lowercase();
+                    if disallowed.contains(&lower) {
+                        return Err(QueryError::Forbidden(format!(
+                            "field '{col_name}' is restricted by transitive field-level sandbox policy"
+                        )));
+                    }
+                }
+            }
+            for item in arr {
+                check_disallowed_field_nodes(item, disallowed, depth + 1)?;
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                check_disallowed_field_nodes(v, disallowed, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

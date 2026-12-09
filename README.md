@@ -3,9 +3,9 @@
 > **Independent clean-room Rust reimplementation targeting compatibility with metabase/metabase (Clojure/JVM).**
 > Not affiliated with or endorsed by the upstream project or trademark holders.
 
-Low-memory, self-hostable Rust BI server and query engine compatible with Metabase MBQL queries, parameterized native SQL templates, **live PostgreSQL 16 + SQLite multi-database execution & schema introspection**, salted PBKDF2 authentication, table-level RBAC, **row-level & field-level tenant sandboxing**, Saved Models & Cards & Dashboards, **Alerts/Pulses with webhook/email delivery**, persistent audit logging, an embedded zero-CDN web BI explorer, and streaming CSV/JSON/XLSX exports.
+Low-memory, self-hostable Rust BI server and query engine compatible with Metabase MBQL queries, parameterized native SQL templates & Field Filters, **live PostgreSQL 16 + SQLite multi-database execution & schema introspection**, salted PBKDF2 authentication with SHA-256 constant-time sessions, table-level & private-collection RBAC, **nested `card__<id>` SQL CTE models with transitive row/field tenant sandboxing**, interactive drill-through, tenant-isolated LRU/TTL query caching, Saved Cards & Dashboards, **Alerts/Pulses with webhook/email delivery**, persistent audit logging, an embedded zero-CDN web BI explorer, and formula-safe streaming CSV/JSON/XLSX exports.
 
-**Why:** Metabase's Clojure/JVM stack takes **30–60 s** to boot and consumes **2–4 GB RAM** at idle per tenant. `metabase-rs` boots in **2.93 ms**, serves cached `/api/dataset` responses in **0.171 ms over TCP**, handles **200 concurrent `/api/dataset` + `/api/dashboard/:id` requests in 29.15 ms (`p50 = 0.463 ms`, `p95 = 0.953 ms`)**, and runs a full authenticated multi-DB BI server in **7.05 MB peak RSS** (**>280× smaller memory footprint**).
+**Why:** Metabase's Clojure/JVM stack takes **30–60 s** to boot and consumes **2–4 GB RAM** at idle per tenant. `metabase-rs` boots in **3.44 ms**, serves cached `/api/dataset` responses in **0.179 ms over TCP**, handles **200 concurrent `/api/dataset` + `/api/dashboard/:id` requests in 30.68 ms (`p50 = 0.498 ms`, `p95 = 0.989 ms`)**, and runs a full authenticated multi-DB BI server in **7.34 MB peak RSS** (**>270× smaller memory footprint**).
 
 ---
 
@@ -33,12 +33,12 @@ Clone and work on https://github.com/louismarie/metabase-rs.
 | Metric | `metabase-rs` (Rust) | Upstream Metabase (Clojure/JVM) | Improvement |
 |---|---:|---:|---:|
 | **CLI cold startup** | `2 ms` | ~15–30 s | **>7,500× faster** |
-| **HTTP BI server startup (existing catalog)** | `2.93 ms` | 30,000–60,000 ms | **>10,000× faster** |
-| **Live HTTP `/api/dataset` (cache MISS)** | `1.12 ms` | ~15–80 ms | **>13× faster** |
-| **Live HTTP `/api/dataset` (cache HIT, 100× TCP avg)** | **`0.171 ms`** | ~5–20 ms | **>29× faster** |
-| **200 concurrent `/api/dataset` + `/api/dashboard/:id` requests** | **`29.15 ms` (`p50 = 0.463 ms`, `p95 = 0.953 ms`)** | ~500–2,000 ms | **>17× faster** |
-| **Live HTTP BI server Peak RSS (`VmHWM`)** | **`7.05 MB`** | 2,000–4,000 MB | **>280× less RAM** |
-| **100× full parity corpus (4,600 case runs incl. SQLite + PBKDF2 + RBAC + Sandboxing + Alerts + XLSX)** | `20.21 s` (`202.1 ms/iter`) | — | Peak RSS `6.84 MB` |
+| **HTTP BI server startup (existing catalog)** | `3.44 ms` | 30,000–60,000 ms | **>8,700× faster** |
+| **Live HTTP `/api/dataset` (cache MISS)** | `1.11 ms` | ~15–80 ms | **>13× faster** |
+| **Live HTTP `/api/dataset` (cache HIT, 100× TCP avg)** | **`0.179 ms`** | ~5–20 ms | **>27× faster** |
+| **200 concurrent `/api/dataset` + `/api/dashboard/:id` requests** | **`30.68 ms` (`p50 = 0.498 ms`, `p95 = 0.989 ms`)** | ~500–2,000 ms | **>16× faster** |
+| **Live HTTP BI server Peak RSS (`VmHWM`)** | **`7.34 MB`** | 2,000–4,000 MB | **>270× less RAM** |
+| **100× full parity corpus (6,200 case runs incl. SQLite + PBKDF2 + RBAC + Transitive Sandboxing + Alerts + XLSX)** | `32.37 s` (`323.7 ms/iter`) | — | Peak RSS `7.32 MB` |
 
 ---
 
@@ -46,25 +46,25 @@ Clone and work on https://github.com/louismarie/metabase-rs.
 
 Every feature in this repository is gated by a **differential parity harness** (`crates/metabase_rs-parity`), a **LIVE PostgreSQL 16 Docker oracle** (`--live-oracle`), **property-based stability tests** (`proptest`), and a **live HTTP server integration suite** (`crates/metabase_rs-cli/tests/server_integration.rs`):
 
-- **Offline Parity Corpus (CI):** **46/46 (100.0%)** across multi-dialect MBQL compilation (PostgreSQL / SQLite / MySQL), CTE multi-stage pipelines, window functions, relative date filters, expressions (`case`, `coalesce`, `concat`, `substring`, `datetime-diff`), drill-through, native SQL templates, SQLi defense, PostgreSQL type & binary wire codecs, schema introspection & semantic types, salted PBKDF2 sessions, table-level RBAC, row/field-level sandboxing, Alerts/Pulses, Saved Models (`card__<id>`), audit logs, Cards & Dashboards with parameter mappings, LRU TTL cache, and CSV/JSON/XLSX exports.
-- **Live PostgreSQL 16 Docker Oracle (`--live-oracle`):** **62/62 (100.0%)** (all 46 offline fixtures + **16 live PostgreSQL 16 cases** spinning up an ephemeral `postgres:16-alpine` Docker container, introspecting `information_schema` + `pg_catalog`, executing MBQL joins/CTEs/`DATE_TRUNC`/`INTERVAL`/`ILIKE`/`SUM() OVER()`/UUID/Boolean/Numeric/Native SQL/SQLi/RBAC/row+field sandboxing/CSV+JSON+XLSX exports/Saved Models/Alerts, and tearing down the container automatically via RAII `Drop`).
+- **Offline Parity Corpus (CI):** **62/62 (100.0%)** across multi-dialect MBQL compilation (PostgreSQL / SQLite / MySQL), CTE multi-stage pipelines, window functions (`cum-sum`, `cum-count`, `offset` `LAG`/`LEAD`), relative date filters, advanced expressions (`case`, `coalesce`, `concat`, `substring`, `regex-match-first`, `datetime-add`, `datediff`/`datetime-diff`, `lower`, `upper`), interactive drill-through (`zoom-time-bucket`, `cell-filter`, `view-underlying`), native SQL templates & Field Filters (`type: "dimension"`), SQLi torture defense, PostgreSQL type & binary wire codecs, schema introspection & semantic types, salted PBKDF2 + SHA-256 constant-time sessions, table-level & private-collection RBAC, multi-level nested `card__<id>` SQL CTE models with transitive row/field sandboxing, cross-tenant cache isolation & explicit invalidation, Alerts/Pulses, audit logs, Cards & Dashboards with parameter mappings, JSON nesting DoS limits, and formula-safe CSV/JSON/XLSX exports.
+- **Live PostgreSQL 16 Docker Oracle (`--live-oracle`):** **88/88 (100.0%)** (all 62 offline fixtures + **26 live PostgreSQL 16 cases** spinning up an ephemeral `127.0.0.1` `postgres:16-alpine` Docker container, introspecting `information_schema` + `pg_catalog`, executing MBQL joins/CTEs/`DATE_TRUNC`/`INTERVAL`/`ILIKE`/`regex-match-first`/`datetime-add`/`datediff`/`LAG`/`LEAD`/`SUM() OVER()`/UUID/Boolean/Numeric/Native SQL + Field Filters/nested `card__<id>` CTE models with transitive row+field sandboxing/cross-tenant cache isolation/interactive drill-through/formula-safe CSV+XLSX exports/SQLi torture rejection/private collections/Alerts, and tearing down the container automatically via RAII `Drop`).
 - **Commands:**
-  - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, 61 unit + `proptest` + live HTTP integration tests, 46-case offline parity harness, release build).
-  - `cargo run -p metabase_rs-parity -- verify --strict --live-oracle` — full 62-case parity suite including live PostgreSQL 16 Docker oracle.
+  - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, 72 unit + `proptest` + live HTTP integration tests, 62-case offline parity harness, release build).
+  - `cargo run -p metabase_rs-parity -- verify --strict --live-oracle` — full 88-case parity suite including 26 live PostgreSQL 16 Docker oracle tests.
   - `./scripts/bench.sh` — reproducible startup latency, cache hit, 200-request concurrent load (`p50 < 1 ms`), and Peak RSS (`< 30 MB`) benchmark.
 
 ### Parity Matrix Targets
 
-- [x] **Real PostgreSQL 16 Driver (`postgres_driver.rs`) + Unified `QueryDriver` Trait:** Pure-Rust `postgres::Client` (zero `unsafe`), live `information_schema` + `pg_catalog` introspection (`type/Integer`, `type/Text`, `type/DateTime`, `type/Date`, `type/Decimal`, `type/Float`, `type/Boolean`, `type/UUID`, `type/JSON`, PK/FK detection), binary `NUMERIC`/`DATE`/`TIMESTAMP`/`UUID` wire codecs, parameterized `$1..$N` MBQL + Native SQL execution, and direct CSV/JSON/XLSX exports from live PostgreSQL 16
-- [x] **Multi-Dialect MBQL Compiler (PostgreSQL / SQLite / MySQL):** `source-table`, nested `source-query`, multi-stage `stages` -> SQL CTEs (`WITH "stage_0" AS (...)`), `fields`, `joins` (`left`/`inner`/`right`/`full`), all `filter` operators (`=`, `!=`, `<`, `<=`, `>`, `>=`, `between`, `is-null`, `not-null`, `is-empty`, `not-empty`, `contains`, `does-not-contain`, `starts-with`, `ends-with`, `time-interval`, `and`, `or`, `not`), `aggregation` (`count`, `sum`, `avg`, `min`, `max`, `distinct`, `cum-sum`, `cum-count` window functions, `aggregation-options`), temporal `breakout` (`second`..`year`), expressions (`+ - * /`, `case`, `coalesce`, `concat`, `substring`, `datetime-diff`, `lower`, `upper`, `trim`, `round`, `abs`, `floor`, `ceil`), drill-through, `order-by`, `limit`, `offset`
-- [x] **Native SQL Template Engine:** `{{var}}`, single & multi-variable optional clauses `[[AND a = {{a}} AND b = {{b}}]]`, typed coercion (`number`/`text`/`date`), zero raw interpolation
+- [x] **Real PostgreSQL 16 Driver (`postgres_driver.rs`) + Unified `QueryDriver` Trait:** Pure-Rust `postgres::Client` (zero `unsafe`), live `information_schema` + `pg_catalog` introspection (`type/Integer`, `type/Text`, `type/DateTime`, `type/Date`, `type/Decimal`, `type/Float`, `type/Boolean`, `type/UUID`, `type/JSON`, PK/FK detection), binary `NUMERIC`/`DATE`/`TIMESTAMP`/`UUID` wire codecs, parameterized `$1..$N` MBQL + Native SQL execution, and direct formula-safe CSV/JSON/XLSX exports from live PostgreSQL 16
+- [x] **Multi-Dialect MBQL Compiler (PostgreSQL / SQLite / MySQL):** `source-table`, nested `source-query`, nested Saved Models (`card__<id>` -> SQL CTEs `WITH "card__1" AS (...)`), multi-stage `stages` -> SQL CTEs (`WITH "stage_0" AS (...)`), `fields`, `joins` (`left`/`inner`/`right`/`full`), all `filter` operators (`=`, `!=`, `<`, `<=`, `>`, `>=`, `between`, `is-null`, `not-null`, `is-empty`, `not-empty`, `contains`, `does-not-contain`, `starts-with`, `ends-with`, `time-interval`, `and`, `or`, `not`), `aggregation` (`count`, `sum`, `avg`, `min`, `max`, `distinct`, `cum-sum`, `cum-count`, `offset` `LAG`/`LEAD` window functions, `aggregation-options`), temporal `breakout` (`second`..`year`), expressions (`+ - * /`, `case`, `coalesce`, `concat`, `substring`, `regex-match-first`, `datetime-add`, `datetime-subtract`, `datediff`/`datetime-diff`, `lower`, `upper`, `trim`, `round`, `abs`, `floor`, `ceil`), interactive drill-through (`cell-filter`, `zoom-time-bucket`, `view-underlying`), `order-by`, `limit`, `offset`
+- [x] **Native SQL Template Engine & Field Filters:** `{{var}}`, Field Filters (`type: "dimension"` with scalar, `IN`, `between`, `contains`/`ILIKE`, unbound `1 = 1`), single & multi-variable optional clauses `[[AND a = {{a}} AND b = {{b}}]]`, typed coercion (`number`/`text`/`date`), zero raw interpolation
 - [x] **Metadata Catalog & Schema Introspection (`catalog.rs`):** Multi-DB SQLite + PostgreSQL registration & schema sync, automatic table/column/PK/FK introspection with inferred semantic types (`type/PK`, `type/FK`, `type/Currency`, `type/CreationTimestamp`, `type/Category`, `type/Email`, `type/Name`, `type/Quantity`, `type/URL`), numeric table/field MBQL ID resolution
-- [x] **Auth, Sessions, Table-Level RBAC & Row/Field Sandboxing:** Salted PBKDF2-HMAC-SHA256 password hashing (pure Rust, zero `unsafe`), `X-Metabase-Session` bearer/cookie auth, permission groups, table-level `read`/`write`/`deny` enforcement, automatic tenant row-level predicate injection (`WHERE "tenant_id" = $N` on BOTH MBQL and wrapped Native SQL), field-level column visibility whitelists, tenant-isolated cache keys, DDL & stacked multi-statement blocking
-- [x] **Alerts / Pulses, Saved Models & Audit Log:** Saved Card threshold evaluator (`rows > 0` and `goal_value` comparisons) with recording & live HTTP webhook notification sinks, Saved Models (`is_model: true`) expandable via `"source-table": "card__<id>"`, and persistent `audit_log` tracking logins, queries, RBAC denials, DB registrations, and alert triggers
-- [x] **Collections, Saved Cards & Dashboards:** Full SQLite CRUD, dashboard grid layout (`row`, `col`, `size_x`, `size_y`), dashboard-level parameter mappings applied to MBQL & native cards
-- [x] **Metabase-Compatible Multi-DB REST API + Embedded Zero-CDN BI UI + Pooled Concurrency + LRU TTL Cache**
-- [x] **Streaming Exports:** RFC 4180 CSV (`/api/dataset/csv`), row-object JSON (`/api/dataset/json`), and deterministic OpenXML `.xlsx` ZIP (`/api/dataset/xlsx`)
-- [x] **Startup < 20 ms (`2.93 ms`), Cached Concurrent `p50 < 1 ms` (`0.463 ms`), & Peak RSS < 30 MB (`7.05 MB`)** verified in CI & benchmark gates
+- [x] **Adversarial Security, Auth, Sessions, RBAC & Transitive Sandboxing:** Salted PBKDF2-HMAC-SHA256 password hashing with timing-equalized unknown-user defense, SHA-256 hashed constant-time `X-Metabase-Session` bearer/cookie auth with expiry & bulk revocation, permission groups, private/personal collections & collection RBAC, table-level `read`/`write`/`deny` enforcement, transitive row-level & field-level sandboxing across nested MBQL & Native SQL CTE models, SHA-256 tenant-isolated cache keys with explicit DB invalidation, DDL/DML (`COPY`, `DO`, `SET`, stacked multi-statement) blocking, NUL-byte identifier rejection, and strict HTTP body/header/JSON nesting depth limits
+- [x] **Alerts / Pulses, Saved Models & Audit Log:** Saved Card threshold evaluator (`rows > 0` and `goal_value` comparisons) with recording & live HTTP webhook notification sinks, Saved Models (`is_model: true`) compiled via SQL CTEs (`source-table: "card__<id>"`) with cycle detection & transitive sandboxing, and persistent `audit_log` tracking logins, queries, RBAC denials, DB registrations, and alert triggers
+- [x] **Collections, Saved Cards & Dashboards:** Full SQLite CRUD with private/personal collection isolation, dashboard grid layout (`row`, `col`, `size_x`, `size_y`), dashboard-level parameter mappings applied to MBQL & native cards
+- [x] **Metabase-Compatible Multi-DB REST API + Embedded Zero-CDN BI UI + Pooled Concurrency + Tenant-Isolated LRU TTL Cache**
+- [x] **Formula-Safe Streaming Exports:** RFC 4180 CSV (`/api/dataset/csv`), row-object JSON (`/api/dataset/json`), and deterministic OpenXML `.xlsx` ZIP (`/api/dataset/xlsx`) with OWASP formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`) enabled by default
+- [x] **Startup < 20 ms (`3.44 ms`), Cached Concurrent `p50 < 1 ms` (`0.498 ms`), & Peak RSS < 30 MB (`7.34 MB`)** verified in CI & benchmark gates
 - [ ] Live MySQL / DuckDB / ClickHouse network execution drivers
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
@@ -98,8 +98,9 @@ metabase-rs serve --db local.sqlite --pg-url postgres://metabase:metabase@127.0.
 | `POST /api/card`, `GET /api/card/:id`, `POST /api/card/:id/query` | Saved Question & Model (`is_model`) CRUD + cached execution |
 | `GET /api/model` | List Saved Models reusable via `source-table: "card__<id>"` |
 | `POST /api/dashboard`, `GET /api/dashboard/:id`, `POST /api/dashboard/:id/cards` | Dashboard & dashcard layout grid + parameter mapping CRUD |
-| `POST /api/dataset`, `/json`, `/csv`, `/xlsx` | Multi-DB MBQL & Native SQL execution (RBAC + sandboxing + LRU cache + streaming exports) |
-| `POST /api/permissions/group`, `PUT /api/permissions/table`, `PUT /api/permissions/sandbox` | Admin RBAC groups, table permissions, and row/field-level sandbox policies |
+| `POST /api/dataset`, `/drill-through`, `/json`, `/csv`, `/xlsx` | Multi-DB MBQL & Native SQL execution, interactive drill-through, tenant-isolated cache & formula-safe streaming exports |
+| `POST /api/permissions/group`, `PUT /api/permissions/table`, `/collection`, `/sandbox` | Admin RBAC groups, table/collection permissions, and row/field-level sandbox policies |
+| `GET /api/cache/stats`, `POST /api/cache/invalidate` | Query cache metrics & explicit admin cache invalidation (global or per-database) |
 | `GET/POST /api/alert`, `DELETE /api/alert/:id`, `POST /api/alert/:id/evaluate`, `GET /api/alert/deliveries` | Alert/Pulse threshold rules, evaluation & HTTP webhook / recording delivery |
 | `GET /api/audit` | Admin persistent audit trail (logins, queries, RBAC denials, DB changes, alerts) |
 
@@ -127,9 +128,9 @@ metabase-rs/
 ├── crates/
 │   ├── metabase_rs-core/     # Pure Rust MBQL/native compiler, PostgreSQL + SQLite drivers, catalog/RBAC, sandboxing, alerts/pulses, PBKDF2, LRU cache, CSV/JSON/XLSX exporters
 │   ├── metabase_rs-cli/      # Multi-DB BI server, worker pool, embedded zero-CDN UI, CLI, and live HTTP integration tests
-│   └── metabase_rs-parity/   # Differential parity harness (46 offline fixtures + 16-case live PostgreSQL 16 Docker oracle), PARITY.md generator, benchmarks
+│   └── metabase_rs-parity/   # Differential parity harness (62 offline fixtures + 26-case live PostgreSQL 16 Docker oracle), PARITY.md generator, benchmarks
 ├── parity/
-│   ├── manifest.json         # Fixture registry & categories (46 offline cases)
+│   ├── manifest.json         # Fixture registry & categories (62 offline cases)
 │   ├── parity-report.json    # Machine-readable parity report
 │   └── fixtures/             # Multi-dialect MBQL, CTEs, SQLi checks, PG codecs, sandboxing, alerts, models & golden outputs
 ├── scripts/

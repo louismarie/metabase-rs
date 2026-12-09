@@ -1,0 +1,6 @@
+{
+  "kind": "native_model_cte_sandbox",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL, cost REAL NOT NULL); INSERT INTO orders VALUES (1, 'acme', 'paid', 400.0, 120.0), (2, 'acme', 'paid', 150.0, 50.0), (3, 'globex', 'paid', 800.0, 240.0), (4, 'globex', 'refunded', 100.0, 30.0);",
+  "expected_acme_rows": [[550.0]],
+  "expected_globex_rows": [[800.0]]
+}

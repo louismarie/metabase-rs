@@ -1,0 +1,13 @@
+{
+  "kind": "interactive_drill_through",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT NOT NULL, status TEXT NOT NULL, revenue REAL NOT NULL, order_date TEXT NOT NULL); INSERT INTO orders VALUES (1, 'FR', 'paid', 200.0, '2025-01-15'), (2, 'FR', 'paid', 300.0, '2025-02-10'), (3, 'US', 'paid', 150.0, '2025-02-20'), (4, 'US', 'refunded', 80.0, '2025-02-25');",
+  "expected_zoom_rows": [
+    ["2025-02-10", 300.0],
+    ["2025-02-20", 150.0]
+  ],
+  "expected_cell_rows": [
+    ["2025-01-01", 200.0],
+    ["2025-02-01", 300.0]
+  ],
+  "expected_underlying_ids": [2]
+}

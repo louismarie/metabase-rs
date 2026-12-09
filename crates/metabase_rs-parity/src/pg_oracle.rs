@@ -1,9 +1,10 @@
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, dataset_to_csv, dataset_to_json, dataset_to_xlsx,
-    evaluate_alert, AddDashcardInput, AlertChannelType, AlertConditionType, Catalog,
-    CreateAlertInput, CreateCardInput, CreateDashboardInput, Dialect, FieldMetadata,
-    GoalComparison, ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryError,
-    RecordingSink, TableMetadata, TableSandboxPolicy,
+    apply_parameters_to_dataset_query, build_drill_through_query, compile_mbql, dataset_to_csv,
+    dataset_to_json, dataset_to_xlsx, evaluate_alert, AddDashcardInput, AlertChannelType,
+    AlertConditionType, Catalog, CreateAlertInput, CreateCardInput, CreateDashboardInput, Dialect,
+    DrillThroughAction, FieldMetadata, GoalComparison, NativeParamType, ParameterMapping,
+    PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError, RecordingSink,
+    TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -45,6 +46,8 @@ impl DockerPostgresGuard {
                 "run",
                 "-d",
                 "--rm",
+                "--label",
+                "metabase-rs-oracle=true",
                 "-p",
                 "127.0.0.1:0:5432",
                 "-e",
@@ -1136,6 +1139,694 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                 "Resolved table_id={} & field_ids=({},{}) -> paid=1900.0, refunded=100.0",
                 orders_tbl.id, status_fld.id, rev_fld.id
             ))
+        },
+    ));
+
+    // PG-17: Advanced MBQL expressions (regex-match-first, datetime-add, datediff, lower, upper) on live PG16
+    results.push(run_oracle_case(
+        "pg_17_mbql_regex_match_first_datetime_add_datediff",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 regex-match-first (SUBSTRING FROM $1), datetime-add, datediff, lower/upper",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "expressions": {
+                        "email_domain": ["regex-match-first", ["field", "email"], "@([^.]+)"],
+                        "upper_country": ["upper", ["lower", ["field", "country"]]],
+                        "renewal_ts": ["datetime-add", ["field", "created_at"], 30, "day"],
+                        "age_days": ["datediff", ["field", "created_at"], "2025-02-01", "day"]
+                    },
+                    "fields": [
+                        ["field", "id"],
+                        ["expression", "email_domain"],
+                        ["expression", "upper_country"],
+                        ["expression", "renewal_ts"],
+                        ["expression", "age_days"]
+                    ],
+                    "filter": ["=", ["field", "id"], 1]
+                }
+            });
+            let resp = driver
+                .execute_dataset_request(&req)
+                .map_err(|e| e.to_string())?;
+            let expected = vec![vec![
+                json!(1),
+                json!("acme"),
+                json!("FR"),
+                json!("2024-12-31T09:00:00Z"),
+                json!(62),
+            ]];
+            if resp.data.rows != expected {
+                return Err(format!(
+                    "regex/datetime-add/datediff mismatch: expected {expected:?}, got {:?}",
+                    resp.data.rows
+                ));
+            }
+            Ok("regex-match-first='acme', datetime-add='2024-12-31T09:00:00Z', datediff=62 exact on PG16".into())
+        },
+    ));
+
+    // PG-18: Window functions (offset LAG/LEAD + cum-sum + cum-count) on live PG16
+    results.push(run_oracle_case(
+        "pg_18_mbql_window_offset_lag_lead_and_cumulative",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 offset (LAG/LEAD) + cum-sum + cum-count window functions over monthly buckets",
+        || {
+            let req = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "breakout": [["field", "created_at", {"temporal-unit": "month"}]],
+                    "aggregation": [
+                        ["sum", ["field", "revenue"]],
+                        ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], -1], {"display-name": "prev_rev"}],
+                        ["aggregation-options", ["offset", ["sum", ["field", "revenue"]], 1], {"display-name": "next_rev"}],
+                        ["cum-sum", ["field", "revenue"]]
+                    ],
+                    "order-by": [["asc", ["field", "created_at", {"temporal-unit": "month"}]]]
+                }
+            });
+            let resp = driver
+                .execute_dataset_request(&req)
+                .map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("2025-01-01T00:00:00Z"), json!(400.0), Value::Null, json!(550.0), json!(400.0)],
+                vec![json!("2025-02-01T00:00:00Z"), json!(550.0), json!(400.0), json!(950.0), json!(950.0)],
+                vec![json!("2025-03-01T00:00:00Z"), json!(950.0), json!(550.0), Value::Null, json!(1900.0)],
+            ];
+            if resp.data.rows != expected {
+                return Err(format!(
+                    "offset/cum-sum PG16 mismatch: expected {expected:?}, got {:?}",
+                    resp.data.rows
+                ));
+            }
+            Ok("LAG (NULL,400,550), LEAD (550,950,NULL) & cum-sum (400,950,1900) exact on PG16".into())
+        },
+    ));
+
+    // PG-19: Multi-level Nested `card__<id>` CTE Models WITH Transitive Row + Field Sandboxing on live PG16
+    results.push(run_oracle_case(
+        "pg_19_nested_cte_models_transitive_row_and_field_sandbox",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 2-level nested card__<id> SQL CTE models enforcing transitive row & field sandboxes",
+        || {
+            let sb_grp = catalog
+                .create_group("PG19 Transitive Tenants")
+                .map_err(|e| e.to_string())?;
+            let acme_u = catalog
+                .create_user("acme19@pgoracle.local", "Acme", "19", "pw123", false)
+                .map_err(|e| e.to_string())?;
+            let globex_u = catalog
+                .create_user("globex19@pgoracle.local", "Globex", "19", "pw123", false)
+                .map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(acme_u.id, sb_grp.id).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(globex_u.id, sb_grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(acme_u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(globex_u.id, "tenant_id", "globex").map_err(|e| e.to_string())?;
+            let acme_u = catalog.get_user(acme_u.id).map_err(|e| e.to_string())?;
+            let globex_u = catalog.get_user(globex_u.id).map_err(|e| e.to_string())?;
+
+            catalog
+                .set_table_permission(sb_grp.id, pg_db.id, "orders", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            catalog
+                .set_table_sandbox(&TableSandboxPolicy {
+                    group_id: sb_grp.id,
+                    database_id: pg_db.id,
+                    table_name: "orders".into(),
+                    column_name: "tenant_id".into(),
+                    attribute_key: "tenant_id".into(),
+                    allowed_fields: Some(vec![
+                        "id".into(),
+                        "tenant_id".into(),
+                        "status".into(),
+                        "revenue".into(),
+                    ]),
+                })
+                .map_err(|e| e.to_string())?;
+
+            // Level-1 model: paid orders
+            let m1 = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG19 L1 Paid".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "filter": ["=", ["field", "status"], "paid"]}
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            // Level-2 nested model on Level-1: high-value orders (>= 300)
+            let m2 = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG19 L2 High Value".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": format!("card__{}", m1.id),
+                                "fields": [["field", "id"], ["field", "revenue"]],
+                                "filter": [">=", ["field", "revenue"], 300.0]
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let outer = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", m2.id),
+                    "aggregation": [["count"], ["sum", ["field", "revenue"]]]
+                }
+            });
+
+            let p_acme = catalog
+                .authorize_and_prepare_query(Some(&acme_u), pg_db.id, &outer, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let p_globex = catalog
+                .authorize_and_prepare_query(Some(&globex_u), pg_db.id, &outer, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let p_admin = catalog
+                .authorize_and_prepare_query(Some(&admin), pg_db.id, &outer, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+
+            if !p_acme.compiled.sql.starts_with("WITH ")
+                || !p_acme.compiled.sql.contains(&format!(r#""card__{}" AS ("#, m1.id))
+                || !p_acme.compiled.sql.contains(&format!(r#""card__{}" AS ("#, m2.id))
+            {
+                return Err(format!("expected multi-CTE WITH SQL, got: {}", p_acme.compiled.sql));
+            }
+
+            let r_acme = driver.execute_compiled(&p_acme.compiled).map_err(|e| e.to_string())?;
+            let r_globex = driver.execute_compiled(&p_globex.compiled).map_err(|e| e.to_string())?;
+            let r_admin = driver.execute_compiled(&p_admin.compiled).map_err(|e| e.to_string())?;
+
+            // Acme paid >= 300: 101(400) + 103(300) = 2 rows, 700.0
+            // Globex paid >= 300: 105(800) = 1 row, 800.0
+            // Admin: 3 rows, 1500.0
+            if r_acme.data.rows != vec![vec![json!(2), json!(700.0)]]
+                || r_globex.data.rows != vec![vec![json!(1), json!(800.0)]]
+                || r_admin.data.rows != vec![vec![json!(3), json!(1500.0)]]
+            {
+                return Err(format!(
+                    "transitive CTE rows mismatch: acme={:?}, globex={:?}, admin={:?}",
+                    r_acme.data.rows, r_globex.data.rows, r_admin.data.rows
+                ));
+            }
+
+            // Attempt to bypass field sandbox via an admin-created model exposing `cost` MUST fail!
+            let bad_model = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG19 Admin Cost Model".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "fields": [["field", "id"], ["field", "cost"]]}
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let bypass = catalog.authorize_and_prepare_query(
+                Some(&acme_u),
+                pg_db.id,
+                &json!({"database": pg_db.id, "type": "query", "query": {"source-table": format!("card__{}", bad_model.id)}}),
+                Dialect::Postgres,
+            );
+            if !matches!(bypass, Err(QueryError::Forbidden(_))) {
+                return Err("sandbox bypass via admin model exposing 'cost' was NOT blocked!".into());
+            }
+
+            Ok("2-level CTE models enforced transitive row (acme=700, globex=800, admin=1500) + blocked cost bypass on PG16".into())
+        },
+    ));
+
+    // PG-20: Native SQL Saved Model CTE with Transitive Row + Field Sandboxing on live PG16
+    results.push(run_oracle_case(
+        "pg_20_native_sql_model_cte_transitive_sandbox",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Native SQL Saved Model compiled as CTE inheriting transitive row+field sandbox",
+        || {
+            let grp = catalog.create_group("PG20 Native Model Group").map_err(|e| e.to_string())?;
+            let u = catalog
+                .create_user("acme20@pgoracle.local", "Acme", "20", "pw123", false)
+                .map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            let u = catalog.get_user(u.id).map_err(|e| e.to_string())?;
+            catalog
+                .set_table_permission(grp.id, pg_db.id, "orders", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            catalog
+                .set_table_sandbox(&TableSandboxPolicy {
+                    group_id: grp.id,
+                    database_id: pg_db.id,
+                    table_name: "orders".into(),
+                    column_name: "tenant_id".into(),
+                    attribute_key: "tenant_id".into(),
+                    allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into()]),
+                })
+                .map_err(|e| e.to_string())?;
+
+            let nat_model = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG20 Native Paid Orders".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "native",
+                            "native": {
+                                "query": "SELECT * FROM orders WHERE status = {{st}}",
+                                "params": {"st": "paid"}
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let prep = catalog
+                .authorize_and_prepare_query(
+                    Some(&u),
+                    pg_db.id,
+                    &json!({
+                        "database": pg_db.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": format!("card__{}", nat_model.id),
+                            "aggregation": [["count"], ["sum", ["field", "revenue"]]]
+                        }
+                    }),
+                    Dialect::Postgres,
+                )
+                .map_err(|e| e.to_string())?;
+            let resp = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if resp.data.rows != vec![vec![json!(3), json!(950.0)]] {
+                return Err(format!("native model CTE rows mismatch: {:?}", resp.data.rows));
+            }
+            Ok("Native SQL model CTE (WITH card__id) isolated Acme paid orders (3 rows, 950.0) on PG16".into())
+        },
+    ));
+
+    // PG-21: Cross-Tenant Query Result Cache Isolation & Explicit Invalidation on live PG16
+    results.push(run_oracle_case(
+        "pg_21_cross_tenant_cache_isolation_and_invalidation",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 cross-tenant cache isolation (Group A vs Group B) + explicit DB invalidation",
+        || {
+            let ga = catalog.create_group("PG21 Group A").map_err(|e| e.to_string())?;
+            let gb = catalog.create_group("PG21 Group B").map_err(|e| e.to_string())?;
+            let ua = catalog.create_user("a21@pgoracle.local", "A", "21", "pw", false).map_err(|e| e.to_string())?;
+            let ub = catalog.create_user("b21@pgoracle.local", "B", "21", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ua.id, ga.id).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ub.id, gb.id).map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(ua.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            catalog.set_user_attribute(ub.id, "tenant_id", "globex").map_err(|e| e.to_string())?;
+            let ua = catalog.get_user(ua.id).map_err(|e| e.to_string())?;
+            let ub = catalog.get_user(ub.id).map_err(|e| e.to_string())?;
+
+            for gid in [ga.id, gb.id] {
+                catalog.set_table_permission(gid, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+                catalog.set_table_sandbox(&TableSandboxPolicy {
+                    group_id: gid,
+                    database_id: pg_db.id,
+                    table_name: "orders".into(),
+                    column_name: "tenant_id".into(),
+                    attribute_key: "tenant_id".into(),
+                    allowed_fields: None,
+                }).map_err(|e| e.to_string())?;
+            }
+
+            let q = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "query": {"source-table": "orders", "aggregation": [["count"], ["sum", ["field", "revenue"]]]}
+            });
+            let pa = catalog.authorize_and_prepare_query(Some(&ua), pg_db.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let pb = catalog.authorize_and_prepare_query(Some(&ub), pg_db.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            if pa.cache_key == pb.cache_key {
+                return Err("Group A and Group B cache keys collided!".into());
+            }
+
+            let mut cache = QueryCache::new(32, Duration::from_secs(60));
+            let ra = driver.execute_compiled(&pa.compiled).map_err(|e| e.to_string())?;
+            cache.put(pa.cache_key.clone(), ra.clone());
+            // Group B MUST NOT hit Group A's cached result!
+            if cache.get(&pb.cache_key).is_some() {
+                return Err("Group B hit Group A's cached PG16 query result!".into());
+            }
+            let rb = driver.execute_compiled(&pb.compiled).map_err(|e| e.to_string())?;
+            cache.put(pb.cache_key.clone(), rb.clone());
+            if ra.data.rows != vec![vec![json!(4), json!(1050.0)]]
+                || rb.data.rows != vec![vec![json!(2), json!(950.0)]]
+            {
+                return Err(format!("tenant rows mismatch: a={:?}, b={:?}", ra.data.rows, rb.data.rows));
+            }
+            // Group A gets HIT on second lookup
+            if cache.get(&pa.cache_key).is_none() {
+                return Err("expected cache HIT for Group A".into());
+            }
+            // Explicit invalidation clears both entries
+            let removed = cache.invalidate_database(pg_db.id);
+            if removed != 2 || cache.get(&pa.cache_key).is_some() {
+                return Err(format!("expected 2 invalidated entries, got {removed}"));
+            }
+            Ok("Group A (4/1050) & Group B (2/950) strictly cache-isolated + DB invalidation verified on PG16".into())
+        },
+    ));
+
+    // PG-22: CSV & XLSX Formula Injection Neutralization directly from live PG16
+    results.push(run_oracle_case(
+        "pg_22_csv_xlsx_formula_injection_defense_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 CSV & XLSX formula-injection neutralization (=, +, -, @, \\t) preserving negative numbers",
+        || {
+            let tpl = r#"
+                SELECT * FROM (VALUES
+                    (1, '=CMD|'' /C calc''!A0', -42.5),
+                    (2, '+1+1', 10.0),
+                    (3, '-2+3', 5.0),
+                    (4, '@SUM(A1:A9)', 1.0),
+                    (5, E'\t=HYPERLINK("http://evil")', 2.0),
+                    (6, 'Safe Label', 3.0)
+                ) AS t(id, payload, delta)
+                ORDER BY id ASC
+            "#;
+            let resp = driver
+                .execute_native(tpl, &BTreeMap::new(), &BTreeMap::new())
+                .map_err(|e| e.to_string())?;
+            let csv = dataset_to_csv(&resp).map_err(|e| e.to_string())?;
+            if !csv.contains("1,'=CMD|")
+                || !csv.contains(",-42.5\n")
+                || !csv.contains("2,'+1+1,")
+                || !csv.contains("3,'-2+3,")
+                || !csv.contains("4,'@SUM(A1:A9),")
+                || !csv.contains("5,\"'\t=HYPERLINK")
+                || !csv.contains("6,Safe Label,")
+            {
+                return Err(format!("CSV formula neutralization failed on PG16:\n{csv}"));
+            }
+            let xlsx = dataset_to_xlsx(&resp).map_err(|e| e.to_string())?;
+            let xlsx_txt = String::from_utf8_lossy(&xlsx);
+            if !xlsx.starts_with(b"PK\x03\x04")
+                || !xlsx_txt.contains("&apos;=CMD|")
+                || !xlsx_txt.contains("&apos;+1+1")
+                || !xlsx_txt.contains("&apos;-2+3")
+                || !xlsx_txt.contains("&apos;@SUM(A1:A9)")
+                || !xlsx_txt.contains("<v>-42.5</v>")
+            {
+                return Err("XLSX formula neutralization failed on PG16".into());
+            }
+            Ok("CSV & XLSX neutralized =/+/-/@/\\t payloads while preserving numeric -42.5 from PG16".into())
+        },
+    ));
+
+    // PG-23: Native SQL Field Filters (`type: "dimension"`) + Optional `[[...]]` Clauses on live PG16
+    results.push(run_oracle_case(
+        "pg_23_native_field_filters_and_optional_clauses_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Native SQL Field Filters (IN, between, ILIKE contains, unbound 1=1, optional [[...]])",
+        || {
+            let tpl = "SELECT id, status, revenue FROM orders WHERE {{status_ff}} [[AND {{date_ff}}]] [[AND {{note_ff}}]] ORDER BY id ASC";
+            let mut tags = BTreeMap::new();
+            tags.insert("status_ff".into(), TemplateTag {
+                name: "status_ff".into(),
+                param_type: Some(NativeParamType::Dimension),
+                required: None,
+                default: None,
+                dimension: Some(json!(["field", "status"])),
+                table: Some("orders".into()),
+            });
+            tags.insert("date_ff".into(), TemplateTag {
+                name: "date_ff".into(),
+                param_type: Some(NativeParamType::Dimension),
+                required: None,
+                default: None,
+                dimension: Some(json!(["field", "order_date"])),
+                table: None,
+            });
+            tags.insert("note_ff".into(), TemplateTag {
+                name: "note_ff".into(),
+                param_type: Some(NativeParamType::Dimension),
+                required: None,
+                default: None,
+                dimension: Some(json!(["field", "note"])),
+                table: None,
+            });
+
+            // 1. Unbound -> 1 = 1 returns all 6 rows
+            let r_all = driver
+                .execute_native(tpl, &BTreeMap::new(), &tags)
+                .map_err(|e| e.to_string())?;
+            if r_all.row_count != 6 {
+                return Err(format!("expected 6 rows for unbound Field Filter, got {}", r_all.row_count));
+            }
+
+            // 2. Bound IN + BETWEEN + ILIKE contains
+            let mut vars = BTreeMap::new();
+            vars.insert("status_ff".into(), json!(["paid", "refunded"]));
+            vars.insert("date_ff".into(), json!({"operator": "between", "values": ["2025-02-01", "2025-02-28"]}));
+            vars.insert("note_ff".into(), json!({"operator": "contains", "value": "vip", "case-sensitive": false}));
+            let r_bound = driver
+                .execute_native(tpl, &vars, &tags)
+                .map_err(|e| e.to_string())?;
+            if r_bound.data.rows != vec![vec![json!(103), json!("paid"), json!(300.0)]] {
+                return Err(format!("Field Filter bound rows mismatch: {:?}", r_bound.data.rows));
+            }
+            Ok("Field Filters (unbound=6 rows, IN+BETWEEN+ILIKE=1 exact row #103) verified on PG16".into())
+        },
+    ));
+
+    // PG-24: Interactive Drill-Through (ZoomTimeBucket + CellFilter + ViewUnderlying) on live PG16
+    results.push(run_oracle_case(
+        "pg_24_interactive_drill_through_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 Interactive Drill-Through: ZoomTimeBucket (month->day), CellFilter & ViewUnderlying",
+        || {
+            let base = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                    "aggregation": [["sum", ["field", "revenue"]]],
+                    "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+                }
+            });
+
+            let zoomed = build_drill_through_query(
+                &base,
+                &DrillThroughAction::ZoomTimeBucket {
+                    field: "order_date".into(),
+                    bucket_start: "2025-02-01".into(),
+                    from_unit: TemporalUnit::Month,
+                    to_unit: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let r_zoom = driver.execute_dataset_request(&zoomed).map_err(|e| e.to_string())?;
+            let exp_zoom = vec![
+                vec![json!("2025-02-10T00:00:00Z"), json!(250.0)],
+                vec![json!("2025-02-20T00:00:00Z"), json!(300.0)],
+            ];
+            if r_zoom.data.rows != exp_zoom {
+                return Err(format!("PG16 ZoomTimeBucket mismatch: expected {exp_zoom:?}, got {:?}", r_zoom.data.rows));
+            }
+
+            let cell = build_drill_through_query(
+                &base,
+                &DrillThroughAction::CellFilter {
+                    field: "tenant_id".into(),
+                    value: json!("globex"),
+                    operator: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let r_cell = driver.execute_dataset_request(&cell).map_err(|e| e.to_string())?;
+            if r_cell.data.rows != vec![vec![json!("2025-03-01T00:00:00Z"), json!(950.0)]] {
+                return Err(format!("PG16 CellFilter mismatch: {:?}", r_cell.data.rows));
+            }
+
+            let under = build_drill_through_query(
+                &zoomed,
+                &DrillThroughAction::ViewUnderlying {
+                    filters: vec![json!(["=", ["field", "customer_id"], 2])],
+                    limit: Some(10),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let r_under = driver.execute_dataset_request(&under).map_err(|e| e.to_string())?;
+            if r_under.row_count != 1 || r_under.data.rows[0][0] != json!(103) {
+                return Err(format!("PG16 ViewUnderlying mismatch: {:?}", r_under.data.rows));
+            }
+            Ok("ZoomTimeBucket (2 Feb days), CellFilter (globex=950) & ViewUnderlying (order #103) verified on PG16".into())
+        },
+    ));
+
+    // PG-25: Adversarial SQLi Torture Rejection (MBQL identifiers, Field Filters, COPY/DO/SET DDL) on live PG16
+    results.push(run_oracle_case(
+        "pg_25_sqli_torture_rejection_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 SQLi torture: Field Filter SQLi, NUL-byte idents, COPY/DO/SET DDL & table integrity",
+        || {
+            // 1. NUL-byte identifier rejected
+            if !matches!(
+                compile_mbql(&json!({"query": {"source-table": "orders\0; DROP TABLE orders"}}), Dialect::Postgres),
+                Err(QueryError::InvalidMbql(_))
+            ) {
+                return Err("NUL-byte identifier not rejected".into());
+            }
+            // 2. Field Filter SQLi safely parameterized on live PG16
+            let mut tags = BTreeMap::new();
+            tags.insert("f".into(), TemplateTag {
+                name: "f".into(),
+                param_type: Some(NativeParamType::Dimension),
+                required: None,
+                default: None,
+                dimension: Some(json!(["field", "status"])),
+                table: None,
+            });
+            let mut vars = BTreeMap::new();
+            vars.insert("f".into(), json!("paid' OR '1'='1'; DROP TABLE orders; --"));
+            let r_sqli = driver
+                .execute_native("SELECT id FROM orders WHERE {{f}}", &vars, &tags)
+                .map_err(|e| e.to_string())?;
+            if r_sqli.row_count != 0 {
+                return Err(format!("Field Filter SQLi leaked {} rows!", r_sqli.row_count));
+            }
+
+            // 3. Non-admin COPY TO PROGRAM / DO $$ ... $$ / SET ROLE blocked BEFORE hitting PG16
+            let grp = catalog.create_group("PG25 Native User").map_err(|e| e.to_string())?;
+            let u = catalog.create_user("u25@pgoracle.local", "U", "25", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            let u = catalog.get_user(u.id).map_err(|e| e.to_string())?;
+            catalog.set_table_permission(grp.id, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_native_permission(grp.id, pg_db.id, PermissionLevel::Read).map_err(|e| e.to_string())?;
+
+            for dangerous in [
+                "COPY orders TO PROGRAM 'id'",
+                "DO $$ BEGIN DROP TABLE orders; END $$",
+                "SET ROLE postgres",
+            ] {
+                let res = catalog.authorize_and_prepare_query(
+                    Some(&u),
+                    pg_db.id,
+                    &json!({"type": "native", "native": {"query": dangerous}}),
+                    Dialect::Postgres,
+                );
+                if !matches!(res, Err(QueryError::Forbidden(_))) {
+                    return Err(format!("dangerous SQL was not blocked: {dangerous}"));
+                }
+            }
+
+            // 4. Verify orders table is 100% intact (6 rows)
+            let intact = driver
+                .execute_mbql(&json!({"query": {"source-table": "orders", "aggregation": [["count"]]}}))
+                .map_err(|e| e.to_string())?;
+            if intact.data.rows != vec![vec![json!(6)]] {
+                return Err("orders table integrity compromised!".into());
+            }
+            Ok("Field Filter SQLi (0 rows), NUL-bytes, COPY/DO/SET blocked; orders intact (6 rows) on PG16".into())
+        },
+    ));
+
+    // PG-26: Horizontal Privilege Escalation & Private Collections on live PG16
+    results.push(run_oracle_case(
+        "pg_26_horizontal_privilege_escalation_private_collections_live_postgres",
+        "Live PG16 Oracle",
+        "Live PostgreSQL 16 horizontal privilege escalation defense across private collections & models",
+        || {
+            let ga = catalog.create_group("PG26 Group A").map_err(|e| e.to_string())?;
+            let gb = catalog.create_group("PG26 Group B").map_err(|e| e.to_string())?;
+            let ua = catalog.create_user("a26@pgoracle.local", "A", "26", "pw", false).map_err(|e| e.to_string())?;
+            let ub = catalog.create_user("b26@pgoracle.local", "B", "26", "pw", false).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ua.id, ga.id).map_err(|e| e.to_string())?;
+            catalog.add_user_to_group(ub.id, gb.id).map_err(|e| e.to_string())?;
+            let ua = catalog.get_user(ua.id).map_err(|e| e.to_string())?;
+            let ub = catalog.get_user(ub.id).map_err(|e| e.to_string())?;
+
+            catalog.set_table_permission(ga.id, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            catalog.set_table_permission(gb.id, pg_db.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+
+            let col_b = catalog.create_collection("PG26 Group B Private", None, None, None).map_err(|e| e.to_string())?;
+            catalog.set_collection_permission(gb.id, col_b.id, PermissionLevel::Write).map_err(|e| e.to_string())?;
+            let model_b = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG26 Group B Model".into(),
+                        description: None,
+                        collection_id: Some(col_b.id),
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {"source-table": "orders", "filter": ["=", ["field", "tenant_id"], "globex"]}
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(ub.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let model_q = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "query": {"source-table": format!("card__{}", model_b.id), "aggregation": [["sum", ["field", "revenue"]]]}
+            });
+
+            // Group A MUST be blocked from referencing Group B's private model
+            let denied = catalog.authorize_and_prepare_query(Some(&ua), pg_db.id, &model_q, Dialect::Postgres);
+            if !matches!(denied, Err(QueryError::Forbidden(_))) {
+                return Err("Group A escalated into Group B's private collection model!".into());
+            }
+
+            // Group B executes it cleanly on live PG16
+            let ok_prep = catalog
+                .authorize_and_prepare_query(Some(&ub), pg_db.id, &model_q, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ok_resp = driver.execute_compiled(&ok_prep.compiled).map_err(|e| e.to_string())?;
+            if ok_resp.data.rows != vec![vec![json!(950.0)]] {
+                return Err(format!("Group B private model rows mismatch: {:?}", ok_resp.data.rows));
+            }
+            Ok("Group A blocked (403) from Group B private model; Group B executed cleanly (950.0) on PG16".into())
         },
     ));
 
