@@ -11,3 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+metabase_rs-core = { path = "../metabase_rs-core" }
+serde.workspace = true
+serde_json.workspace = true

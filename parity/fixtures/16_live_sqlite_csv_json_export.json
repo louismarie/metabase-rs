@@ -1,0 +1,29 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE products (sku TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT, price REAL NOT NULL); INSERT INTO products VALUES ('A-1', 'Widget, Pro', 'Ships in \"bulk\"', 49.5), ('B-2', 'Standard Kit', NULL, 19.0);",
+  "request": {
+    "type": "query",
+    "query": {
+      "source-table": "products",
+      "fields": [
+        ["field", "sku"],
+        ["field", "title"],
+        ["field", "notes"],
+        ["field", "price"]
+      ],
+      "order-by": [["asc", ["field", "sku"]]]
+    }
+  },
+  "expected_status": "completed",
+  "expected_row_count": 2,
+  "expected_cols": ["sku", "title", "notes", "price"],
+  "expected_rows": [
+    ["A-1", "Widget, Pro", "Ships in \"bulk\"", 49.5],
+    ["B-2", "Standard Kit", null, 19.0]
+  ],
+  "expected_csv": "sku,title,notes,price\nA-1,\"Widget, Pro\",\"Ships in \"\"bulk\"\"\",49.5\nB-2,Standard Kit,,19.0\n",
+  "expected_export_json": [
+    {"sku": "A-1", "title": "Widget, Pro", "notes": "Ships in \"bulk\"", "price": 49.5},
+    {"sku": "B-2", "title": "Standard Kit", "notes": null, "price": 19.0}
+  ]
+}

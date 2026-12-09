@@ -1,0 +1,47 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "expressions": {
+        "gross_margin": ["-", ["field", "revenue"], ["field", "cost"]],
+        "net_margin": ["+", ["expression", "gross_margin"], ["field", "rebate"]],
+        "margin_pct": ["*", ["/", ["expression", "gross_margin"], ["field", "revenue"]], 100]
+      },
+      "fields": [
+        ["field", "id"],
+        ["expression", "gross_margin"],
+        ["expression", "net_margin"],
+        ["expression", "margin_pct"]
+      ],
+      "filter": [">", ["expression", "gross_margin"], 100],
+      "order-by": [["desc", ["expression", "margin_pct"]]]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "(\"revenue\" - \"cost\") AS \"gross_margin\"",
+        "((\"revenue\" - \"cost\") + \"rebate\") AS \"net_margin\"",
+        "((CAST((\"revenue\" - \"cost\") AS DOUBLE PRECISION) / \"revenue\") * 100) AS \"margin_pct\"",
+        "WHERE (\"revenue\" - \"cost\") > $1"
+      ],
+      "expected_params": [100]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "((CAST((\"revenue\" - \"cost\") AS REAL) / \"revenue\") * 100) AS \"margin_pct\"",
+        "WHERE (\"revenue\" - \"cost\") > ?"
+      ],
+      "expected_params": [100]
+    },
+    "mysql": {
+      "expected_sql_contains": [
+        "((CAST((`revenue` - `cost`) AS DOUBLE) / `revenue`) * 100) AS `margin_pct`",
+        "WHERE (`revenue` - `cost`) > ?"
+      ],
+      "expected_params": [100]
+    }
+  }
+}

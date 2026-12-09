@@ -1,0 +1,50 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-query": {
+        "source-query": {
+          "source-table": "raw_events",
+          "fields": [
+            ["field", "account_id"],
+            ["field", "amount"],
+            ["field", "country"]
+          ],
+          "filter": ["=", ["field", "event_type"], "purchase"]
+        },
+        "breakout": [["field", "account_id"], ["field", "country"]],
+        "aggregation": [
+          ["aggregation-options", ["sum", ["field", "amount"]], {"display-name": "account_spend"}]
+        ],
+        "filter": [">", ["field", "amount"], 10]
+      },
+      "breakout": [["field", "country"]],
+      "aggregation": [
+        ["aggregation-options", ["count"], {"display-name": "whale_accounts"}],
+        ["aggregation-options", ["sum", ["field", "account_spend"]], {"display-name": "whale_revenue"}]
+      ],
+      "filter": [">=", ["field", "account_spend"], 1000],
+      "order-by": [["desc", ["aggregation", 1]]],
+      "limit": 10
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_contains": [
+        "FROM (SELECT \"account_id\", \"country\", SUM(\"amount\") AS \"account_spend\" FROM (SELECT \"account_id\", \"amount\", \"country\" FROM \"raw_events\" WHERE \"event_type\" = $1) AS \"source_2\" WHERE \"amount\" > $2 GROUP BY \"account_id\", \"country\") AS \"source\"",
+        "WHERE \"account_spend\" >= $3",
+        "ORDER BY \"whale_revenue\" DESC LIMIT 10"
+      ],
+      "expected_params": ["purchase", 10, 1000]
+    },
+    "sqlite": {
+      "expected_sql_contains": [
+        "WHERE \"event_type\" = ?",
+        "WHERE \"amount\" > ?",
+        "WHERE \"account_spend\" >= ?"
+      ],
+      "expected_params": ["purchase", 10, 1000]
+    }
+  }
+}

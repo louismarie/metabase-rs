@@ -1,0 +1,58 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "customers",
+      "fields": [["field", "id"], ["field", "email"]],
+      "filter": [
+        "and",
+        ["=", ["field", "tier"], "pro", "enterprise"],
+        ["!=", ["field", "region"], "internal"],
+        ["<", ["field", "churn_risk"], 0.25],
+        ["<=", ["field", "open_tickets"], 2],
+        [">", ["field", "mrr"], 99],
+        [">=", ["field", "seats"], 5],
+        ["between", ["field", "signup_date"], "2025-01-01", "2025-12-31"],
+        ["is-null", ["field", "deleted_at"]],
+        ["not-null", ["field", "verified_at"]],
+        ["contains", ["field", "company"], "labs", {"case-sensitive": false}],
+        ["starts-with", ["field", "domain"], "app."],
+        ["ends-with", ["field", "email"], "@acme.io"],
+        ["or", ["=", ["field", "vip"], true], ["not", ["=", ["field", "frozen"], true]]]
+      ]
+    }
+  },
+  "expected_sql_contains": [
+    "\"tier\" IN ($1, $2)",
+    "\"region\" != $3",
+    "\"churn_risk\" < $4",
+    "\"open_tickets\" <= $5",
+    "\"mrr\" > $6",
+    "\"seats\" >= $7",
+    "\"signup_date\" BETWEEN $8 AND $9",
+    "\"deleted_at\" IS NULL",
+    "\"verified_at\" IS NOT NULL",
+    "\"company\" ILIKE $10",
+    "\"domain\" LIKE $11",
+    "\"email\" LIKE $12",
+    "(\"vip\" = $13 OR NOT (\"frozen\" = $14))"
+  ],
+  "expected_params": [
+    "pro",
+    "enterprise",
+    "internal",
+    0.25,
+    2,
+    99,
+    5,
+    "2025-01-01",
+    "2025-12-31",
+    "%labs%",
+    "app.%",
+    "%@acme.io",
+    true,
+    true
+  ]
+}

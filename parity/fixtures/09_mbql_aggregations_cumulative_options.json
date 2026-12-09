@@ -1,0 +1,35 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "breakout": [["field", "country"]],
+      "aggregation": [
+        ["aggregation-options", ["count"], {"display-name": "Orders"}],
+        ["aggregation-options", ["sum", ["field", "revenue"]], {"display-name": "Total Revenue"}],
+        ["avg", ["field", "revenue"]],
+        ["min", ["field", "revenue"]],
+        ["max", ["field", "revenue"]],
+        ["distinct", ["field", "customer_id"]],
+        ["cum-sum", ["field", "revenue"]],
+        ["cum-count"]
+      ],
+      "order-by": [["asc", ["field", "country"]]]
+    }
+  },
+  "expected_sql_contains": [
+    "COUNT(*) AS \"Orders\"",
+    "SUM(\"revenue\") AS \"Total Revenue\"",
+    "AVG(\"revenue\") AS \"avg\"",
+    "MIN(\"revenue\") AS \"min\"",
+    "MAX(\"revenue\") AS \"max\"",
+    "COUNT(DISTINCT \"customer_id\") AS \"count_distinct\"",
+    "SUM(SUM(\"revenue\")) OVER (ORDER BY \"country\" ROWS UNBOUNDED PRECEDING) AS \"cum_sum\"",
+    "SUM(COUNT(*)) OVER (ORDER BY \"country\" ROWS UNBOUNDED PRECEDING) AS \"cum_count\"",
+    "GROUP BY \"country\"",
+    "ORDER BY \"country\" ASC"
+  ],
+  "expected_params": []
+}

@@ -1,0 +1,37 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "fields": [
+        ["field", "id"],
+        ["field", "customer_id"],
+        ["field", "total"]
+      ],
+      "filter": [
+        "and",
+        ["=", ["field", "status"], "paid"],
+        [">=", ["field", "total"], 250]
+      ],
+      "order-by": [
+        ["desc", ["field", "total"]]
+      ],
+      "limit": 25
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_exact": "SELECT \"id\", \"customer_id\", \"total\" FROM \"orders\" WHERE (\"status\" = $1 AND \"total\" >= $2) ORDER BY \"total\" DESC LIMIT 25",
+      "expected_params": ["paid", 250]
+    },
+    "sqlite": {
+      "expected_sql_exact": "SELECT \"id\", \"customer_id\", \"total\" FROM \"orders\" WHERE (\"status\" = ? AND \"total\" >= ?) ORDER BY \"total\" DESC LIMIT 25",
+      "expected_params": ["paid", 250]
+    },
+    "mysql": {
+      "expected_sql_exact": "SELECT `id`, `customer_id`, `total` FROM `orders` WHERE (`status` = ? AND `total` >= ?) ORDER BY `total` DESC LIMIT 25",
+      "expected_params": ["paid", 250]
+    }
+  }
+}

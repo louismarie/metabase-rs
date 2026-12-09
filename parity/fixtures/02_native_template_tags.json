@@ -1,8 +1,11 @@
 {
+  "kind": "native_compile",
+  "dialect": "postgres",
   "native_sql": "SELECT id, amount FROM invoices WHERE 1=1 [[AND status = {{status}}]] [[AND total >= {{min_total}}]]",
   "params": {
     "status": "open"
   },
   "expected_sql": "SELECT id, amount FROM invoices WHERE 1=1 AND status = $1",
+  "expected_params": ["open"],
   "expected_bind_count": 1
 }

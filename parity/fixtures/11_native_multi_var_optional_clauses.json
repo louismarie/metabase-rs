@@ -1,0 +1,53 @@
+{
+  "kind": "native_compile",
+  "native_sql": "SELECT id, total FROM orders WHERE tenant_id = {{tenant}} [[AND created_at >= {{start}} AND created_at <= {{end}}]] [[AND total >= {{min_total}}]]",
+  "template-tags": {
+    "tenant": {"name": "tenant", "type": "text", "required": true},
+    "start": {"name": "start", "type": "date"},
+    "end": {"name": "end", "type": "date"},
+    "min_total": {"name": "min_total", "type": "number"}
+  },
+  "scenarios": [
+    {
+      "dialect": "postgres",
+      "params": {
+        "tenant": "acme",
+        "start": "2025-01-01",
+        "min_total": "150.5"
+      },
+      "expected_sql": "SELECT id, total FROM orders WHERE tenant_id = $1 AND total >= $2",
+      "expected_params": ["acme", 150.5],
+      "expected_bind_count": 2
+    },
+    {
+      "dialect": "sqlite",
+      "params": {
+        "tenant": "acme' OR '1'='1",
+        "start": "2025-01-01",
+        "end": "2025-06-30",
+        "min_total": 200
+      },
+      "expected_sql": "SELECT id, total FROM orders WHERE tenant_id = ? AND created_at >= ? AND created_at <= ? AND total >= ?",
+      "expected_sql_not_contains": ["'1'='1", "acme"],
+      "expected_params": ["acme' OR '1'='1", "2025-01-01", "2025-06-30", 200],
+      "expected_bind_count": 4
+    },
+    {
+      "dialect": "postgres",
+      "params": {
+        "tenant": "acme",
+        "min_total": "100; DROP TABLE orders"
+      },
+      "expect_error_contains": "expected number"
+    },
+    {
+      "dialect": "postgres",
+      "params": {
+        "tenant": "acme",
+        "start": "2025-02-29",
+        "end": "2025-03-01"
+      },
+      "expect_error_contains": "expected date"
+    }
+  ]
+}

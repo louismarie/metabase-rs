@@ -1,0 +1,475 @@
+use crate::dialect::Dialect;
+use crate::error::QueryError;
+use crate::mbql::compile_mbql;
+use crate::native::compile_native_sql;
+use crate::types::{CompiledSql, SqlValue, TemplateTag};
+use rusqlite::{params_from_iter, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetColumn {
+    pub name: String,
+    pub display_name: String,
+    pub base_type: String,
+    pub effective_type: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeForm {
+    pub query: String,
+    pub params: Vec<SqlValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DatasetData {
+    pub rows: Vec<Vec<Value>>,
+    pub cols: Vec<DatasetColumn>,
+    pub native_form: NativeForm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DatasetResponse {
+    pub data: DatasetData,
+    pub row_count: usize,
+    pub status: String,
+    pub running_time: u64,
+}
+
+/// SQLite-backed live query execution engine returning Metabase `/api/dataset` contracts.
+pub struct SqliteEngine {
+    conn: Connection,
+}
+
+impl SqliteEngine {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, QueryError> {
+        let conn = Connection::open(path).map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(Self { conn })
+    }
+
+    pub fn in_memory() -> Result<Self, QueryError> {
+        let conn = Connection::open_in_memory().map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(Self { conn })
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<(), QueryError> {
+        self.conn
+            .execute_batch(sql)
+            .map_err(|e| QueryError::Database(e.to_string()))
+    }
+
+    /// Execute a compiled SQLite query and return an exact Metabase `/api/dataset` JSON response.
+    pub fn execute_compiled(&self, compiled: &CompiledSql) -> Result<DatasetResponse, QueryError> {
+        if compiled.dialect != Dialect::Sqlite {
+            return Err(QueryError::UnsupportedDialect(format!(
+                "SqliteEngine requires sqlite dialect, got {}",
+                compiled.dialect
+            )));
+        }
+
+        let start = Instant::now();
+        let mut stmt = self
+            .conn
+            .prepare(&compiled.sql)
+            .map_err(|e| QueryError::Database(format!("{e} (sql: {})", compiled.sql)))?;
+
+        let col_count = stmt.column_count();
+        let mut col_names = Vec::with_capacity(col_count);
+        let mut col_decl_types: Vec<Option<String>> = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let name = stmt
+                .column_name(i)
+                .map_err(|e| QueryError::Database(e.to_string()))?
+                .to_string();
+            let decl = stmt
+                .columns()
+                .get(i)
+                .and_then(|c| c.decl_type())
+                .map(ToString::to_string);
+            col_names.push(name);
+            col_decl_types.push(decl);
+        }
+
+        let bound_values: Vec<rusqlite::types::Value> = compiled
+            .params
+            .iter()
+            .map(SqlValue::to_rusqlite_value)
+            .collect();
+
+        let mut rows_out: Vec<Vec<Value>> = Vec::new();
+        let mut inferred_types: Vec<Option<&'static str>> = vec![None; col_count];
+
+        let mut raw_rows = stmt
+            .query(params_from_iter(bound_values.iter()))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        while let Some(row) = raw_rows
+            .next()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            let mut row_vals = Vec::with_capacity(col_count);
+            for (idx, inferred_slot) in inferred_types.iter_mut().enumerate() {
+                let raw_val = row
+                    .get_ref(idx)
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+                let (json_val, runtime_type) = rusqlite_ref_to_json(raw_val);
+                if inferred_slot.is_none() {
+                    *inferred_slot = runtime_type;
+                }
+                row_vals.push(json_val);
+            }
+            rows_out.push(row_vals);
+        }
+
+        let mut cols = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let name = col_names.get(idx).cloned().unwrap_or_default();
+            let decl = col_decl_types.get(idx).and_then(|d| d.as_deref());
+            let runtime = inferred_types.get(idx).copied().flatten();
+            let base_type = resolve_metabase_type(decl, runtime).to_string();
+            cols.push(DatasetColumn {
+                display_name: name.clone(),
+                name,
+                effective_type: base_type.clone(),
+                base_type,
+                source: "native".to_string(),
+            });
+        }
+
+        let row_count = rows_out.len();
+        let running_time = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(DatasetResponse {
+            data: DatasetData {
+                rows: rows_out,
+                cols,
+                native_form: NativeForm {
+                    query: compiled.sql.clone(),
+                    params: compiled.params.clone(),
+                },
+            },
+            row_count,
+            status: "completed".to_string(),
+            running_time,
+        })
+    }
+
+    pub fn execute_mbql(&self, mbql: &Value) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_mbql(mbql, Dialect::Sqlite)?;
+        self.execute_compiled(&compiled)
+    }
+
+    pub fn execute_native(
+        &self,
+        template: &str,
+        vars: &BTreeMap<String, Value>,
+        tags: &BTreeMap<String, TemplateTag>,
+    ) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_native_sql(template, vars, tags, Dialect::Sqlite)?;
+        self.execute_compiled(&compiled)
+    }
+
+    /// Execute a standard Metabase `/api/dataset` request JSON (either `type: "query"` or `type: "native"`).
+    pub fn execute_dataset_request(&self, req: &Value) -> Result<DatasetResponse, QueryError> {
+        let compiled = compile_dataset_request(req, Dialect::Sqlite)?;
+        self.execute_compiled(&compiled)
+    }
+}
+
+/// Compile any Metabase `/api/dataset` request payload (`type: "query"` or `type: "native"`).
+pub fn compile_dataset_request(req: &Value, dialect: Dialect) -> Result<CompiledSql, QueryError> {
+    let obj = req
+        .as_object()
+        .ok_or_else(|| QueryError::InvalidMbql("request body must be a JSON object".into()))?;
+
+    let req_type = obj.get("type").and_then(Value::as_str);
+    if req_type == Some("native") || obj.contains_key("native") || obj.contains_key("native_sql") {
+        let mut parsed = extract_native_request(obj)?;
+
+        // Also extract standard Metabase `parameters` array:
+        // [{"target": ["variable", ["template-tag", "status"]], "value": "paid"}]
+        if let Some(params_arr) = obj.get("parameters").and_then(Value::as_array) {
+            for p in params_arr {
+                if let Some(name) = extract_parameter_tag_name(p) {
+                    if let Some(val) = p.get("value") {
+                        parsed.vars.insert(name, val.clone());
+                    }
+                }
+            }
+        }
+        compile_native_sql(&parsed.template, &parsed.vars, &parsed.tags, dialect)
+    } else {
+        compile_mbql(req, dialect)
+    }
+}
+
+struct ParsedNativeRequest {
+    template: String,
+    tags: BTreeMap<String, TemplateTag>,
+    vars: BTreeMap<String, Value>,
+}
+
+fn extract_native_request(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ParsedNativeRequest, QueryError> {
+    let mut tags = BTreeMap::new();
+    let mut vars = BTreeMap::new();
+
+    let template = if let Some(native_obj) = obj.get("native").and_then(Value::as_object) {
+        let q = native_obj
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                QueryError::InvalidNativeTemplate("native request missing 'native.query'".into())
+            })?
+            .to_string();
+
+        if let Some(tags_obj) = native_obj.get("template-tags").and_then(Value::as_object) {
+            for (k, v) in tags_obj {
+                let tag: TemplateTag = serde_json::from_value(v.clone()).map_err(|e| {
+                    QueryError::InvalidNativeTemplate(format!("invalid template-tag '{k}': {e}"))
+                })?;
+                tags.insert(k.clone(), tag);
+            }
+        }
+
+        if let Some(params_obj) = native_obj.get("params").and_then(Value::as_object) {
+            for (k, v) in params_obj {
+                vars.insert(k.clone(), v.clone());
+            }
+        }
+        q
+    } else if let Some(q) = obj.get("native_sql").and_then(Value::as_str) {
+        q.to_string()
+    } else {
+        return Err(QueryError::InvalidNativeTemplate(
+            "missing 'native.query' or 'native_sql'".into(),
+        ));
+    };
+
+    if let Some(tags_obj) = obj.get("template-tags").and_then(Value::as_object) {
+        for (k, v) in tags_obj {
+            let tag: TemplateTag = serde_json::from_value(v.clone()).map_err(|e| {
+                QueryError::InvalidNativeTemplate(format!("invalid template-tag '{k}': {e}"))
+            })?;
+            tags.insert(k.clone(), tag);
+        }
+    }
+
+    if let Some(params_obj) = obj.get("params").and_then(Value::as_object) {
+        for (k, v) in params_obj {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(ParsedNativeRequest {
+        template,
+        tags,
+        vars,
+    })
+}
+
+fn extract_parameter_tag_name(param: &Value) -> Option<String> {
+    let obj = param.as_object()?;
+    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+        return Some(name.to_string());
+    }
+    let target = obj.get("target")?.as_array()?;
+    // ["variable", ["template-tag", "name"]]
+    if target.first().and_then(Value::as_str) == Some("variable") {
+        let inner = target.get(1)?.as_array()?;
+        if inner.first().and_then(Value::as_str) == Some("template-tag") {
+            return inner.get(1)?.as_str().map(ToString::to_string);
+        }
+    }
+    None
+}
+
+fn rusqlite_ref_to_json(val: rusqlite::types::ValueRef<'_>) -> (Value, Option<&'static str>) {
+    match val {
+        rusqlite::types::ValueRef::Null => (Value::Null, None),
+        rusqlite::types::ValueRef::Integer(i) => (Value::Number(i.into()), Some("type/Integer")),
+        rusqlite::types::ValueRef::Real(f) => {
+            let json = serde_json::Number::from_f64(f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null);
+            (json, Some("type/Float"))
+        }
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            (Value::String(s), Some("type/Text"))
+        }
+        rusqlite::types::ValueRef::Blob(bytes) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            (Value::String(hex), Some("type/Text"))
+        }
+    }
+}
+
+fn resolve_metabase_type(decl: Option<&str>, runtime: Option<&'static str>) -> &'static str {
+    if let Some(d) = decl {
+        let upper = d.to_ascii_uppercase();
+        if upper.contains("INT") {
+            return "type/Integer";
+        }
+        if upper.contains("REAL")
+            || upper.contains("FLOA")
+            || upper.contains("DOUB")
+            || upper.contains("DEC")
+            || upper.contains("NUM")
+        {
+            return "type/Float";
+        }
+        if upper.contains("BOOL") {
+            return "type/Boolean";
+        }
+        if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
+            return "type/DateTime";
+        }
+        if upper.contains("DATE") {
+            return "type/Date";
+        }
+        if upper.contains("CHAR") || upper.contains("TEXT") || upper.contains("CLOB") {
+            return "type/Text";
+        }
+    }
+    runtime.unwrap_or("type/*")
+}
+
+/// Stream a `DatasetResponse` as RFC 4180 CSV matching Metabase `/api/dataset/csv`.
+pub fn write_dataset_csv<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+) -> Result<(), QueryError> {
+    for (idx, col) in dataset.data.cols.iter().enumerate() {
+        if idx > 0 {
+            writer
+                .write_all(b",")
+                .map_err(|e| QueryError::Io(e.to_string()))?;
+        }
+        write_csv_field(&col.display_name, writer)?;
+    }
+    writer
+        .write_all(b"\n")
+        .map_err(|e| QueryError::Io(e.to_string()))?;
+
+    for row in &dataset.data.rows {
+        for (idx, cell) in row.iter().enumerate() {
+            if idx > 0 {
+                writer
+                    .write_all(b",")
+                    .map_err(|e| QueryError::Io(e.to_string()))?;
+            }
+            let text = json_cell_to_csv_text(cell);
+            write_csv_field(&text, writer)?;
+        }
+        writer
+            .write_all(b"\n")
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+pub fn dataset_to_csv(dataset: &DatasetResponse) -> Result<String, QueryError> {
+    let mut buf = Vec::new();
+    write_dataset_csv(dataset, &mut buf)?;
+    String::from_utf8(buf).map_err(|e| QueryError::Serialization(e.to_string()))
+}
+
+fn json_cell_to_csv_text(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn write_csv_field<W: Write>(field: &str, writer: &mut W) -> Result<(), QueryError> {
+    let needs_quotes =
+        field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r');
+    if needs_quotes {
+        writer
+            .write_all(b"\"")
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+        for ch in field.chars() {
+            if ch == '"' {
+                writer
+                    .write_all(b"\"\"")
+                    .map_err(|e| QueryError::Io(e.to_string()))?;
+            } else {
+                let mut utf8 = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut utf8);
+                writer
+                    .write_all(encoded.as_bytes())
+                    .map_err(|e| QueryError::Io(e.to_string()))?;
+            }
+        }
+        writer
+            .write_all(b"\"")
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+    } else {
+        writer
+            .write_all(field.as_bytes())
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Stream a `DatasetResponse` as a JSON array of row objects matching Metabase `/api/dataset/json`.
+/// Columns are emitted in deterministic column order.
+pub fn write_dataset_json<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+) -> Result<(), QueryError> {
+    writer
+        .write_all(b"[")
+        .map_err(|e| QueryError::Io(e.to_string()))?;
+
+    for (row_idx, row) in dataset.data.rows.iter().enumerate() {
+        if row_idx > 0 {
+            writer
+                .write_all(b",")
+                .map_err(|e| QueryError::Io(e.to_string()))?;
+        }
+        writer
+            .write_all(b"{")
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+        for (col_idx, col) in dataset.data.cols.iter().enumerate() {
+            if col_idx > 0 {
+                writer
+                    .write_all(b",")
+                    .map_err(|e| QueryError::Io(e.to_string()))?;
+            }
+            serde_json::to_writer(&mut *writer, &col.display_name)
+                .map_err(|e| QueryError::Serialization(e.to_string()))?;
+            writer
+                .write_all(b":")
+                .map_err(|e| QueryError::Io(e.to_string()))?;
+            let val = row.get(col_idx).unwrap_or(&Value::Null);
+            serde_json::to_writer(&mut *writer, val)
+                .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        }
+        writer
+            .write_all(b"}")
+            .map_err(|e| QueryError::Io(e.to_string()))?;
+    }
+
+    writer
+        .write_all(b"]")
+        .map_err(|e| QueryError::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub fn dataset_to_json(dataset: &DatasetResponse) -> Result<String, QueryError> {
+    let mut buf = Vec::new();
+    write_dataset_json(dataset, &mut buf)?;
+    String::from_utf8(buf).map_err(|e| QueryError::Serialization(e.to_string()))
+}

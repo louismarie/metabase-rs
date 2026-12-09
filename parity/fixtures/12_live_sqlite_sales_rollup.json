@@ -1,0 +1,27 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, country TEXT NOT NULL, status TEXT NOT NULL, total REAL NOT NULL); INSERT INTO orders VALUES (1, 'FR', 'paid', 120.0), (2, 'FR', 'paid', 180.0), (3, 'US', 'paid', 500.0), (4, 'US', 'refunded', 90.0), (5, 'DE', 'paid', 75.0);",
+  "request": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "filter": ["=", ["field", "status"], "paid"],
+      "breakout": [["field", "country"]],
+      "aggregation": [
+        ["aggregation-options", ["count"], {"display-name": "Order Count"}],
+        ["aggregation-options", ["sum", ["field", "total"]], {"display-name": "Revenue"}],
+        ["aggregation-options", ["avg", ["field", "total"]], {"display-name": "Avg Order"}]
+      ],
+      "order-by": [["desc", ["aggregation", 1]]],
+      "limit": 2
+    }
+  },
+  "expected_status": "completed",
+  "expected_row_count": 2,
+  "expected_cols": ["country", "Order Count", "Revenue", "Avg Order"],
+  "expected_col_types": ["type/Text", "type/Integer", "type/Float", "type/Float"],
+  "expected_rows": [
+    ["US", 1, 500.0, 500.0],
+    ["FR", 2, 300.0, 150.0]
+  ]
+}

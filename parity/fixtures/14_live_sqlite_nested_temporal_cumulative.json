@@ -1,0 +1,29 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE subscriptions (id INTEGER PRIMARY KEY, status TEXT NOT NULL, mrr REAL NOT NULL, started_at TEXT NOT NULL); INSERT INTO subscriptions VALUES (1, 'active', 100.0, '2025-01-05'), (2, 'active', 200.0, '2025-01-20'), (3, 'churned', 50.0, '2025-02-02'), (4, 'active', 150.0, '2025-02-14'), (5, 'active', 250.0, '2025-03-10');",
+  "request": {
+    "type": "query",
+    "query": {
+      "source-query": {
+        "source-table": "subscriptions",
+        "fields": [["field", "started_at"], ["field", "mrr"]],
+        "filter": ["=", ["field", "status"], "active"]
+      },
+      "breakout": [["field", "started_at", {"temporal-unit": "month"}]],
+      "aggregation": [
+        ["aggregation-options", ["sum", ["field", "mrr"]], {"display-name": "Monthly MRR"}],
+        ["aggregation-options", ["cum-sum", ["field", "mrr"]], {"display-name": "Cumulative MRR"}],
+        ["aggregation-options", ["cum-count"], {"display-name": "Cumulative Subs"}]
+      ],
+      "order-by": [["asc", ["field", "started_at", {"temporal-unit": "month"}]]]
+    }
+  },
+  "expected_status": "completed",
+  "expected_row_count": 3,
+  "expected_cols": ["started_at", "Monthly MRR", "Cumulative MRR", "Cumulative Subs"],
+  "expected_rows": [
+    ["2025-01-01", 300.0, 300.0, 2],
+    ["2025-02-01", 150.0, 450.0, 3],
+    ["2025-03-01", 250.0, 700.0, 4]
+  ]
+}

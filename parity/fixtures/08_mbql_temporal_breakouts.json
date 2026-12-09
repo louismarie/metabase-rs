@@ -1,0 +1,82 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "aggregation": [["count"]]
+    }
+  },
+  "variants": [
+    {
+      "mbql": {
+        "query": {
+          "source-table": "orders",
+          "aggregation": [["count"]],
+          "breakout": [["field", "created_at", {"temporal-unit": "day"}]]
+        }
+      },
+      "dialects": {
+        "postgres": { "expected_sql_contains": ["DATE_TRUNC('day', \"created_at\")"] },
+        "sqlite": { "expected_sql_contains": ["strftime('%Y-%m-%d', \"created_at\")"] },
+        "mysql": { "expected_sql_contains": ["DATE(`created_at`)"] }
+      }
+    },
+    {
+      "mbql": {
+        "query": {
+          "source-table": "orders",
+          "aggregation": [["count"]],
+          "breakout": [["field", "created_at", {"temporal-unit": "week"}]]
+        }
+      },
+      "dialects": {
+        "postgres": { "expected_sql_contains": ["DATE_TRUNC('week', \"created_at\")"] },
+        "sqlite": { "expected_sql_contains": ["strftime('%w', \"created_at\")"] },
+        "mysql": { "expected_sql_contains": ["INTERVAL WEEKDAY(`created_at`) DAY"] }
+      }
+    },
+    {
+      "mbql": {
+        "query": {
+          "source-table": "orders",
+          "aggregation": [["count"]],
+          "breakout": [["field", "created_at", {"temporal-unit": "month"}]]
+        }
+      },
+      "dialects": {
+        "postgres": { "expected_sql_contains": ["DATE_TRUNC('month', \"created_at\")"] },
+        "sqlite": { "expected_sql_contains": ["strftime('%Y-%m-01', \"created_at\")"] },
+        "mysql": { "expected_sql_contains": ["DATE_FORMAT(`created_at`, '%Y-%m-01')"] }
+      }
+    },
+    {
+      "mbql": {
+        "query": {
+          "source-table": "orders",
+          "aggregation": [["count"]],
+          "breakout": [["field", "created_at", {"temporal-unit": "quarter"}]]
+        }
+      },
+      "dialects": {
+        "postgres": { "expected_sql_contains": ["DATE_TRUNC('quarter', \"created_at\")"] },
+        "sqlite": { "expected_sql_contains": ["'-Q'"] },
+        "mysql": { "expected_sql_contains": ["QUARTER(`created_at`)"] }
+      }
+    },
+    {
+      "mbql": {
+        "query": {
+          "source-table": "orders",
+          "aggregation": [["count"]],
+          "breakout": [["field", "created_at", {"temporal-unit": "year"}]]
+        }
+      },
+      "dialects": {
+        "postgres": { "expected_sql_contains": ["DATE_TRUNC('year', \"created_at\")"] },
+        "sqlite": { "expected_sql_contains": ["strftime('%Y-01-01', \"created_at\")"] },
+        "mysql": { "expected_sql_contains": ["DATE_FORMAT(`created_at`, '%Y-01-01')"] }
+      }
+    }
+  ]
+}

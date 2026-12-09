@@ -1,54 +1,28 @@
 {
+  "kind": "mbql_compile",
+  "dialect": "postgres",
   "mbql": {
     "type": "query",
     "query": {
       "source-table": "orders",
       "filter": [
         "=",
-        [
-          "field",
-          "status"
-        ],
+        ["field", "status"],
         "paid"
       ],
       "aggregation": [
-        [
-          "count"
-        ],
-        [
-          "sum",
-          [
-            "field",
-            "total"
-          ]
-        ]
+        ["count"],
+        ["sum", ["field", "total"]]
       ],
       "breakout": [
-        [
-          "field",
-          "country"
-        ]
+        ["field", "country"]
       ],
       "order-by": [
-        [
-          "desc",
-          [
-            "field",
-            "country"
-          ]
-        ]
+        ["desc", ["field", "country"]]
       ],
       "limit": 50
     }
   },
-  "expected_sql_contains": [
-    "SELECT",
-    "\"country\"",
-    "COUNT(*)",
-    "SUM(\"total\")",
-    "FROM \"orders\"",
-    "WHERE \"status\" = 'paid'",
-    "GROUP BY \"country\"",
-    "LIMIT 50"
-  ]
+  "expected_sql_exact": "SELECT \"country\", COUNT(*) AS \"count\", SUM(\"total\") AS \"sum\" FROM \"orders\" WHERE \"status\" = $1 GROUP BY \"country\" ORDER BY \"country\" DESC LIMIT 50",
+  "expected_params": ["paid"]
 }

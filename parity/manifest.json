@@ -5,13 +5,99 @@
   "cases": [
     {
       "id": "01_mbql_aggregation",
-      "description": "MBQL filter + group-by + count/sum aggregation -> PostgreSQL SQL",
+      "category": "MBQL Compile",
+      "description": "MBQL parameterized filter + group-by + count/sum + order-by + limit -> PostgreSQL",
       "fixture": "fixtures/01_mbql_aggregation.json"
     },
     {
       "id": "02_native_template_tags",
+      "category": "Native SQL",
       "description": "Native SQL optional clauses [[...]] with bound vs unbound variables",
       "fixture": "fixtures/02_native_template_tags.json"
+    },
+    {
+      "id": "03_mbql_multi_dialect_sqlite_mysql",
+      "category": "Multi-Dialect",
+      "description": "Multi-dialect MBQL compilation (PostgreSQL $1, SQLite ?, MySQL backticks + ?)",
+      "fixture": "fixtures/03_mbql_multi_dialect_sqlite_mysql.json"
+    },
+    {
+      "id": "04_mbql_joins_all_strategies",
+      "category": "MBQL Joins",
+      "description": "All join strategies (left/inner/right/full), join aliases, and compound conditions",
+      "fixture": "fixtures/04_mbql_joins_all_strategies.json"
+    },
+    {
+      "id": "05_mbql_nested_source_query",
+      "category": "MBQL Subqueries",
+      "description": "Multi-level nested source-query pipeline with left-to-right parameter ordering",
+      "fixture": "fixtures/05_mbql_nested_source_query.json"
+    },
+    {
+      "id": "06_mbql_filter_operators",
+      "category": "MBQL Filters",
+      "description": "All filter operators (=, IN, !=, <, <=, >, >=, between, is-null, not-null, contains/starts/ends, and/or/not)",
+      "fixture": "fixtures/06_mbql_filter_operators.json"
+    },
+    {
+      "id": "07_mbql_sqli_safety",
+      "category": "Security / SQLi",
+      "description": "Adversarial SQL-injection payloads safely bound as parameters across all 3 dialects",
+      "fixture": "fixtures/07_mbql_sqli_safety.json"
+    },
+    {
+      "id": "08_mbql_temporal_breakouts",
+      "category": "Temporal Bucketing",
+      "description": "Temporal breakouts (day, week, month, quarter, year) across PostgreSQL, SQLite, MySQL",
+      "fixture": "fixtures/08_mbql_temporal_breakouts.json"
+    },
+    {
+      "id": "09_mbql_aggregations_cumulative_options",
+      "category": "Aggregations",
+      "description": "count, sum, avg, min, max, distinct, cum-sum, cum-count, and aggregation-options display names",
+      "fixture": "fixtures/09_mbql_aggregations_cumulative_options.json"
+    },
+    {
+      "id": "10_mbql_calculated_expressions",
+      "category": "Expressions",
+      "description": "Custom calculated expressions (+, -, *, /) in fields, filters, and order-by across 3 dialects",
+      "fixture": "fixtures/10_mbql_calculated_expressions.json"
+    },
+    {
+      "id": "11_native_multi_var_optional_clauses",
+      "category": "Native SQL",
+      "description": "Multi-variable optional clauses (drop if any var missing), type coercion (number/text/date), SQLi safety",
+      "fixture": "fixtures/11_native_multi_var_optional_clauses.json"
+    },
+    {
+      "id": "12_live_sqlite_sales_rollup",
+      "category": "Live Execution",
+      "description": "Live SQLite MBQL rollup verifying exact /api/dataset rows, cols, types, row_count, status",
+      "fixture": "fixtures/12_live_sqlite_sales_rollup.json"
+    },
+    {
+      "id": "13_live_sqlite_joins_expressions",
+      "category": "Live Execution",
+      "description": "Live SQLite join + calculated profit expression + custom display name totals",
+      "fixture": "fixtures/13_live_sqlite_joins_expressions.json"
+    },
+    {
+      "id": "14_live_sqlite_nested_temporal_cumulative",
+      "category": "Live Execution",
+      "description": "Live SQLite nested source-query + month breakout + cum-sum & cum-count running totals",
+      "fixture": "fixtures/14_live_sqlite_nested_temporal_cumulative.json"
+    },
+    {
+      "id": "15_live_sqlite_native_optional_coercion",
+      "category": "Live Execution",
+      "description": "Live SQLite native SQL optional multi-var clauses, type coercion, and SQLi defense",
+      "fixture": "fixtures/15_live_sqlite_native_optional_coercion.json"
+    },
+    {
+      "id": "16_live_sqlite_csv_json_export",
+      "category": "Export Parity",
+      "description": "Live SQLite RFC 4180 CSV (/api/dataset/csv) and row-object JSON (/api/dataset/json) export parity",
+      "fixture": "fixtures/16_live_sqlite_csv_json_export.json"
     }
   ]
 }

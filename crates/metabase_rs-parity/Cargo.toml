@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-metabase_rs-core = { path = "../metabase_rs-core" }
 clap.workspace = true
+metabase_rs-core = { path = "../metabase_rs-core" }
 serde.workspace = true
 serde_json.workspace = true

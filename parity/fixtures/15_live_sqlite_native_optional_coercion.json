@@ -1,0 +1,49 @@
+{
+  "kind": "sqlite_execute",
+  "setup_sql": "CREATE TABLE invoices (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount REAL NOT NULL, issued_at TEXT NOT NULL); INSERT INTO invoices VALUES (1, 'paid', 120.0, '2025-01-10'), (2, 'paid', 450.0, '2025-02-15'), (3, 'open', 300.0, '2025-02-20'), (4, 'paid', 80.0, '2025-03-01');",
+  "checks": [
+    {
+      "request": {
+        "type": "native",
+        "native": {
+          "query": "SELECT id, status, amount FROM invoices WHERE 1=1 [[AND status = {{status}}]] [[AND issued_at >= {{start}} AND issued_at <= {{end}}]] [[AND amount >= {{min_amount}}]] ORDER BY id ASC",
+          "template-tags": {
+            "status": {"name": "status", "type": "text"},
+            "start": {"name": "start", "type": "date"},
+            "end": {"name": "end", "type": "date"},
+            "min_amount": {"name": "min_amount", "type": "number"}
+          }
+        },
+        "parameters": [
+          {"target": ["variable", ["template-tag", "status"]], "value": "paid"},
+          {"target": ["variable", ["template-tag", "start"]], "value": "2025-01-01"},
+          {"target": ["variable", ["template-tag", "min_amount"]], "value": "100"}
+        ]
+      },
+      "expected_status": "completed",
+      "expected_row_count": 2,
+      "expected_cols": ["id", "status", "amount"],
+      "expected_rows": [
+        [1, "paid", 120.0],
+        [2, "paid", 450.0]
+      ]
+    },
+    {
+      "request": {
+        "type": "native",
+        "native": {
+          "query": "SELECT id FROM invoices WHERE status = {{status}}",
+          "template-tags": {
+            "status": {"name": "status", "type": "text"}
+          }
+        },
+        "parameters": [
+          {"target": ["variable", ["template-tag", "status"]], "value": "paid' OR '1'='1"}
+        ]
+      },
+      "expected_status": "completed",
+      "expected_row_count": 0,
+      "expected_rows": []
+    }
+  ]
+}

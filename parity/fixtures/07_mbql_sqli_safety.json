@@ -1,0 +1,40 @@
+{
+  "kind": "mbql_compile",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "filter": [
+        "and",
+        ["=", ["field", "status"], "paid' OR '1'='1; DROP TABLE orders; --"],
+        ["contains", ["field", "note"], "%'; UNION SELECT password FROM users; --"]
+      ]
+    }
+  },
+  "dialects": {
+    "postgres": {
+      "expected_sql_exact": "SELECT * FROM \"orders\" WHERE (\"status\" = $1 AND \"note\" LIKE $2)",
+      "expected_sql_not_contains": ["DROP TABLE", "UNION SELECT", "'1'='1"],
+      "expected_params": [
+        "paid' OR '1'='1; DROP TABLE orders; --",
+        "%%'; UNION SELECT password FROM users; --%"
+      ]
+    },
+    "sqlite": {
+      "expected_sql_exact": "SELECT * FROM \"orders\" WHERE (\"status\" = ? AND \"note\" LIKE ?)",
+      "expected_sql_not_contains": ["DROP TABLE", "UNION SELECT", "'1'='1"],
+      "expected_params": [
+        "paid' OR '1'='1; DROP TABLE orders; --",
+        "%%'; UNION SELECT password FROM users; --%"
+      ]
+    },
+    "mysql": {
+      "expected_sql_exact": "SELECT * FROM `orders` WHERE (`status` = ? AND `note` LIKE ?)",
+      "expected_sql_not_contains": ["DROP TABLE", "UNION SELECT", "'1'='1"],
+      "expected_params": [
+        "paid' OR '1'='1; DROP TABLE orders; --",
+        "%%'; UNION SELECT password FROM users; --%"
+      ]
+    }
+  }
+}

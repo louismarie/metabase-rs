@@ -1,0 +1,58 @@
+{
+  "kind": "mbql_compile",
+  "dialect": "postgres",
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "fields": [
+        ["field", "id"],
+        ["field", "email", {"join-alias": "u"}],
+        ["field", "plan", {"join-alias": "sub"}],
+        ["field", "code", {"join-alias": "cpn"}],
+        ["field", "region_name", {"join-alias": "reg"}]
+      ],
+      "joins": [
+        {
+          "strategy": "left-join",
+          "source-table": "users",
+          "alias": "u",
+          "condition": ["=", ["field", "user_id"], ["field", "id", {"join-alias": "u"}]]
+        },
+        {
+          "strategy": "inner-join",
+          "source-table": "subscriptions",
+          "alias": "sub",
+          "condition": [
+            "and",
+            ["=", ["field", "user_id"], ["field", "user_id", {"join-alias": "sub"}]],
+            ["=", ["field", "active", {"join-alias": "sub"}], true]
+          ]
+        },
+        {
+          "strategy": "right-join",
+          "source-table": "coupons",
+          "alias": "cpn",
+          "condition": ["=", ["field", "coupon_id"], ["field", "id", {"join-alias": "cpn"}]]
+        },
+        {
+          "strategy": "full-join",
+          "source-table": "regions",
+          "alias": "reg",
+          "condition": ["=", ["field", "region_id"], ["field", "id", {"join-alias": "reg"}]]
+        }
+      ],
+      "filter": ["=", ["field", "status"], "paid"]
+    }
+  },
+  "expected_sql_contains": [
+    "SELECT \"orders\".\"id\", \"u\".\"email\", \"sub\".\"plan\", \"cpn\".\"code\", \"reg\".\"region_name\"",
+    "FROM \"orders\"",
+    "LEFT JOIN \"users\" AS \"u\" ON \"orders\".\"user_id\" = \"u\".\"id\"",
+    "INNER JOIN \"subscriptions\" AS \"sub\" ON (\"orders\".\"user_id\" = \"sub\".\"user_id\" AND \"sub\".\"active\" = $1)",
+    "RIGHT JOIN \"coupons\" AS \"cpn\" ON \"orders\".\"coupon_id\" = \"cpn\".\"id\"",
+    "FULL OUTER JOIN \"regions\" AS \"reg\" ON \"orders\".\"region_id\" = \"reg\".\"id\"",
+    "WHERE \"orders\".\"status\" = $2"
+  ],
+  "expected_params": [true, "paid"]
+}
