@@ -1,0 +1,54 @@
+{
+  "mbql": {
+    "type": "query",
+    "query": {
+      "source-table": "orders",
+      "filter": [
+        "=",
+        [
+          "field",
+          "status"
+        ],
+        "paid"
+      ],
+      "aggregation": [
+        [
+          "count"
+        ],
+        [
+          "sum",
+          [
+            "field",
+            "total"
+          ]
+        ]
+      ],
+      "breakout": [
+        [
+          "field",
+          "country"
+        ]
+      ],
+      "order-by": [
+        [
+          "desc",
+          [
+            "field",
+            "country"
+          ]
+        ]
+      ],
+      "limit": 50
+    }
+  },
+  "expected_sql_contains": [
+    "SELECT",
+    "\"country\"",
+    "COUNT(*)",
+    "SUM(\"total\")",
+    "FROM \"orders\"",
+    "WHERE \"status\" = 'paid'",
+    "GROUP BY \"country\"",
+    "LIMIT 50"
+  ]
+}

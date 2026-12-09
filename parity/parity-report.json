@@ -1,0 +1,24 @@
+{
+  "repo": "metabase-rs",
+  "upstream": "metabase/metabase (Clojure/JVM)",
+  "passed": 2,
+  "total": 2,
+  "pass_rate_pct": 100.0,
+  "live_oracle": false,
+  "cases": [
+    {
+      "id": "01_mbql_aggregation",
+      "description": "MBQL filter + group-by + count/sum aggregation -> PostgreSQL SQL",
+      "passed": true,
+      "elapsed_us": 30,
+      "detail": "SELECT \"country\", COUNT(*), SUM(\"total\") FROM \"orders\" WHERE \"status\" = 'paid' GROUP BY \"country\" LIMIT 50"
+    },
+    {
+      "id": "02_native_template_tags",
+      "description": "Native SQL optional clauses [[...]] with bound vs unbound variables",
+      "passed": true,
+      "elapsed_us": 32,
+      "detail": "SELECT id, amount FROM invoices WHERE 1=1 AND status = $1"
+    }
+  ]
+}

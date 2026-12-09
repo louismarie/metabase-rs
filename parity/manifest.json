@@ -1,0 +1,17 @@
+{
+  "repo": "metabase-rs",
+  "upstream": "metabase/metabase (Clojure/JVM)",
+  "oracle_cmd": "java -jar metabase.jar",
+  "cases": [
+    {
+      "id": "01_mbql_aggregation",
+      "description": "MBQL filter + group-by + count/sum aggregation -> PostgreSQL SQL",
+      "fixture": "fixtures/01_mbql_aggregation.json"
+    },
+    {
+      "id": "02_native_template_tags",
+      "description": "Native SQL optional clauses [[...]] with bound vs unbound variables",
+      "fixture": "fixtures/02_native_template_tags.json"
+    }
+  ]
+}
