@@ -7,10 +7,13 @@ use crate::error::QueryError;
 use crate::explain::{parse_postgres_explain_json, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::query_control::{
+    validate_statement_timeout_ms, ActiveQueryRegistry, CancelHandle, QueryExecutionOptions,
+};
 use crate::security::analyze_native_sql;
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
 use postgres::types::{private::BytesMut, FromSql, IsNull, ToSql, Type};
-use postgres::{Client, NoTls};
+use postgres::{CancelToken, Client, NoTls};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,29 +261,75 @@ fn quote_libpq_value(raw: &str) -> String {
 /// Pure-Rust live PostgreSQL database driver implementing `QueryDriver`.
 ///
 /// Wraps `postgres::Client` in a `Mutex` so the driver is `Send + Sync` and exposes the exact same
-/// `&self` execution and introspection surface as `SqliteEngine`.
+/// `&self` execution and introspection surface as `SqliteEngine`, plus out-of-band query
+/// cancellation (`CancelToken` + `pg_backend_pid()`) and per-query `SET LOCAL statement_timeout`.
 pub struct PostgresDriver {
     client: Mutex<Client>,
+    cancel_token: CancelToken,
+    backend_pid: i32,
+    config: Option<PostgresConfig>,
 }
 
 impl PostgresDriver {
     /// Connect using a `postgres://` URI or libpq key-value connection string.
     pub fn connect(conn_str: &str) -> Result<Self, QueryError> {
-        let mut cfg: postgres::Config = conn_str.parse().map_err(|e| {
-            QueryError::Database(format!("invalid postgres connection config: {e}"))
-        })?;
-        cfg.connect_timeout(Duration::from_secs(5));
-        let client = cfg
-            .connect(NoTls)
-            .map_err(|e| QueryError::Database(format!("postgres connection failed: {e}")))?;
-        Ok(Self {
-            client: Mutex::new(client),
-        })
+        let parsed_cfg = PostgresConfig::from_uri(conn_str).ok();
+        Self::connect_internal(conn_str, parsed_cfg)
     }
 
     /// Connect using structured `PostgresConfig`.
     pub fn connect_config(config: &PostgresConfig) -> Result<Self, QueryError> {
-        Self::connect(&config.to_connection_string())
+        Self::connect_internal(&config.to_connection_string(), Some(config.clone()))
+    }
+
+    fn connect_internal(
+        conn_str: &str,
+        config: Option<PostgresConfig>,
+    ) -> Result<Self, QueryError> {
+        let mut cfg: postgres::Config = conn_str.parse().map_err(|e| {
+            QueryError::Database(format!("invalid postgres connection config: {e}"))
+        })?;
+        cfg.connect_timeout(Duration::from_secs(5));
+        let mut client = cfg
+            .connect(NoTls)
+            .map_err(|e| QueryError::Database(format!("postgres connection failed: {e}")))?;
+        let cancel_token = client.cancel_token();
+        let backend_pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .and_then(|r| r.try_get(0))
+            .map_err(|e| {
+                QueryError::Database(format!("failed to read PostgreSQL backend PID: {e}"))
+            })?;
+        Ok(Self {
+            client: Mutex::new(client),
+            cancel_token,
+            backend_pid,
+            config,
+        })
+    }
+
+    /// Return the PostgreSQL server backend PID (`pg_backend_pid()`) for this connection.
+    pub fn backend_pid(&self) -> i32 {
+        self.backend_pid
+    }
+
+    /// Return a thread-safe out-of-band `CancelToken` capable of cancelling an active query on
+    /// this connection without acquiring the client mutex.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
+    }
+
+    /// Issue `SELECT pg_cancel_backend($1)` on this connection to cancel another PostgreSQL backend.
+    pub fn cancel_backend_pid(&self, target_pid: i32) -> Result<bool, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+        let row = client
+            .query_one("SELECT pg_cancel_backend($1)", &[&target_pid])
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        row.try_get::<_, bool>(0)
+            .map_err(|e| QueryError::Database(e.to_string()))
     }
 
     /// Execute raw DDL/DML SQL batches (useful for schema seeding and test fixtures).
@@ -468,6 +517,179 @@ impl PostgresDriver {
             rows_out.push(row_vals);
         }
 
+        let row_count = rows_out.len();
+        let running_time = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(DatasetResponse {
+            data: DatasetData {
+                rows: rows_out,
+                cols,
+                native_form: NativeForm {
+                    query: compiled.sql.clone(),
+                    params: compiled.params.clone(),
+                },
+            },
+            row_count,
+            status: "completed".to_string(),
+            running_time,
+        })
+    }
+
+    /// Execute a compiled PostgreSQL query inside a guarded transaction with optional
+    /// `SET LOCAL statement_timeout = '<ms>ms'`, `READ ONLY` enforcement, and live registration
+    /// in `ActiveQueryRegistry` for out-of-band cancellation (`CancelToken` / `pg_cancel_backend`).
+    pub fn execute_compiled_with_options(
+        &self,
+        compiled: &CompiledSql,
+        options: &QueryExecutionOptions,
+        registry: Option<&ActiveQueryRegistry>,
+    ) -> Result<DatasetResponse, QueryError> {
+        if compiled.dialect != Dialect::Postgres {
+            return Err(QueryError::UnsupportedDialect(format!(
+                "PostgresDriver requires postgres dialect, got {}",
+                compiled.dialect
+            )));
+        }
+
+        let timeout_ms = validate_statement_timeout_ms(options.statement_timeout_ms)?;
+
+        let active_guard = if let Some(reg) = registry {
+            let qid = options
+                .query_id
+                .clone()
+                .unwrap_or_else(|| reg.generate_query_id());
+            Some(reg.register(
+                qid,
+                options.database_id,
+                Dialect::Postgres,
+                options.user_id,
+                &compiled.sql,
+                timeout_ms,
+                Some(self.backend_pid),
+                CancelHandle::Postgres {
+                    cancel_token: Box::new(self.cancel_token.clone()),
+                    backend_pid: Some(self.backend_pid),
+                    admin_config: self.config.clone().map(Box::new),
+                },
+            )?)
+        } else {
+            None
+        };
+
+        let start = Instant::now();
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+
+        let mut tx_builder = client.build_transaction();
+        if options.read_only {
+            tx_builder = tx_builder.read_only(true);
+        }
+        let mut tx = tx_builder
+            .start()
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        if let Some(ms) = timeout_ms {
+            // `ms` is a validated `u64`, so formatting `<ms>ms` has zero SQL injection surface.
+            tx.batch_execute(&format!("SET LOCAL statement_timeout = '{ms}ms'"))
+                .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        }
+
+        let query_res: Result<(Vec<DatasetColumn>, Vec<Vec<Value>>), QueryError> = (|| {
+            let stmt = match tx.prepare(&compiled.sql) {
+                Ok(s) => s,
+                Err(err) => {
+                    let is_indeterminate = err
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code() == "42P18");
+                    if is_indeterminate && !compiled.params.is_empty() {
+                        let hint_types: Vec<Type> = compiled
+                            .params
+                            .iter()
+                            .map(default_pg_type_for_sql_value)
+                            .collect();
+                        tx.prepare_typed(&compiled.sql, &hint_types).map_err(|e2| {
+                            map_pg_exec_error(
+                                &e2,
+                                &compiled.sql,
+                                timeout_ms,
+                                active_guard.as_ref().is_some_and(|g| g.was_cancelled()),
+                            )
+                        })?
+                    } else {
+                        return Err(map_pg_exec_error(
+                            &err,
+                            &compiled.sql,
+                            timeout_ms,
+                            active_guard.as_ref().is_some_and(|g| g.was_cancelled()),
+                        ));
+                    }
+                }
+            };
+
+            let expected_types = stmt.params();
+            if compiled.params.len() != expected_types.len() {
+                return Err(QueryError::Database(format!(
+                    "parameter count mismatch: SQL expects {}, got {}",
+                    expected_types.len(),
+                    compiled.params.len()
+                )));
+            }
+
+            let bound_params: Vec<PgParam<'_>> = compiled
+                .params
+                .iter()
+                .zip(expected_types.iter())
+                .map(|(value, target_type)| PgParam { value, target_type })
+                .collect();
+            let param_refs: Vec<&(dyn ToSql + Sync)> = bound_params
+                .iter()
+                .map(|p| p as &(dyn ToSql + Sync))
+                .collect();
+
+            let rows = tx.query(&stmt, &param_refs).map_err(|e| {
+                map_pg_exec_error(
+                    &e,
+                    &compiled.sql,
+                    timeout_ms,
+                    active_guard.as_ref().is_some_and(|g| g.was_cancelled()),
+                )
+            })?;
+
+            let stmt_cols = stmt.columns();
+            let mut cols = Vec::with_capacity(stmt_cols.len());
+            for col in stmt_cols {
+                let name = col.name().to_string();
+                let base_type = pg_type_to_metabase_base_type(col.type_()).to_string();
+                cols.push(DatasetColumn {
+                    display_name: name.clone(),
+                    name,
+                    effective_type: base_type.clone(),
+                    base_type,
+                    source: "native".to_string(),
+                });
+            }
+
+            let mut rows_out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut row_vals = Vec::with_capacity(stmt_cols.len());
+                for idx in 0..stmt_cols.len() {
+                    let cell: PgCellValue = row.try_get(idx).map_err(|e| {
+                        QueryError::Database(format!("column {idx} decode error: {e}"))
+                    })?;
+                    row_vals.push(cell.0);
+                }
+                rows_out.push(row_vals);
+            }
+
+            Ok((cols, rows_out))
+        })();
+
+        // Always roll back so `SET LOCAL statement_timeout` never leaks and read-only guarantees hold.
+        let _ = tx.rollback();
+
+        let (cols, rows_out) = query_res?;
         let row_count = rows_out.len();
         let running_time = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -917,6 +1139,55 @@ impl QueryDriver for PostgresDriver {
     ) -> Result<ExplainPlanSummary, QueryError> {
         PostgresDriver::explain_compiled(self, compiled, analyze)
     }
+
+    fn execute_compiled_with_options(
+        &self,
+        compiled: &CompiledSql,
+        options: &QueryExecutionOptions,
+        registry: Option<&ActiveQueryRegistry>,
+    ) -> Result<DatasetResponse, QueryError> {
+        PostgresDriver::execute_compiled_with_options(self, compiled, options, registry)
+    }
+}
+
+fn map_pg_exec_error(
+    err: &postgres::Error,
+    sql: &str,
+    timeout_ms: Option<u64>,
+    was_cancelled: bool,
+) -> QueryError {
+    if let Some(db) = err.as_db_error() {
+        let code = db.code().code();
+        let msg_lower = db.message().to_ascii_lowercase();
+        if code == "57014" {
+            if was_cancelled || msg_lower.contains("user request") {
+                return QueryError::Cancelled(format!(
+                    "PostgreSQL query cancelled by request: {}",
+                    format_pg_error(err)
+                ));
+            }
+            if msg_lower.contains("statement timeout") || timeout_ms.is_some() {
+                let limit_note = timeout_ms
+                    .map(|ms| format!(" after {ms}ms"))
+                    .unwrap_or_default();
+                return QueryError::Timeout(format!(
+                    "PostgreSQL query aborted by statement_timeout{limit_note}: {}",
+                    format_pg_error(err)
+                ));
+            }
+            return QueryError::Cancelled(format!(
+                "PostgreSQL query cancelled: {}",
+                format_pg_error(err)
+            ));
+        }
+        if code == "25006" {
+            return QueryError::Forbidden(format!(
+                "read-only transaction rejected write statement: {}",
+                format_pg_error(err)
+            ));
+        }
+    }
+    QueryError::Database(format!("{} (sql: {sql})", format_pg_error(err)))
 }
 
 fn format_pg_error(err: &postgres::Error) -> String {

@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_pii_masking_three_dialects",
+  "description": "Dynamic SQL PII masking CTEs (email_mask, last4, sha256_hash) compiled across PG/SQLite/MySQL + live SQLite execution"
+}

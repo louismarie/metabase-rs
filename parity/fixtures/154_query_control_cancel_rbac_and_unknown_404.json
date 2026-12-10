@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_cancel_rbac_and_404",
+  "description": "Active query cancellation returns 404 on unknown query_id, rejects adversarial query_ids, and tracks user ownership"
+}

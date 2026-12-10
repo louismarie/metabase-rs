@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_sqlite_timeout_504",
+  "description": "Live SQLite statement_timeout guard aborts runaway recursive CTE within deadline -> QueryError::Timeout (HTTP 504)"
+}

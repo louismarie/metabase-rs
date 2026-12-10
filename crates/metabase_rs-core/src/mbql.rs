@@ -375,6 +375,42 @@ pub fn compile_mbql_with_ctes_and_masks(
     })
 }
 
+/// Deterministic bundle containing identical MBQL compiled across all three supported SQL dialects
+/// (`postgres`, `sqlite`, `mysql`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MultiDialectCompiledSql {
+    pub dialects: BTreeMap<String, CompiledSql>,
+}
+
+impl MultiDialectCompiledSql {
+    pub fn get(&self, dialect: Dialect) -> Option<&CompiledSql> {
+        self.dialects.get(&dialect.to_string())
+    }
+}
+
+/// Compile a single MBQL AST cleanly across all three supported SQL dialects
+/// (`PostgreSQL`, `SQLite`, and `MySQL/MariaDB`) in deterministic `BTreeMap` order.
+pub fn compile_mbql_all_dialects(mbql: &Value) -> Result<MultiDialectCompiledSql, QueryError> {
+    compile_mbql_all_dialects_with_ctes_and_masks(mbql, &[], &[], &BTreeMap::new())
+}
+
+/// Compile a single MBQL AST (with optional model CTEs and PII masking policies) across
+/// `PostgreSQL`, `SQLite`, and `MySQL/MariaDB`.
+pub fn compile_mbql_all_dialects_with_ctes_and_masks(
+    mbql: &Value,
+    model_ctes: &[ModelCte],
+    masks: &[ActiveColumnMask],
+    table_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<MultiDialectCompiledSql, QueryError> {
+    let mut dialects = BTreeMap::new();
+    for dialect in Dialect::all() {
+        let compiled =
+            compile_mbql_with_ctes_and_masks(mbql, dialect, model_ctes, masks, table_columns)?;
+        dialects.insert(dialect.to_string(), compiled);
+    }
+    Ok(MultiDialectCompiledSql { dialects })
+}
+
 /// Convenience helper targeting PostgreSQL.
 pub fn compile_mbql_to_postgres(mbql: &Value) -> Result<CompiledSql, QueryError> {
     compile_mbql(mbql, Dialect::Postgres)
@@ -1297,23 +1333,23 @@ fn compile_query_inner(
         }
     }
 
-    // 7. Compile LIMIT and optional OFFSET.
-    if let Some(limit_val) = q.get("limit") {
-        if !limit_val.is_null() {
-            let limit = limit_val.as_u64().ok_or_else(|| {
-                QueryError::InvalidMbql("'limit' must be a non-negative integer".into())
-            })?;
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
-    }
-    if let Some(offset_val) = q.get("offset") {
-        if !offset_val.is_null() {
-            let offset = offset_val.as_u64().ok_or_else(|| {
+    // 7. Compile LIMIT and optional OFFSET using dialect-safe syntax
+    //    (SQLite requires `LIMIT -1 OFFSET N`, MySQL requires `LIMIT 18446744073709551615 OFFSET N`).
+    let limit = match q.get("limit") {
+        Some(limit_val) if !limit_val.is_null() => Some(limit_val.as_u64().ok_or_else(|| {
+            QueryError::InvalidMbql("'limit' must be a non-negative integer".into())
+        })?),
+        _ => None,
+    };
+    let offset = match q.get("offset") {
+        Some(offset_val) if !offset_val.is_null() => {
+            Some(offset_val.as_u64().ok_or_else(|| {
                 QueryError::InvalidMbql("'offset' must be a non-negative integer".into())
-            })?;
-            sql.push_str(&format!(" OFFSET {offset}"));
+            })?)
         }
-    }
+        _ => None,
+    };
+    sql.push_str(&ctx.dialect.limit_offset_clause(limit, offset));
 
     Ok(sql)
 }
@@ -2406,6 +2442,35 @@ fn compile_filter(
             }
             let inner_sql = compile_filter(&Value::Array(inner_arr), scope, ctx, depth + 1)?;
             Ok(format!("NOT ({inner_sql})"))
+        }
+        "regex" | "does-not-match-regex" => {
+            let lhs = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' filter missing target field"))
+            })?;
+            let pattern = arr.get(2).and_then(Value::as_str).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' filter requires a regex pattern string"))
+            })?;
+            if pattern.contains('\0') {
+                return Err(QueryError::InvalidMbql(format!(
+                    "'{op}' filter pattern cannot contain NUL bytes"
+                )));
+            }
+            let case_sensitive = arr
+                .get(3)
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("case-sensitive"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let lhs_sql = compile_filter_operand(lhs, scope, ctx, depth + 1)?;
+            let pat_ph = ctx.bind(SqlValue::Text(pattern.to_string()));
+            let expr = ctx
+                .dialect
+                .regex_match_filter_expr(&lhs_sql, &pat_ph, case_sensitive);
+            if op == "does-not-match-regex" {
+                Ok(format!("NOT ({expr})"))
+            } else {
+                Ok(expr)
+            }
         }
         "is-empty" => {
             let lhs = arr.get(1).ok_or_else(|| {

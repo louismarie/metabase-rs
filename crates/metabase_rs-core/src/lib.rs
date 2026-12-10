@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod cache;
 pub mod catalog;
+pub mod charts;
 pub mod csv_upload;
 pub mod dashboard_exec;
 pub mod dialect;
@@ -21,6 +22,8 @@ pub mod nl_query;
 pub mod permissions_graph;
 pub mod pivot;
 pub mod postgres_driver;
+pub mod query_control;
+pub mod regex_lite;
 pub mod revisions;
 pub mod sandbox;
 pub mod security;
@@ -46,6 +49,11 @@ pub use catalog::{
     DatabaseMetadata, DatabaseRecord, FieldMetadata, ParameterMapping, PermissionGroup,
     PermissionLevel, PreparedQuery, SessionRecord, TableMetadata, UserRecord, ADMIN_GROUP_ID,
     ALL_USERS_GROUP_ID, DEFAULT_SESSION_TTL_SECS, NATIVE_PERMISSION_TARGET,
+};
+pub use charts::{
+    escape_xml, infer_chart_type, render_dataset_svg, ChartOptions, ChartTheme, ChartType,
+    DEFAULT_CHART_HEIGHT, DEFAULT_CHART_WIDTH, MAX_CHART_HEIGHT, MAX_CHART_WIDTH, MIN_CHART_HEIGHT,
+    MIN_CHART_WIDTH,
 };
 pub use csv_upload::{
     ingest_csv_postgres, ingest_csv_sqlite, parse_and_infer_csv, sanitize_sql_identifier,
@@ -94,11 +102,12 @@ pub use masking::{
     ActiveColumnMask, ColumnMaskingPolicy, MaskingStrategy, MASKED_CTE_PREFIX,
 };
 pub use mbql::{
-    apply_drill_through, build_drill_through_query, compile_mbql, compile_mbql_to_postgres,
+    apply_drill_through, build_drill_through_query, compile_mbql, compile_mbql_all_dialects,
+    compile_mbql_all_dialects_with_ctes_and_masks, compile_mbql_to_postgres,
     compile_mbql_with_ctes, compile_mbql_with_ctes_and_masks, compile_pivot_mbql,
     compile_pivot_mbql_with_ctes, compile_pivot_mbql_with_ctes_and_masks,
     compute_pivot_grouping_sets, extract_mbql_tables, resolve_mbql_ids, resolve_pivot_axes,
-    DrillThroughAction, ModelCte, ModelCteSource,
+    DrillThroughAction, ModelCte, ModelCteSource, MultiDialectCompiledSql,
 };
 pub use metrics::{normalize_route_label, MetricsRegistry, QUERY_LATENCY_BUCKETS_SECS};
 pub use model_persistence::{
@@ -127,6 +136,12 @@ pub use postgres_driver::{
     encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, pg_type_name_to_base_type,
     pg_type_to_metabase_base_type, PostgresConfig, PostgresDriver,
 };
+pub use query_control::{
+    validate_query_id, validate_statement_timeout_ms, ActiveQueryGuard, ActiveQueryInfo,
+    ActiveQueryRegistry, CancelHandle, CancelQueryResult, QueryExecutionOptions,
+    DEFAULT_STATEMENT_TIMEOUT_MS, MAX_QUERY_ID_LEN, MAX_STATEMENT_TIMEOUT_MS,
+};
+pub use regex_lite::{regex_find_first, regex_is_match};
 pub use revisions::{
     diff_card_snapshots, diff_dashboard_snapshots, parse_snapshot_dashcards, snapshot_card,
     snapshot_dashboard, RevertEntityInput, RevisionEntityType, RevisionRecord, UpdateCardInput,

@@ -5,9 +5,9 @@ mod ui;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
-    compile_dataset_request, dataset_to_csv, dataset_to_json, dataset_to_xlsx,
-    export_catalog_to_yaml_dir, import_catalog_from_yaml_dir, Catalog, Dialect, PostgresDriver,
-    QueryDriver, SqliteEngine,
+    compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir, Catalog, Dialect,
+    PostgresDriver, QueryDriver, SqliteEngine,
 };
 use serde_json::Value;
 use server::ServerConfig;
@@ -35,16 +35,7 @@ enum DialectArg {
     Postgres,
     Sqlite,
     Mysql,
-}
-
-impl From<DialectArg> for Dialect {
-    fn from(value: DialectArg) -> Self {
-        match value {
-            DialectArg::Postgres => Self::Postgres,
-            DialectArg::Sqlite => Self::Sqlite,
-            DialectArg::Mysql => Self::Mysql,
-        }
-    }
+    All,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -120,6 +111,9 @@ enum Command {
         /// HS256 signing secret for static JWT embedding (or METABASE_RS_EMBEDDING_SECRET env var)
         #[arg(long)]
         embedding_secret: Option<String>,
+        /// Optional default per-query statement timeout in milliseconds (PostgreSQL SET LOCAL statement_timeout / SQLite interrupt)
+        #[arg(long)]
+        statement_timeout_ms: Option<u64>,
     },
     /// Export collections, models, cards, dashboards, sandboxes & alerts to a secret-free GitOps YAML tree
     ExportCatalog {
@@ -154,8 +148,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let raw = fs::read_to_string(&mbql)?;
             let query_json: Value = serde_json::from_str(&raw)?;
             let target = query_json.get("mbql").unwrap_or(&query_json);
-            let compiled = compile_dataset_request(target, dialect.into())?;
-            println!("{}", serde_json::to_string_pretty(&compiled)?);
+            match dialect {
+                DialectArg::All => {
+                    let compiled = compile_mbql_all_dialects(target)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Postgres => {
+                    let compiled = compile_dataset_request(target, Dialect::Postgres)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Sqlite => {
+                    let compiled = compile_dataset_request(target, Dialect::Sqlite)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Mysql => {
+                    let compiled = compile_dataset_request(target, Dialect::Mysql)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+            }
         }
         Some(Command::Query {
             db,
@@ -208,6 +218,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cache_ttl,
             no_auth,
             embedding_secret,
+            statement_timeout_ms,
         }) => {
             if db.is_none() && pg_url.is_none() {
                 return Err(
@@ -218,6 +229,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let resolved_embed_secret = embedding_secret
                 .or_else(|| std::env::var("METABASE_RS_EMBEDDING_SECRET").ok())
                 .filter(|s| !s.trim().is_empty());
+            let resolved_timeout = statement_timeout_ms.or_else(|| {
+                std::env::var("METABASE_RS_STATEMENT_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
             let config = ServerConfig {
                 db_path: db,
                 pg_url,
@@ -230,6 +246,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cache_max_entries: 512,
                 require_auth: !no_auth,
                 embedding_secret_key: resolved_embed_secret,
+                statement_timeout_ms: resolved_timeout,
             };
             server::serve(&config)?;
         }
@@ -387,6 +404,158 @@ mod tests {
         let parsed: Value = serde_json::from_str(json_body).expect("json");
         assert_eq!(parsed["status"], "completed");
         assert_eq!(parsed["data"]["rows"], json!([["Widget"], ["Gadget"]]));
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn http_pass9_compile_cancel_timeout_and_svg_charts() {
+        let db_path = temp_sqlite_db("pass9");
+        let state = ServerState::in_memory_for_db(&db_path, false).expect("state");
+
+        // 1. Upgraded zero-CDN UI
+        let ui_resp = route_request(&make_req("GET", "/", b"", None), &state);
+        assert_eq!(ui_resp.status_code, 200);
+        let ui_html = String::from_utf8(ui_resp.body).expect("utf8");
+        assert!(ui_html.contains("/api/dataset/compile"));
+        assert!(ui_html.contains("/api/dataset/active"));
+        assert!(ui_html.contains("/api/dataset/cancel/"));
+        assert!(ui_html.contains("/api/dataset/chart.svg"));
+        assert!(!ui_html.contains("cdn.jsdelivr.net"));
+        assert!(!ui_html.contains("unpkg.com"));
+
+        // 2. Multi-dialect compiler endpoint (PG + SQLite + MySQL)
+        let compile_payload = serde_json::to_vec(&json!({
+            "dialect": "all",
+            "mbql": {
+                "type": "query",
+                "query": {
+                    "source-table": "items",
+                    "filter": ["=", ["field", "name"], "Widget"],
+                    "offset": 1
+                }
+            }
+        }))
+        .expect("payload");
+        let comp_resp = route_request(
+            &make_req("POST", "/api/dataset/compile", &compile_payload, None),
+            &state,
+        );
+        assert_eq!(comp_resp.status_code, 200);
+        let comp_json: Value = serde_json::from_slice(&comp_resp.body).expect("compile json");
+        assert!(comp_json["dialects"]["postgres"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("\"items\" WHERE \"name\" = $1 OFFSET 1"));
+        assert!(comp_json["dialects"]["sqlite"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("LIMIT -1 OFFSET 1"));
+        assert!(comp_json["dialects"]["mysql"]["sql"]
+            .as_str()
+            .unwrap()
+            .contains("`items` WHERE `name` = ? LIMIT 18446744073709551615 OFFSET 1"));
+
+        // 3. Create card & render native SVG chart (`GET /api/card/:id/chart.svg`)
+        let card_body = serde_json::to_vec(&json!({
+            "name": "Items <script>alert(1)</script> Pricing",
+            "database_id": 1,
+            "display": "bar",
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "items",
+                    "fields": [["field", "name"], ["field", "price"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            }
+        }))
+        .expect("card body");
+        let card_resp = route_request(&make_req("POST", "/api/card", &card_body, None), &state);
+        assert_eq!(card_resp.status_code, 200);
+        let card_id = serde_json::from_slice::<Value>(&card_resp.body).expect("card")["id"]
+            .as_i64()
+            .expect("card id");
+
+        for chart_type in ["bar", "line", "area", "pie", "donut", "kpi_sparkline"] {
+            let mut svg_req = make_req("GET", &format!("/api/card/{card_id}/chart.svg"), b"", None);
+            svg_req
+                .query_params
+                .insert("type".to_string(), chart_type.to_string());
+            let svg_resp = route_request(&svg_req, &state);
+            assert_eq!(svg_resp.status_code, 200);
+            assert_eq!(svg_resp.content_type, "image/svg+xml; charset=utf-8");
+            assert!(svg_resp
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k == "Content-Security-Policy" && v.contains("default-src 'none'")));
+            let svg = String::from_utf8(svg_resp.body).expect("svg utf8");
+            assert!(svg.starts_with("<svg "));
+            assert!(svg.ends_with("</svg>"));
+            assert!(!svg.contains("<script>"));
+            assert!(svg.contains("&lt;script&gt;"));
+        }
+
+        // 4. Signed JWT embedded card SVG (`GET /api/embed/card/:jwt/chart.svg`)
+        let sign_body = serde_json::to_vec(&json!({
+            "resource": {"card": card_id},
+            "params": {},
+            "exp_secs": 300
+        }))
+        .expect("sign");
+        let sign_resp = route_request(
+            &make_req("POST", "/api/embed/sign", &sign_body, None),
+            &state,
+        );
+        assert_eq!(sign_resp.status_code, 200);
+        let token = serde_json::from_slice::<Value>(&sign_resp.body).expect("tok")["token"]
+            .as_str()
+            .expect("token str")
+            .to_string();
+        let mut embed_svg_req = make_req(
+            "GET",
+            &format!("/api/embed/card/{token}/chart.svg"),
+            b"",
+            None,
+        );
+        embed_svg_req
+            .query_params
+            .insert("type".to_string(), "donut".to_string());
+        let embed_svg_resp = route_request(&embed_svg_req, &state);
+        assert_eq!(embed_svg_resp.status_code, 200);
+        let embed_svg = String::from_utf8(embed_svg_resp.body).expect("embed svg");
+        assert!(embed_svg.contains("data-chart-type=\"donut\""));
+
+        // 5. Active queries listing & unknown cancel -> 404
+        let active_resp = route_request(&make_req("GET", "/api/dataset/active", b"", None), &state);
+        assert_eq!(active_resp.status_code, 200);
+        let active_json: Value = serde_json::from_slice(&active_resp.body).expect("active json");
+        assert_eq!(active_json["count"], 0);
+
+        let cancel_404 = route_request(
+            &make_req("DELETE", "/api/dataset/cancel/q_nonexistent", b"", None),
+            &state,
+        );
+        assert_eq!(cancel_404.status_code, 404);
+
+        // 6. SQLite statement_timeout -> HTTP 504 Gateway Timeout on runaway recursive CTE
+        let heavy_payload = serde_json::to_vec(&json!({
+            "database": 1,
+            "type": "native",
+            "statement_timeout_ms": 40,
+            "native": {
+                "query": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 20000000) SELECT SUM(x) FROM cnt"
+            }
+        }))
+        .expect("heavy");
+        let timeout_resp = route_request(
+            &make_req("POST", "/api/dataset", &heavy_payload, None),
+            &state,
+        );
+        assert_eq!(timeout_resp.status_code, 504);
+        let timeout_json: Value = serde_json::from_slice(&timeout_resp.body).expect("timeout json");
+        assert_eq!(timeout_json["status"], "timeout");
 
         let _ = std::fs::remove_file(&db_path);
     }

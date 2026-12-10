@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_conditional_having_percentile",
+  "description": "Conditional aggs (count-where, sum-where, share), median, percentile(0.75), and HAVING across PG/SQLite/MySQL + live SQLite"
+}

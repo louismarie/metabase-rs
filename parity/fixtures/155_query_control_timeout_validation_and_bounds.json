@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_timeout_validation_bounds",
+  "description": "statement_timeout_ms validation rejects 0ms and >600,000ms overflow while accepting bounded safe values"
+}

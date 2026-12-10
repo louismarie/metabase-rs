@@ -2,25 +2,27 @@ use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, apply_parameters_with_defs, ask_question_with_driver,
     build_drill_through_query, build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
-    dataset_to_csv, dataset_to_json, dataset_to_xlsx, embed_params_to_supplied_list,
-    evaluate_alert, evaluate_alert_at, execute_federated_query, extract_pivot_axes_from_request,
-    generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
-    hash_session_token, ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary,
-    now_unix_secs, params_for_dashcard, parse_and_infer_csv, persist_model_postgres,
-    persist_model_sqlite, refresh_model_postgres, refresh_model_sqlite, resolve_embed_params,
+    compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv, dataset_to_json,
+    dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at,
+    execute_federated_query, extract_pivot_axes_from_request, generate_session_token,
+    generate_xray_dashboard, get_collection_permission_graph, hash_session_token, infer_chart_type,
+    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, now_unix_secs,
+    params_for_dashcard, parse_and_infer_csv, persist_model_postgres, persist_model_sqlite,
+    refresh_model_postgres, refresh_model_sqlite, render_dataset_svg, resolve_embed_params,
     resolve_embed_user, sign_embed_token, unpersist_model_postgres, unpersist_model_sqlite,
-    update_collection_permission_graph, validate_json_nesting_depth, verify_embed_token_for_card,
-    verify_embed_token_for_dashboard, AddDashcardInput, AlertChannelType, AskDatasetRequest,
-    Catalog, ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
-    CreateSnippetInput, CronSchedule, CrossFilterSelection, CsvUploadLimits,
+    update_collection_permission_graph, validate_json_nesting_depth, validate_query_id,
+    validate_statement_timeout_ms, verify_embed_token_for_card, verify_embed_token_for_dashboard,
+    ActiveQueryRegistry, AddDashcardInput, AlertChannelType, AskDatasetRequest, Catalog,
+    ChartOptions, ChartTheme, ChartType, ColumnMaskingPolicy, CreateAlertInput, CreateCardInput,
+    CreateDashboardInput, CreateSnippetInput, CronSchedule, CrossFilterSelection, CsvUploadLimits,
     DashboardExecutionResponse, DashcardExecutionResult, DatabaseRecord, DatasetResponse, Dialect,
     DrillThroughAction, EmbedResource, EmbedTokenClaims, EmbeddedCardExecutionResponse,
     FederatedQueryRequest, HttpWebhookSink, MaskingStrategy, MetricsRegistry, NotificationSink,
     PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryDriver,
-    QueryError, RecordingSink, RevertEntityInput, ScheduledAlertRun, SqliteEngine,
-    TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput, UpdatePermissionGraphInput,
-    UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
-    MAX_JSON_NESTING_DEPTH,
+    QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput, ScheduledAlertRun,
+    SqliteEngine, TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput,
+    UpdatePermissionGraphInput, UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID,
+    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -51,6 +53,7 @@ pub struct ServerConfig {
     pub cache_max_entries: usize,
     pub require_auth: bool,
     pub embedding_secret_key: Option<String>,
+    pub statement_timeout_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -68,6 +71,7 @@ impl ServerConfig {
             cache_max_entries: 512,
             require_auth: true,
             embedding_secret_key: None,
+            statement_timeout_ms: None,
         }
     }
 }
@@ -149,6 +153,8 @@ pub struct ServerState {
     pub dashboard_cache: RwLock<BTreeMap<i64, metabase_rs_core::DashboardRecord>>,
     pub alert_sink: RecordingSink,
     pub metrics: MetricsRegistry,
+    pub active_queries: Arc<ActiveQueryRegistry>,
+    pub default_statement_timeout_ms: Option<u64>,
     audit_writer: Option<AsyncAuditWriter>,
     pub default_db_id: i64,
     pub require_auth: bool,
@@ -285,6 +291,8 @@ impl ServerState {
             dashboard_cache: RwLock::new(BTreeMap::new()),
             alert_sink: RecordingSink::new(),
             metrics: MetricsRegistry::new(),
+            active_queries: Arc::new(ActiveQueryRegistry::new()),
+            default_statement_timeout_ms: config.statement_timeout_ms,
             audit_writer,
             default_db_id: default_db_id.unwrap_or(1),
             require_auth: config.require_auth,
@@ -471,6 +479,16 @@ impl HttpResponse {
                 413,
                 "Payload Too Large",
                 &json!({"status": "failed", "error": msg}),
+            ),
+            QueryError::Timeout(msg) => Self::json(
+                504,
+                "Gateway Timeout",
+                &json!({"status": "timeout", "error": msg}),
+            ),
+            QueryError::Cancelled(msg) => Self::json(
+                499,
+                "Client Closed Request",
+                &json!({"status": "cancelled", "error": msg}),
             ),
             other => Self::json(
                 400,
@@ -746,6 +764,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", ["api", "embed", "card", jwt_token, "xlsx"]) => {
             return handle_embed_card(jwt_token, req, state, DatasetExport::Xlsx);
         }
+        ("GET", ["api", "embed", "card", jwt_token, "chart.svg"]) => {
+            return handle_embed_card_svg(jwt_token, req, state);
+        }
         _ => {}
     }
 
@@ -900,6 +921,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             state,
             DatasetExport::Xlsx,
         ),
+        ("GET", ["api", "card", id_str, "chart.svg"]) => {
+            handle_card_chart_svg(id_str, current_user.as_ref(), req, state)
+        }
 
         // Alerts / Pulses
         ("GET", ["api", "alert"]) => handle_list_alerts(state),
@@ -979,13 +1003,22 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_delete_snippet(id_str, current_user.as_ref(), state)
         }
 
-        // Dataset query, explain advisor, pivot, interactive drill-through & exports
-        ("POST", ["api", "dataset"]) => execute_http_dataset(
-            current_user.as_ref(),
-            &req.body,
-            state,
-            DatasetExport::Contract,
-        ),
+        // Dataset query, multi-dialect compiler, active cancel, explain advisor, pivot, drill-through, SVG & exports
+        ("POST", ["api", "dataset"]) => {
+            execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Contract)
+        }
+        ("POST", ["api", "dataset", "compile"]) => {
+            handle_compile_dataset(current_user.as_ref(), &req.body)
+        }
+        ("GET", ["api", "dataset", "active"]) => {
+            handle_list_active_queries(current_user.as_ref(), state)
+        }
+        ("DELETE", ["api", "dataset", "cancel", query_id]) => {
+            handle_cancel_dataset_query(query_id, current_user.as_ref(), state)
+        }
+        ("POST", ["api", "dataset", "chart.svg"]) => {
+            handle_dataset_chart_svg(current_user.as_ref(), req, state)
+        }
         ("POST", ["api", "dataset", "explain"]) => {
             handle_explain_dataset(current_user.as_ref(), &req.body, state)
         }
@@ -1002,13 +1035,13 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_drill_through(current_user.as_ref(), &req.body, state)
         }
         ("POST", ["api", "dataset", "json"]) => {
-            execute_http_dataset(current_user.as_ref(), &req.body, state, DatasetExport::Json)
+            execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Json)
         }
         ("POST", ["api", "dataset", "csv"]) => {
-            execute_http_dataset(current_user.as_ref(), &req.body, state, DatasetExport::Csv)
+            execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Csv)
         }
         ("POST", ["api", "dataset", "xlsx"]) => {
-            execute_http_dataset(current_user.as_ref(), &req.body, state, DatasetExport::Xlsx)
+            execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Xlsx)
         }
 
         // Cache metrics & explicit invalidation
@@ -1935,10 +1968,18 @@ fn handle_evaluate_alert(
         (alert, card, db, prepared)
     };
 
-    let dataset = match execute_prepared_on_db(&db, &prepared) {
-        Ok(ds) => ds,
-        Err(err) => return HttpResponse::from_error(err),
+    let exec_opts = QueryExecutionOptions {
+        statement_timeout_ms: state.default_statement_timeout_ms,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(db.id),
+        ..Default::default()
     };
+    let dataset =
+        match execute_prepared_on_db(&db, &prepared, &exec_opts, Some(&state.active_queries)) {
+            Ok(ds) => ds,
+            Err(err) => return HttpResponse::from_error(err),
+        };
 
     let eval_res = if alert.channel_type == AlertChannelType::Webhook
         && alert.channel_target.starts_with("http://")
@@ -2434,7 +2475,14 @@ fn handle_pivot_dataset(
     let (dataset, cache_status) = if let Some(hit) = cached {
         (hit, "HIT")
     } else {
-        match execute_prepared_on_db(&db, &prepared) {
+        let exec_opts = QueryExecutionOptions {
+            statement_timeout_ms: state.default_statement_timeout_ms,
+            read_only: true,
+            user_id: user.map(|u| u.id),
+            database_id: Some(db.id),
+            ..Default::default()
+        };
+        match execute_prepared_on_db(&db, &prepared, &exec_opts, Some(&state.active_queries)) {
             Ok(fresh) => {
                 if let Ok(mut cache) = state.cache.lock() {
                     cache.put(prepared.cache_key.clone(), fresh.clone());
@@ -3100,7 +3148,14 @@ fn execute_dashboard_http_inner(
         let (ds_res, cache_label) = if let Some(hit) = cached {
             (Ok(hit), "HIT")
         } else {
-            match execute_prepared_on_db(&db, &prepared) {
+            let exec_opts = QueryExecutionOptions {
+                statement_timeout_ms: state.default_statement_timeout_ms,
+                read_only: true,
+                user_id: user.map(|u| u.id),
+                database_id: Some(db.id),
+                ..Default::default()
+            };
+            match execute_prepared_on_db(&db, &prepared, &exec_opts, Some(&state.active_queries)) {
                 Ok(fresh) => {
                     if let Ok(mut cache) = state.cache.lock() {
                         cache.put(prepared.cache_key.clone(), fresh.clone());
@@ -3631,10 +3686,18 @@ fn handle_evaluate_due_alerts(
             (card, db, prepared)
         };
 
-        let dataset = match execute_prepared_on_db(&db, &prepared) {
-            Ok(ds) => ds,
-            Err(err) => return HttpResponse::from_error(err),
+        let exec_opts = QueryExecutionOptions {
+            statement_timeout_ms: state.default_statement_timeout_ms,
+            read_only: true,
+            user_id: user.map(|u| u.id),
+            database_id: Some(db.id),
+            ..Default::default()
         };
+        let dataset =
+            match execute_prepared_on_db(&db, &prepared, &exec_opts, Some(&state.active_queries)) {
+                Ok(ds) => ds,
+                Err(err) => return HttpResponse::from_error(err),
+            };
 
         let eval_res = if alert.channel_type == AlertChannelType::Webhook
             && alert.channel_target.starts_with("http://")
@@ -3795,11 +3858,11 @@ enum DatasetExport {
 
 fn execute_http_dataset(
     user: Option<&UserRecord>,
-    body: &[u8],
+    req: &HttpRequest,
     state: &ServerState,
     export: DatasetExport,
 ) -> HttpResponse {
-    let req_json: Value = match parse_json_body(body) {
+    let req_json: Value = match parse_json_body(&req.body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -3807,22 +3870,73 @@ fn execute_http_dataset(
         .get("database")
         .and_then(Value::as_i64)
         .unwrap_or(state.default_db_id);
-    execute_dataset_value(user, db_id, &req_json, state, export)
+
+    let raw_query_id = req_json
+        .get("query_id")
+        .and_then(Value::as_str)
+        .or_else(|| req.headers.get("x-metabase-query-id").map(String::as_str));
+    let query_id = match raw_query_id {
+        Some(raw) if !raw.trim().is_empty() => match validate_query_id(raw) {
+            Ok(id) => Some(id),
+            Err(err) => return HttpResponse::from_error(err),
+        },
+        _ => None,
+    };
+
+    let raw_timeout = req_json
+        .get("statement_timeout_ms")
+        .or_else(|| req_json.get("timeout_ms"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            req.headers
+                .get("x-metabase-timeout-ms")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
+    let bypass_cache = query_id.is_some()
+        || raw_timeout.is_some()
+        || req_json
+            .get("nocache")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let effective_timeout =
+        match validate_statement_timeout_ms(raw_timeout.or(state.default_statement_timeout_ms)) {
+            Ok(ms) => ms,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+
+    let options = QueryExecutionOptions {
+        query_id,
+        statement_timeout_ms: effective_timeout,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(db_id),
+    };
+    execute_dataset_value_with_options(
+        user,
+        db_id,
+        &req_json,
+        state,
+        export,
+        &options,
+        bypass_cache,
+    )
 }
 
 fn execute_prepared_on_db(
     db: &DatabaseRecord,
     prepared: &PreparedQuery,
+    options: &QueryExecutionOptions,
+    registry: Option<&ActiveQueryRegistry>,
 ) -> Result<DatasetResponse, QueryError> {
     match db.engine.to_ascii_lowercase().as_str() {
         "sqlite" | "sqlite3" => {
             let engine = SqliteEngine::open(&db.path)?;
-            engine.execute_compiled(&prepared.compiled)
+            engine.execute_compiled_with_options(&prepared.compiled, options, registry)
         }
         "postgres" | "postgresql" | "pg" => {
             let pg_cfg = PostgresConfig::from_details(&db.details)?;
             let driver = PostgresDriver::connect_config(&pg_cfg)?;
-            driver.execute_compiled(&prepared.compiled)
+            driver.execute_compiled_with_options(&prepared.compiled, options, registry)
         }
         other => Err(QueryError::UnsupportedDialect(format!(
             "unsupported execution engine: {other}"
@@ -3837,6 +3951,46 @@ fn execute_dataset_value(
     state: &ServerState,
     export: DatasetExport,
 ) -> HttpResponse {
+    let options = QueryExecutionOptions {
+        query_id: None,
+        statement_timeout_ms: state.default_statement_timeout_ms,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(db_id),
+    };
+    execute_dataset_value_with_options(user, db_id, req_json, state, export, &options, false)
+}
+
+fn execute_dataset_value_with_options(
+    user: Option<&UserRecord>,
+    db_id: i64,
+    req_json: &Value,
+    state: &ServerState,
+    export: DatasetExport,
+    options: &QueryExecutionOptions,
+    bypass_cache: bool,
+) -> HttpResponse {
+    match execute_dataset_result_with_options(user, db_id, req_json, state, options, bypass_cache) {
+        Ok((dataset, cache_status, qid)) => {
+            let mut resp = format_dataset_response(&dataset, export)
+                .with_header("X-Metabase-Cache", cache_status);
+            if let Some(id) = qid {
+                resp = resp.with_header("X-Metabase-Query-Id", id);
+            }
+            resp
+        }
+        Err(resp) => resp,
+    }
+}
+
+fn execute_dataset_result_with_options(
+    user: Option<&UserRecord>,
+    db_id: i64,
+    req_json: &Value,
+    state: &ServerState,
+    options: &QueryExecutionOptions,
+    bypass_cache: bool,
+) -> Result<(DatasetResponse, &'static str, Option<String>), HttpResponse> {
     let t0 = Instant::now();
     // 0. Fast-path per-user cache lookup (strictly keyed by user_id + db_id + canonical request;
     //    entries are only inserted AFTER RBAC & sandbox authorization, and any permission,
@@ -3846,39 +4000,41 @@ fn execute_dataset_value(
         user.map(|u| u.id).unwrap_or(0),
         serde_json::to_string(req_json).unwrap_or_default()
     );
-    if let Some(hit) = state.cache.lock().ok().and_then(|mut c| c.get(&fast_key)) {
-        let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        state.metrics.record_query_ok(true, dur_us);
-        state.record_audit(
-            user.map(|u| u.id),
-            "dataset_query",
-            Some(db_id),
-            Some("database"),
-            Some(&db_id.to_string()),
-            json!({
-                "cache": "HIT",
-                "row_count": hit.row_count,
-                "group_ids": user.map(|u| &u.group_ids),
-            }),
-            "ok",
-            0,
-        );
-        return format_dataset_response(&hit, export).with_header("X-Metabase-Cache", "HIT");
+    if !bypass_cache {
+        if let Some(hit) = state.cache.lock().ok().and_then(|mut c| c.get(&fast_key)) {
+            let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics.record_query_ok(true, dur_us);
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset_query",
+                Some(db_id),
+                Some("database"),
+                Some(&db_id.to_string()),
+                json!({
+                    "cache": "HIT",
+                    "row_count": hit.row_count,
+                    "group_ids": user.map(|u| &u.group_ids),
+                }),
+                "ok",
+                0,
+            );
+            return Ok((hit, "HIT", None));
+        }
     }
 
     // 1. Resolve database engine + enforce RBAC, saved models & row/field sandboxing BEFORE execution.
     let (db, prepared) = {
         let catalog = match state.catalog.lock() {
             Ok(c) => c,
-            Err(_) => return internal_error("catalog lock poisoned"),
+            Err(_) => return Err(internal_error("catalog lock poisoned")),
         };
         let db = match catalog.get_database(db_id) {
             Ok(d) => d,
-            Err(err) => return HttpResponse::from_error(err),
+            Err(err) => return Err(HttpResponse::from_error(err)),
         };
         let dialect = match Dialect::from_name(&db.engine) {
             Ok(d) => d,
-            Err(err) => return HttpResponse::from_error(err),
+            Err(err) => return Err(HttpResponse::from_error(err)),
         };
         let prepared = match catalog.authorize_and_prepare_query(user, db_id, req_json, dialect) {
             Ok(p) => p,
@@ -3900,20 +4056,24 @@ fn execute_dataset_value(
                 } else {
                     state.metrics.record_query_error(dur_us);
                 }
-                return HttpResponse::from_error(err);
+                return Err(HttpResponse::from_error(err));
             }
         };
         (db, prepared)
     };
 
     // 2. Check tenant-isolated canonical LRU TTL cache (shares hits across same-sandbox users).
-    let cached = state
-        .cache
-        .lock()
-        .ok()
-        .and_then(|mut c| c.get(&prepared.cache_key));
+    let cached = if bypass_cache {
+        None
+    } else {
+        state
+            .cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&prepared.cache_key))
+    };
 
-    let (dataset, cache_status) = if let Some(hit) = cached {
+    if let Some(hit) = cached {
         if let Ok(mut cache) = state.cache.lock() {
             cache.put(fast_key, hit.clone());
         }
@@ -3935,42 +4095,436 @@ fn execute_dataset_value(
             "ok",
             i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
         );
-        (hit, "HIT")
-    } else {
-        let fresh = match execute_prepared_on_db(&db, &prepared) {
-            Ok(res) => res,
-            Err(err) => {
-                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                state.metrics.record_query_error(dur_us);
-                return HttpResponse::from_error(err);
-            }
-        };
+        return Ok((hit, "HIT", None));
+    }
+
+    let mut effective_opts = options.clone();
+    let assigned_qid = effective_opts
+        .query_id
+        .clone()
+        .unwrap_or_else(|| state.active_queries.generate_query_id());
+    effective_opts.query_id = Some(assigned_qid.clone());
+
+    let fresh = match execute_prepared_on_db(
+        &db,
+        &prepared,
+        &effective_opts,
+        Some(&state.active_queries),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics.record_query_error(dur_us);
+            let status_label = match &err {
+                QueryError::Timeout(_) => "timeout",
+                QueryError::Cancelled(_) => "cancelled",
+                _ => "error",
+            };
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset_query",
+                Some(db_id),
+                Some("database"),
+                Some(&db_id.to_string()),
+                json!({
+                    "engine": db.engine,
+                    "query_id": assigned_qid,
+                    "error": err.to_string(),
+                    "timeout_ms": effective_opts.statement_timeout_ms,
+                }),
+                status_label,
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            return Err(HttpResponse::from_error(err));
+        }
+    };
+    if !bypass_cache {
         if let Ok(mut cache) = state.cache.lock() {
             cache.put(prepared.cache_key.clone(), fresh.clone());
             cache.put(fast_key, fresh.clone());
         }
-        let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        state.metrics.record_query_ok(false, dur_us);
-        state.record_audit(
-            user.map(|u| u.id),
-            "dataset_query",
-            Some(db_id),
-            Some("database"),
-            Some(&db_id.to_string()),
-            json!({
-                "engine": db.engine,
-                "cache": "MISS",
-                "row_count": fresh.row_count,
-                "sandboxed": !prepared.sandboxes.is_empty(),
-                "group_ids": user.map(|u| &u.group_ids),
-            }),
-            "ok",
-            i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
-        );
-        (fresh, "MISS")
+    }
+    let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    state.metrics.record_query_ok(false, dur_us);
+    state.record_audit(
+        user.map(|u| u.id),
+        "dataset_query",
+        Some(db_id),
+        Some("database"),
+        Some(&db_id.to_string()),
+        json!({
+            "engine": db.engine,
+            "cache": "MISS",
+            "query_id": assigned_qid,
+            "row_count": fresh.row_count,
+            "sandboxed": !prepared.sandboxes.is_empty(),
+            "group_ids": user.map(|u| &u.group_ids),
+        }),
+        "ok",
+        i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+    );
+    Ok((fresh, "MISS", Some(assigned_qid)))
+}
+
+fn svg_response(svg: String) -> HttpResponse {
+    HttpResponse::text(200, "OK", "image/svg+xml; charset=utf-8", svg)
+        .with_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'",
+        )
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+fn parse_chart_options_from_query(
+    params: &BTreeMap<String, String>,
+    default_title: Option<String>,
+    fallback_display: Option<&str>,
+    dataset: &DatasetResponse,
+) -> Result<ChartOptions, QueryError> {
+    let chart_type = match params.get("type").or_else(|| params.get("chart")) {
+        Some(raw) if !raw.trim().is_empty() => Some(ChartType::from_str_chart(raw)?),
+        _ => Some(infer_chart_type(fallback_display, dataset)),
+    };
+    let theme = match params.get("theme") {
+        Some(raw) if !raw.trim().is_empty() => ChartTheme::from_str_theme(raw)?,
+        _ => ChartTheme::Light,
+    };
+    let width = match params.get("width") {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u32>().map_err(|_| {
+            QueryError::InvalidMbql("chart width must be a positive integer".into())
+        })?,
+        _ => metabase_rs_core::DEFAULT_CHART_WIDTH,
+    };
+    let height = match params.get("height") {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u32>().map_err(|_| {
+            QueryError::InvalidMbql("chart height must be a positive integer".into())
+        })?,
+        _ => metabase_rs_core::DEFAULT_CHART_HEIGHT,
+    };
+    let title = params
+        .get("title")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(default_title);
+    let x_column = params
+        .get("x")
+        .or_else(|| params.get("x_column"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let y_column = params
+        .get("y")
+        .or_else(|| params.get("y_column"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(ChartOptions {
+        chart_type,
+        title,
+        width,
+        height,
+        theme,
+        x_column,
+        y_column,
+    })
+}
+
+fn handle_compile_dataset(_user: Option<&UserRecord>, body: &[u8]) -> HttpResponse {
+    let req_json: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let target = req_json.get("mbql").unwrap_or(&req_json);
+    let dialect_opt = req_json
+        .get("dialect")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match dialect_opt {
+        None | Some("all") | Some("ALL") => match compile_mbql_all_dialects(target) {
+            Ok(bundle) => json_ok(&bundle),
+            Err(err) => HttpResponse::from_error(err),
+        },
+        Some(d_str) => {
+            let dialect = match Dialect::from_name(d_str) {
+                Ok(d) => d,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+            match compile_dataset_request(target, dialect) {
+                Ok(compiled) => json_ok(&compiled),
+                Err(err) => HttpResponse::from_error(err),
+            }
+        }
+    }
+}
+
+fn handle_list_active_queries(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+    let is_admin = !state.require_auth || user.is_some_and(|u| u.is_superuser);
+    let uid = user.map(|u| u.id);
+    let active: Vec<_> = state
+        .active_queries
+        .list_active()
+        .into_iter()
+        .filter(|q| is_admin || q.user_id == uid)
+        .collect();
+    let count = active.len();
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "active_queries": active,
+            "count": count,
+        }),
+    )
+}
+
+fn handle_cancel_dataset_query(
+    query_id: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let valid_id = match validate_query_id(query_id) {
+        Ok(id) => id,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let Some(info) = state.active_queries.get(&valid_id) else {
+        return HttpResponse::from_error(QueryError::NotFound(format!(
+            "active query '{valid_id}' not found"
+        )));
+    };
+    let is_admin = !state.require_auth || user.is_some_and(|u| u.is_superuser);
+    let is_owner = user.is_some_and(|u| info.user_id == Some(u.id));
+    if !is_admin && !is_owner {
+        return HttpResponse::from_error(QueryError::Forbidden(
+            "only administrators or the query owner may cancel an active query".into(),
+        ));
+    }
+
+    match state.active_queries.cancel(&valid_id) {
+        Ok(result) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset_query_cancel",
+                info.database_id,
+                Some("query"),
+                Some(&valid_id),
+                json!({
+                    "method": result.method,
+                    "dialect": result.dialect,
+                    "backend_pid": result.backend_pid,
+                }),
+                "ok",
+                0,
+            );
+            json_ok(&result)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_card_chart_svg(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    let card = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let card = match catalog.get_card(card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        if let Err(err) =
+            catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+        {
+            return HttpResponse::from_error(err);
+        }
+        card
     };
 
-    format_dataset_response(&dataset, export).with_header("X-Metabase-Cache", cache_status)
+    let options = QueryExecutionOptions {
+        query_id: None,
+        statement_timeout_ms: state.default_statement_timeout_ms,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(card.database_id),
+    };
+    let (dataset, cache_status, _) = match execute_dataset_result_with_options(
+        user,
+        card.database_id,
+        &card.dataset_query,
+        state,
+        &options,
+        false,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let chart_opts = match parse_chart_options_from_query(
+        &req.query_params,
+        Some(card.name.clone()),
+        Some(&card.display),
+        &dataset,
+    ) {
+        Ok(o) => o,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    match render_dataset_svg(&dataset, &chart_opts) {
+        Ok(svg) => svg_response(svg).with_header("X-Metabase-Cache", cache_status),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_dataset_chart_svg(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let req_json: Value = match parse_json_body(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_id = req_json
+        .get("database")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+
+    let options = QueryExecutionOptions {
+        query_id: None,
+        statement_timeout_ms: state.default_statement_timeout_ms,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(db_id),
+    };
+    let (dataset, cache_status, _) =
+        match execute_dataset_result_with_options(user, db_id, &req_json, state, &options, false) {
+            Ok(res) => res,
+            Err(resp) => return resp,
+        };
+
+    let mut params = req.query_params.clone();
+    if let Some(t) = req_json.get("chart_type").and_then(Value::as_str) {
+        params
+            .entry("type".to_string())
+            .or_insert_with(|| t.to_string());
+    }
+    if let Some(title) = req_json.get("title").and_then(Value::as_str) {
+        params
+            .entry("title".to_string())
+            .or_insert_with(|| title.to_string());
+    }
+    if let Some(theme) = req_json.get("theme").and_then(Value::as_str) {
+        params
+            .entry("theme".to_string())
+            .or_insert_with(|| theme.to_string());
+    }
+
+    let chart_opts = match parse_chart_options_from_query(&params, None, None, &dataset) {
+        Ok(o) => o,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    match render_dataset_svg(&dataset, &chart_opts) {
+        Ok(svg) => svg_response(svg).with_header("X-Metabase-Cache", cache_status),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_embed_card_svg(jwt_token: &str, req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let now = now_unix_secs();
+    let (card_id, claims) =
+        match verify_embed_token_for_card(jwt_token, &state.embedding_secret_key, now) {
+            Ok(v) => v,
+            Err(err) => {
+                state.metrics.record_auth_failure();
+                return HttpResponse::from_error(err);
+            }
+        };
+
+    // Strip chart rendering query params before validating locked embed parameters.
+    let mut embed_query_params = req.query_params.clone();
+    for k in [
+        "type", "chart", "width", "height", "theme", "title", "x", "y", "x_column", "y_column",
+    ] {
+        embed_query_params.remove(k);
+    }
+
+    let merged_params = match resolve_embed_params(&claims.params, &embed_query_params) {
+        Ok(p) => p,
+        Err(err) => {
+            state.metrics.record_query_denied(0);
+            return HttpResponse::from_error(err);
+        }
+    };
+
+    let (card, effective_query, effective_user) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let effective_user = match resolve_embed_user(&catalog, &claims, None) {
+            Ok(u) => u,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let card = match catalog.get_card(card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        if let Err(err) = catalog.authorize_collection_access(
+            effective_user.as_ref(),
+            card.collection_id,
+            PermissionLevel::Read,
+        ) {
+            return HttpResponse::from_error(err);
+        }
+        let supplied = embed_params_to_supplied_list(&merged_params);
+        let eff_q = match apply_parameters_with_defs(&card.dataset_query, &[], &[], &supplied, true)
+        {
+            Ok(q) => q,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        (card, eff_q, effective_user)
+    };
+
+    let options = QueryExecutionOptions {
+        query_id: None,
+        statement_timeout_ms: state.default_statement_timeout_ms,
+        read_only: true,
+        user_id: effective_user.as_ref().map(|u| u.id),
+        database_id: Some(card.database_id),
+    };
+    let (dataset, cache_status, _) = match execute_dataset_result_with_options(
+        effective_user.as_ref(),
+        card.database_id,
+        &effective_query,
+        state,
+        &options,
+        false,
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let chart_opts = match parse_chart_options_from_query(
+        &req.query_params,
+        Some(card.name.clone()),
+        Some(&card.display),
+        &dataset,
+    ) {
+        Ok(o) => o,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    match render_dataset_svg(&dataset, &chart_opts) {
+        Ok(svg) => svg_response(svg).with_header("X-Metabase-Cache", cache_status),
+        Err(err) => HttpResponse::from_error(err),
+    }
 }
 
 fn format_dataset_response(dataset: &DatasetResponse, export: DatasetExport) -> HttpResponse {

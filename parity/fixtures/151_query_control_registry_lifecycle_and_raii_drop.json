@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_registry_lifecycle_raii",
+  "description": "ActiveQueryRegistry lifecycle, duplicate query_id 409 Conflict guard, cancel propagation, and RAII Drop auto-cleanup"
+}

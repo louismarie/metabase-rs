@@ -44,4 +44,10 @@ pub enum QueryError {
 
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
+
+    #[error("query timed out: {0}")]
+    Timeout(String),
+
+    #[error("query cancelled: {0}")]
+    Cancelled(String),
 }

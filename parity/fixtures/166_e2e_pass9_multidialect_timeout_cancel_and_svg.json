@@ -1,0 +1,4 @@
+{
+  "kind": "p9_e2e_pass9_offline_pipeline",
+  "description": "End-to-end Pass 9 offline pipeline: 3-dialect regex+window compile -> guarded SQLite exec -> Bar & KPI Sparkline SVGs"
+}

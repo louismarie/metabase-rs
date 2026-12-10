@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_temporal_all_units",
+  "description": "All 8 temporal units (second..year) compiled cleanly across PG DATE_TRUNC, SQLite strftime, and MySQL DATE_FORMAT"
+}

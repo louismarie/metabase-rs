@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_sqlite_live_cancel",
+  "description": "Live mid-flight SQLite recursive CTE observed in ActiveQueryRegistry and aborted via sqlite3_interrupt -> Cancelled"
+}

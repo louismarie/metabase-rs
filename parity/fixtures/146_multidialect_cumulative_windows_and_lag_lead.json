@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_cumulative_windows_and_lag_lead",
+  "description": "Cumulative window functions (cum-sum, cum-count) and LAG/LEAD offset compiled across PG/SQLite/MySQL + live SQLite execution"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_regex_extract_and_filter",
+  "description": "Multi-dialect regex-match-first extraction + regex & does-not-match-regex filters across PG/SQLite/MySQL + live SQLite execution"
+}

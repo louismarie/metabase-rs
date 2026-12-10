@@ -97,12 +97,18 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div class="tabs">
       <button id="tabSql" class="tab active" onclick="switchMode('sql')">SQL Editor</button>
       <button id="tabMbql" class="tab" onclick="switchMode('mbql')">MBQL Builder</button>
+      <button id="tabDialects" class="tab" onclick="switchMode('dialects')">Multi-Dialect SQL</button>
+      <button id="tabActive" class="tab" onclick="switchMode('active')">Active Queries</button>
       <span style="flex:1"></span>
+      <label style="font-size:11px;color:var(--muted)">Timeout(ms):</label>
+      <input id="queryTimeoutMs" type="number" placeholder="30000" style="width:80px" />
       <button class="primary" onclick="runQuery()">Run Query</button>
+      <button id="btnCancelActive" onclick="cancelCurrentQuery()" class="hidden" style="border-color:var(--err);color:#fecaca">Cancel</button>
       <button onclick="saveCard()">Save Card</button>
       <button onclick="exportFormat('csv')">CSV</button>
       <button onclick="exportFormat('json')">JSON</button>
       <button onclick="exportFormat('xlsx')">XLSX</button>
+      <button onclick="downloadServerSvg()">SVG</button>
     </div>
 
     <div id="paneSql" class="editor-pane">
@@ -145,14 +151,34 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="paneDialects" class="editor-pane hidden">
+      <div class="row" style="margin-top:0;justify-content:space-between">
+        <span style="font-size:12px;color:var(--muted)">Compile current MBQL AST across PostgreSQL, SQLite &amp; MySQL/MariaDB via <code>POST /api/dataset/compile</code></span>
+        <button class="primary" onclick="compileAllDialects()">Compile 3 Dialects</button>
+      </div>
+      <pre id="dialectPreview" style="margin:8px 0 0 0;padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-family:var(--mono);font-size:12px;max-height:170px;overflow:auto;white-space:pre-wrap">Click "Compile 3 Dialects" to inspect PostgreSQL ($1), SQLite (?), and MySQL (`backticks` + ?) SQL.</pre>
+    </div>
+
+    <div id="paneActive" class="editor-pane hidden">
+      <div class="row" style="margin-top:0;justify-content:space-between">
+        <span style="font-size:12px;color:var(--muted)">In-flight queries (<code>GET /api/dataset/active</code> &amp; <code>DELETE /api/dataset/cancel/:query_id</code>)</span>
+        <button onclick="refreshActiveQueries()">Refresh Active</button>
+      </div>
+      <div id="activeQueriesList" style="margin-top:8px;font-size:12px;color:var(--muted)">No active queries.</div>
+    </div>
+
     <div class="results-pane">
       <div id="errorBox" class="error-box"></div>
       <div class="status-bar">
         <div id="statusMeta">Run a query to explore your data.</div>
         <div class="row" style="margin:0">
           <button onclick="setViz('table')">Table</button>
-          <button onclick="setViz('bar')">Bar Chart (SVG)</button>
-          <button onclick="setViz('line')">Line Chart (SVG)</button>
+          <button onclick="setViz('bar')">Bar</button>
+          <button onclick="setViz('line')">Line</button>
+          <button onclick="setViz('area')">Area</button>
+          <button onclick="setViz('pie')">Pie</button>
+          <button onclick="setViz('donut')">Donut</button>
+          <button onclick="setViz('kpi_sparkline')">KPI Sparkline</button>
         </div>
       </div>
       <div id="vizTable"></div>
@@ -166,7 +192,11 @@ let sessionToken = localStorage.getItem('mb_session') || '';
 let currentMode = 'sql';
 let currentViz = 'table';
 let lastDataset = null;
+let lastPayload = null;
+let lastCardId = null;
+let inFlightQueryId = null;
 let currentMetadata = null;
+let lastSvgObjectUrl = null;
 
 function authHeaders() {
   const h = { 'Content-Type': 'application/json' };
@@ -291,8 +321,13 @@ function switchMode(mode) {
   currentMode = mode;
   document.getElementById('tabSql').classList.toggle('active', mode === 'sql');
   document.getElementById('tabMbql').classList.toggle('active', mode === 'mbql');
+  document.getElementById('tabDialects').classList.toggle('active', mode === 'dialects');
+  document.getElementById('tabActive').classList.toggle('active', mode === 'active');
   document.getElementById('paneSql').classList.toggle('hidden', mode !== 'sql');
   document.getElementById('paneMbql').classList.toggle('hidden', mode !== 'mbql');
+  document.getElementById('paneDialects').classList.toggle('hidden', mode !== 'dialects');
+  document.getElementById('paneActive').classList.toggle('hidden', mode !== 'active');
+  if (mode === 'active') refreshActiveQueries();
 }
 
 function buildDatasetRequest() {
@@ -331,20 +366,130 @@ function buildDatasetRequest() {
 async function runQuery() {
   showError('');
   const payload = buildDatasetRequest();
+  const timeoutRaw = (document.getElementById('queryTimeoutMs').value || '').trim();
+  if (timeoutRaw) {
+    const tms = parseInt(timeoutRaw, 10);
+    if (!Number.isNaN(tms) && tms > 0) payload.statement_timeout_ms = tms;
+  }
+  const qid = `ui_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  payload.query_id = qid;
+  inFlightQueryId = qid;
+  lastPayload = payload;
+  lastCardId = null;
+  document.getElementById('btnCancelActive').classList.remove('hidden');
   const t0 = performance.now();
-  const res = await fetch('/api/dataset', {
+  try {
+    const res = await fetch('/api/dataset', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(payload)
+    });
+    const cacheHdr = res.headers.get('X-Metabase-Cache') || 'MISS';
+    const data = await res.json();
+    if (!res.ok) { showError(data.error || `HTTP ${res.status}`); return; }
+    lastDataset = data;
+    const dt = (performance.now() - t0).toFixed(2);
+    document.getElementById('statusMeta').textContent =
+      `${data.row_count} rows · ${data.data.cols.length} cols · server ${data.running_time} ms · roundtrip ${dt} ms · cache ${cacheHdr}`;
+    await renderViz();
+  } finally {
+    inFlightQueryId = null;
+    document.getElementById('btnCancelActive').classList.add('hidden');
+  }
+}
+
+async function cancelCurrentQuery() {
+  if (!inFlightQueryId) return;
+  await cancelQueryById(inFlightQueryId);
+}
+
+async function cancelQueryById(qid) {
+  const res = await fetch(`/api/dataset/cancel/${encodeURIComponent(qid)}`, {
+    method: 'DELETE',
+    headers: authHeaders()
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showError(data.error || `Cancel failed (HTTP ${res.status})`); return; }
+  await refreshActiveQueries();
+}
+
+async function refreshActiveQueries() {
+  const res = await fetch('/api/dataset/active', { headers: authHeaders() });
+  if (!res.ok) return;
+  const body = await res.json();
+  const list = body.active_queries || [];
+  const el = document.getElementById('activeQueriesList');
+  if (list.length === 0) {
+    el.textContent = 'No active in-flight queries.';
+    return;
+  }
+  let html = '<table><thead><tr><th>Query ID</th><th>Dialect</th><th>Elapsed</th><th>SQL Preview</th><th>Action</th></tr></thead><tbody>';
+  for (const q of list) {
+    html += `<tr><td><code>${escapeHtml(q.query_id)}</code></td><td>${escapeHtml(q.dialect)}</td><td>${q.elapsed_ms} ms</td><td><code>${escapeHtml(q.sql_preview)}</code></td><td><button onclick="cancelQueryById('${escapeHtml(q.query_id)}')">Cancel</button></td></tr>`;
+  }
+  html += '</tbody></table>';
+  el.innerHTML = html;
+}
+
+async function compileAllDialects() {
+  showError('');
+  const prevMode = currentMode;
+  currentMode = 'mbql';
+  const mbqlReq = buildDatasetRequest();
+  currentMode = prevMode;
+  const res = await fetch('/api/dataset/compile', {
     method: 'POST',
     headers: authHeaders(),
-    body: JSON.stringify(payload)
+    body: JSON.stringify({ mbql: mbqlReq, dialect: 'all' })
   });
-  const cacheHdr = res.headers.get('X-Metabase-Cache') || 'MISS';
   const data = await res.json();
   if (!res.ok) { showError(data.error || `HTTP ${res.status}`); return; }
-  lastDataset = data;
-  const dt = (performance.now() - t0).toFixed(2);
-  document.getElementById('statusMeta').textContent =
-    `${data.row_count} rows · ${data.data.cols.length} cols · server ${data.running_time} ms · roundtrip ${dt} ms · cache ${cacheHdr}`;
-  renderViz();
+  const d = data.dialects || {};
+  const lines = [];
+  for (const name of ['postgres', 'sqlite', 'mysql']) {
+    if (d[name]) {
+      lines.push(`[${name.toUpperCase()}]\n${d[name].sql}\nparams: ${JSON.stringify(d[name].params)}\n`);
+    }
+  }
+  document.getElementById('dialectPreview').textContent = lines.join('\n');
+}
+
+async function downloadServerSvg() {
+  showError('');
+  const kind = currentViz === 'table' ? 'bar' : currentViz;
+  const svgBlob = await fetchServerSvgBlob(kind, 'light');
+  if (!svgBlob) return;
+  const url = URL.createObjectURL(svgBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `chart_${kind}.svg`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function fetchServerSvgBlob(kind, theme) {
+  let res;
+  if (lastCardId !== null) {
+    res = await fetch(`/api/card/${lastCardId}/chart.svg?type=${encodeURIComponent(kind)}&theme=${encodeURIComponent(theme)}`, {
+      headers: authHeaders()
+    });
+  } else if (lastPayload) {
+    const cleanPayload = Object.assign({}, lastPayload);
+    delete cleanPayload.query_id;
+    res = await fetch(`/api/dataset/chart.svg?type=${encodeURIComponent(kind)}&theme=${encodeURIComponent(theme)}`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(cleanPayload)
+    });
+  } else {
+    return null;
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    showError(err.error || 'SVG chart rendering failed');
+    return null;
+  }
+  return await res.blob();
 }
 
 async function exportFormat(fmt) {
@@ -403,6 +548,8 @@ async function loadCards() {
 
 async function runSavedCard(id) {
   showError('');
+  lastCardId = id;
+  lastPayload = null;
   const res = await fetch(`/api/card/${id}/query`, {
     method: 'POST',
     headers: authHeaders(),
@@ -412,7 +559,7 @@ async function runSavedCard(id) {
   if (!res.ok) { showError(data.error || `HTTP ${res.status}`); return; }
   lastDataset = data;
   document.getElementById('statusMeta').textContent = `Card #${id} · ${data.row_count} rows · ${data.running_time} ms`;
-  renderViz();
+  await renderViz();
 }
 
 async function loadDashboards() {
@@ -434,7 +581,7 @@ function setViz(mode) {
   renderViz();
 }
 
-function renderViz() {
+async function renderViz() {
   if (!lastDataset) return;
   const tblWrap = document.getElementById('vizTable');
   const chartWrap = document.getElementById('vizChart');
@@ -445,7 +592,20 @@ function renderViz() {
   } else {
     tblWrap.classList.add('hidden');
     chartWrap.classList.remove('hidden');
-    renderSvgChart(lastDataset, chartWrap, currentViz);
+    const blob = await fetchServerSvgBlob(currentViz, 'dark');
+    if (blob) {
+      if (lastSvgObjectUrl) URL.revokeObjectURL(lastSvgObjectUrl);
+      lastSvgObjectUrl = URL.createObjectURL(blob);
+      chartWrap.innerHTML = '';
+      const img = document.createElement('img');
+      img.src = lastSvgObjectUrl;
+      img.alt = `Server-rendered ${currentViz} SVG chart`;
+      img.style.maxWidth = '100%';
+      img.style.display = 'block';
+      chartWrap.appendChild(img);
+    } else {
+      renderSvgChart(lastDataset, chartWrap, currentViz);
+    }
   }
 }
 

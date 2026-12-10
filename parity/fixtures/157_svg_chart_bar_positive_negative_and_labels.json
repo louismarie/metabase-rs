@@ -1,0 +1,4 @@
+{
+  "kind": "p9_svg_bar_positive_negative",
+  "description": "Zero-CDN server-side SVG bar chart supporting positive & negative values with zero baseline and compact axis ticks"
+}

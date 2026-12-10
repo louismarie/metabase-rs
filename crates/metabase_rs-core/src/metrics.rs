@@ -301,12 +301,17 @@ pub fn normalize_route_label(path: &str) -> String {
     let is_embed_resource = raw_parts.first() == Some(&"api")
         && raw_parts.get(1) == Some(&"embed")
         && matches!(raw_parts.get(2), Some(&"dashboard" | &"card"));
+    let is_dataset_cancel = raw_parts.first() == Some(&"api")
+        && raw_parts.get(1) == Some(&"dataset")
+        && raw_parts.get(2) == Some(&"cancel");
     let parts: Vec<&str> = raw_parts
         .iter()
         .enumerate()
         .map(|(idx, &seg)| {
             if is_embed_resource && idx == 3 {
                 ":jwt"
+            } else if is_dataset_cancel && idx == 3 {
+                ":query_id"
             } else if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
                 ":id"
             } else {

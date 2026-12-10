@@ -854,6 +854,150 @@
       "category": "E2E Pass 8",
       "description": "End-to-end Pass 8 pipeline: NL BI Ask -> Card Save/Edit/Revert -> Sandboxed + PII-Masked Multi-DB CSV Federation",
       "fixture": "fixtures/142_e2e_pass8_pii_masking_federation_nl_ask_and_revisions.json"
+    },
+    {
+      "id": "143_multidialect_quoting_placeholders_and_limit_offset",
+      "category": "Multi-Dialect Compiler",
+      "description": "Multi-dialect identifier quoting, $N vs ? placeholders, and bare OFFSET parity across PG/SQLite/MySQL + live SQLite execution",
+      "fixture": "fixtures/143_multidialect_quoting_placeholders_and_limit_offset.json"
+    },
+    {
+      "id": "144_multidialect_temporal_buckets_all_units",
+      "category": "Multi-Dialect Compiler",
+      "description": "All 8 temporal units (second..year) compiled cleanly across PG DATE_TRUNC, SQLite strftime, and MySQL DATE_FORMAT",
+      "fixture": "fixtures/144_multidialect_temporal_buckets_all_units.json"
+    },
+    {
+      "id": "145_multidialect_regex_extract_and_regex_filter",
+      "category": "Multi-Dialect Compiler",
+      "description": "Multi-dialect regex-match-first extraction + regex & does-not-match-regex filters across PG/SQLite/MySQL + live SQLite execution",
+      "fixture": "fixtures/145_multidialect_regex_extract_and_regex_filter.json"
+    },
+    {
+      "id": "146_multidialect_cumulative_windows_and_lag_lead",
+      "category": "Multi-Dialect Compiler",
+      "description": "Cumulative window functions (cum-sum, cum-count) and LAG/LEAD offset compiled across PG/SQLite/MySQL + live SQLite execution",
+      "fixture": "fixtures/146_multidialect_cumulative_windows_and_lag_lead.json"
+    },
+    {
+      "id": "147_multidialect_pii_masking_all_strategies_three_dialects",
+      "category": "Multi-Dialect Compiler",
+      "description": "Dynamic SQL PII masking CTEs (email_mask, last4, sha256_hash) compiled across PG/SQLite/MySQL + live SQLite execution",
+      "fixture": "fixtures/147_multidialect_pii_masking_all_strategies_three_dialects.json"
+    },
+    {
+      "id": "148_multidialect_bundle_and_sqli_quoting_defense",
+      "category": "Security / Multi-Dialect",
+      "description": "Deterministic 3-dialect compilation bundle with embedded quote/backtick doubling and NUL-byte identifier rejection",
+      "fixture": "fixtures/148_multidialect_bundle_and_sqli_quoting_defense.json"
+    },
+    {
+      "id": "149_multidialect_datetime_math_and_time_interval_parity",
+      "category": "Multi-Dialect Compiler",
+      "description": "datetime-diff, datetime-add, and relative time-interval filters compiled across PG/SQLite/MySQL + live SQLite execution",
+      "fixture": "fixtures/149_multidialect_datetime_math_and_time_interval_parity.json"
+    },
+    {
+      "id": "150_multidialect_conditional_having_and_percentile_parity",
+      "category": "Multi-Dialect Compiler",
+      "description": "Conditional aggs (count-where, sum-where, share), median, percentile(0.75), and HAVING across PG/SQLite/MySQL + live SQLite",
+      "fixture": "fixtures/150_multidialect_conditional_having_and_percentile_parity.json"
+    },
+    {
+      "id": "151_query_control_registry_lifecycle_and_raii_drop",
+      "category": "Query Timeout & Cancel",
+      "description": "ActiveQueryRegistry lifecycle, duplicate query_id 409 Conflict guard, cancel propagation, and RAII Drop auto-cleanup",
+      "fixture": "fixtures/151_query_control_registry_lifecycle_and_raii_drop.json"
+    },
+    {
+      "id": "152_query_control_sqlite_live_cancellation_interrupt",
+      "category": "Query Timeout & Cancel",
+      "description": "Live mid-flight SQLite recursive CTE observed in ActiveQueryRegistry and aborted via sqlite3_interrupt -> Cancelled",
+      "fixture": "fixtures/152_query_control_sqlite_live_cancellation_interrupt.json"
+    },
+    {
+      "id": "153_query_control_sqlite_statement_timeout_504",
+      "category": "Query Timeout & Cancel",
+      "description": "Live SQLite statement_timeout guard aborts runaway recursive CTE within deadline -> QueryError::Timeout (HTTP 504)",
+      "fixture": "fixtures/153_query_control_sqlite_statement_timeout_504.json"
+    },
+    {
+      "id": "154_query_control_cancel_rbac_and_unknown_404",
+      "category": "Security / Query Control",
+      "description": "Active query cancellation returns 404 on unknown query_id, rejects adversarial query_ids, and tracks user ownership",
+      "fixture": "fixtures/154_query_control_cancel_rbac_and_unknown_404.json"
+    },
+    {
+      "id": "155_query_control_timeout_validation_and_bounds",
+      "category": "Security / Query Control",
+      "description": "statement_timeout_ms validation rejects 0ms and >600,000ms overflow while accepting bounded safe values",
+      "fixture": "fixtures/155_query_control_timeout_validation_and_bounds.json"
+    },
+    {
+      "id": "156_query_control_concurrent_tracking_and_prom_norm",
+      "category": "Observability / Query Control",
+      "description": "Concurrent active query deterministic BTreeMap ordering + Prometheus route normalization for cancel & chart.svg endpoints",
+      "fixture": "fixtures/156_query_control_concurrent_tracking_and_prom_norm.json"
+    },
+    {
+      "id": "157_svg_chart_bar_positive_negative_and_labels",
+      "category": "Native SVG Charts",
+      "description": "Zero-CDN server-side SVG bar chart supporting positive & negative values with zero baseline and compact axis ticks",
+      "fixture": "fixtures/157_svg_chart_bar_positive_negative_and_labels.json"
+    },
+    {
+      "id": "158_svg_chart_line_and_area_time_series",
+      "category": "Native SVG Charts",
+      "description": "Zero-CDN server-side SVG line & area time-series charts with dark/light themes, polylines, area fills & point markers",
+      "fixture": "fixtures/158_svg_chart_line_and_area_time_series.json"
+    },
+    {
+      "id": "159_svg_chart_pie_and_donut_arcs_single_and_rollup",
+      "category": "Native SVG Charts",
+      "description": "Zero-CDN server-side SVG pie & donut charts including center KPI total, 100% single-slice circle & top-9+Other rollup",
+      "fixture": "fixtures/159_svg_chart_pie_and_donut_arcs_single_and_rollup.json"
+    },
+    {
+      "id": "160_svg_chart_kpi_sparkline_trend_and_delta",
+      "category": "Native SVG Charts",
+      "description": "Zero-CDN server-side SVG KPI sparkline card with headline metric, percentage delta badge, inline sparkline & min/max footer",
+      "fixture": "fixtures/160_svg_chart_kpi_sparkline_trend_and_delta.json"
+    },
+    {
+      "id": "161_svg_chart_xss_injection_and_xml_escaping_defense",
+      "category": "Security / SVG Charts",
+      "description": "Adversarial <script>, onload=, onerror=, and XML special characters 100% escaped across all 6 SVG chart types",
+      "fixture": "fixtures/161_svg_chart_xss_injection_and_xml_escaping_defense.json"
+    },
+    {
+      "id": "162_svg_chart_edge_cases_empty_clamp_and_auto_infer",
+      "category": "Native SVG Charts",
+      "description": "SVG empty-dataset fallback, automatic chart type inference (scalar->KPI, date->Line, cat->Bar), and safe dimension clamping",
+      "fixture": "fixtures/162_svg_chart_edge_cases_empty_clamp_and_auto_infer.json"
+    },
+    {
+      "id": "163_svg_chart_sandboxed_and_pii_masked_card",
+      "category": "Security / SVG Charts",
+      "description": "Sandboxed + PII-masked saved card SVG renders masked emails only with zero raw PII or cross-tenant leakage",
+      "fixture": "fixtures/163_svg_chart_sandboxed_and_pii_masked_card.json"
+    },
+    {
+      "id": "164_svg_chart_signed_jwt_static_embed_card",
+      "category": "Security / SVG Charts",
+      "description": "Signed HS256 JWT static embedded SVG card verifies locked tenant parameters and rejects tampered tokens",
+      "fixture": "fixtures/164_svg_chart_signed_jwt_static_embed_card.json"
+    },
+    {
+      "id": "165_regex_engine_capture_groups_and_redos_guard",
+      "category": "Multi-Dialect Compiler",
+      "description": "Pure-Rust zero-dependency regex engine supports PostgreSQL capture-group semantics, case-insensitive anchors & bounded ReDoS protection",
+      "fixture": "fixtures/165_regex_engine_capture_groups_and_redos_guard.json"
+    },
+    {
+      "id": "166_e2e_pass9_multidialect_timeout_cancel_and_svg",
+      "category": "E2E Pass 9",
+      "description": "End-to-end Pass 9 offline pipeline: 3-dialect regex+window compile -> guarded SQLite exec -> Bar & KPI Sparkline SVGs",
+      "fixture": "fixtures/166_e2e_pass9_multidialect_timeout_cancel_and_svg.json"
     }
   ]
 }

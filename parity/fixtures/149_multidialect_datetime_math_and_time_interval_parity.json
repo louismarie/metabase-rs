@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_datetime_math_and_intervals",
+  "description": "datetime-diff, datetime-add, and relative time-interval filters compiled across PG/SQLite/MySQL + live SQLite execution"
+}

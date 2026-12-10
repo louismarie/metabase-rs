@@ -1,0 +1,4 @@
+{
+  "kind": "p9_svg_signed_jwt_static_embed",
+  "description": "Signed HS256 JWT static embedded SVG card verifies locked tenant parameters and rejects tampered tokens"
+}

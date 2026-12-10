@@ -1,0 +1,4 @@
+{
+  "kind": "p9_query_control_concurrent_and_prom_norm",
+  "description": "Concurrent active query deterministic BTreeMap ordering + Prometheus route normalization for cancel & chart.svg endpoints"
+}

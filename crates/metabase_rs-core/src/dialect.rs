@@ -24,6 +24,11 @@ pub enum TemporalUnit {
 }
 
 impl Dialect {
+    /// Return all supported SQL dialects in deterministic canonical order.
+    pub fn all() -> [Self; 3] {
+        [Self::Postgres, Self::Sqlite, Self::Mysql]
+    }
+
     pub fn from_name(name: &str) -> Result<Self, QueryError> {
         match name.trim().to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" | "pg" => Ok(Self::Postgres),
@@ -136,6 +141,41 @@ impl Dialect {
             Self::Mysql | Self::Sqlite => {
                 format!("REGEXP_SUBSTR({expr_sql}, {pattern_placeholder})")
             }
+        }
+    }
+
+    /// Dialect-specific boolean regex filter predicate (`~` / `~*` in PostgreSQL,
+    /// `REGEXP_LIKE(..., 'c'|'i')` in MySQL 8+, and `REGEXP_MATCH(..., 1|0)` in SQLite).
+    pub fn regex_match_filter_expr(
+        self,
+        expr_sql: &str,
+        pattern_placeholder: &str,
+        case_sensitive: bool,
+    ) -> String {
+        match (self, case_sensitive) {
+            (Self::Postgres, true) => format!("{expr_sql} ~ {pattern_placeholder}"),
+            (Self::Postgres, false) => format!("{expr_sql} ~* {pattern_placeholder}"),
+            (Self::Mysql, true) => format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'c')"),
+            (Self::Mysql, false) => format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'i')"),
+            (Self::Sqlite, true) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 1)"),
+            (Self::Sqlite, false) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 0)"),
+        }
+    }
+
+    /// Dialect-specific `LIMIT` / `OFFSET` clause.
+    ///
+    /// Both SQLite (`LIMIT -1 OFFSET N`) and MySQL (`LIMIT 18446744073709551615 OFFSET N`)
+    /// reject a bare `OFFSET N` without `LIMIT`, whereas PostgreSQL allows standalone `OFFSET N`.
+    pub fn limit_offset_clause(self, limit: Option<u64>, offset: Option<u64>) -> String {
+        match (limit, offset) {
+            (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
+            (Some(l), None) => format!(" LIMIT {l}"),
+            (None, Some(o)) => match self {
+                Self::Postgres => format!(" OFFSET {o}"),
+                Self::Sqlite => format!(" LIMIT -1 OFFSET {o}"),
+                Self::Mysql => format!(" LIMIT 18446744073709551615 OFFSET {o}"),
+            },
+            (None, None) => String::new(),
         }
     }
 

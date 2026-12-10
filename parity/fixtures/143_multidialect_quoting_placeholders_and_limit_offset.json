@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_quoting_placeholders_limit_offset",
+  "description": "Multi-dialect identifier quoting, $N vs ? placeholders, and bare OFFSET parity across PG/SQLite/MySQL + live SQLite execution"
+}

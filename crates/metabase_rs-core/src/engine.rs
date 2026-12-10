@@ -3,6 +3,9 @@ use crate::error::QueryError;
 use crate::explain::{parse_sqlite_explain_plan, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::query_control::{
+    validate_statement_timeout_ms, ActiveQueryRegistry, CancelHandle, QueryExecutionOptions,
+};
 use crate::security::{analyze_native_sql, sanitize_spreadsheet_cell};
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
@@ -12,7 +15,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Options controlling CSV and XLSX spreadsheet exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,15 @@ pub trait QueryDriver {
         compiled: &CompiledSql,
         analyze: bool,
     ) -> Result<ExplainPlanSummary, QueryError>;
+
+    fn execute_compiled_with_options(
+        &self,
+        compiled: &CompiledSql,
+        _options: &QueryExecutionOptions,
+        _registry: Option<&ActiveQueryRegistry>,
+    ) -> Result<DatasetResponse, QueryError> {
+        self.execute_compiled(compiled)
+    }
 
     fn execute_mbql(&self, mbql: &Value) -> Result<DatasetResponse, QueryError> {
         let compiled = compile_mbql(mbql, self.dialect())?;
@@ -199,6 +213,203 @@ impl SqliteEngine {
                 let raw_val = row
                     .get_ref(idx)
                     .map_err(|e| QueryError::Database(e.to_string()))?;
+                let (json_val, runtime_type) = rusqlite_ref_to_json(raw_val);
+                if inferred_slot.is_none() {
+                    *inferred_slot = runtime_type;
+                }
+                row_vals.push(json_val);
+            }
+            rows_out.push(row_vals);
+        }
+
+        let mut cols = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let name = col_names.get(idx).cloned().unwrap_or_default();
+            let decl = col_decl_types.get(idx).and_then(|d| d.as_deref());
+            let runtime = inferred_types.get(idx).copied().flatten();
+            let base_type = resolve_metabase_type(decl, runtime).to_string();
+            cols.push(DatasetColumn {
+                display_name: name.clone(),
+                name,
+                effective_type: base_type.clone(),
+                base_type,
+                source: "native".to_string(),
+            });
+        }
+
+        let row_count = rows_out.len();
+        let running_time = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(DatasetResponse {
+            data: DatasetData {
+                rows: rows_out,
+                cols,
+                native_form: NativeForm {
+                    query: compiled.sql.clone(),
+                    params: compiled.params.clone(),
+                },
+            },
+            row_count,
+            status: "completed".to_string(),
+            running_time,
+        })
+    }
+
+    /// Execute a compiled SQLite query with live `ActiveQueryRegistry` registration
+    /// (`sqlite3_interrupt` cancellation) and an optional millisecond execution deadline.
+    pub fn execute_compiled_with_options(
+        &self,
+        compiled: &CompiledSql,
+        options: &QueryExecutionOptions,
+        registry: Option<&ActiveQueryRegistry>,
+    ) -> Result<DatasetResponse, QueryError> {
+        if compiled.dialect != Dialect::Sqlite {
+            return Err(QueryError::UnsupportedDialect(format!(
+                "SqliteEngine requires sqlite dialect, got {}",
+                compiled.dialect
+            )));
+        }
+
+        let timeout_ms = validate_statement_timeout_ms(options.statement_timeout_ms)?;
+
+        let active_guard = if let Some(reg) = registry {
+            let qid = options
+                .query_id
+                .clone()
+                .unwrap_or_else(|| reg.generate_query_id());
+            Some(reg.register(
+                qid,
+                options.database_id,
+                Dialect::Sqlite,
+                options.user_id,
+                &compiled.sql,
+                timeout_ms,
+                None,
+                CancelHandle::Sqlite {
+                    interrupt_handle: Arc::new(self.conn.get_interrupt_handle()),
+                },
+            )?)
+        } else {
+            None
+        };
+
+        struct WatchdogGuard {
+            state: Arc<(Mutex<bool>, Condvar)>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for WatchdogGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.state;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_one();
+                }
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let _watchdog = timeout_ms.map(|ms| {
+            let state = Arc::new((Mutex::new(false), Condvar::new()));
+            let state_bg = Arc::clone(&state);
+            let timed_out_bg = Arc::clone(&timed_out);
+            let interrupt = self.conn.get_interrupt_handle();
+            let join = std::thread::spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                if let Ok(guard) = lock.lock() {
+                    let deadline = Instant::now() + Duration::from_millis(ms);
+                    let mut done = guard;
+                    while !*done {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            timed_out_bg.store(true, Ordering::SeqCst);
+                            interrupt.interrupt();
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        match cvar.wait_timeout(done, rem) {
+                            Ok((g, _)) => done = g,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+            WatchdogGuard {
+                state,
+                handle: Some(join),
+            }
+        });
+
+        let map_err = |e: rusqlite::Error, with_sql: bool| -> QueryError {
+            if matches!(
+                &e,
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ErrorCode::OperationInterrupted
+            ) {
+                if active_guard.as_ref().is_some_and(|g| g.was_cancelled()) {
+                    return QueryError::Cancelled(
+                        "SQLite query cancelled via sqlite3_interrupt".into(),
+                    );
+                }
+                if timed_out.load(Ordering::SeqCst) {
+                    let ms_note = timeout_ms
+                        .map(|ms| format!(" after {ms}ms"))
+                        .unwrap_or_default();
+                    return QueryError::Timeout(format!(
+                        "SQLite query aborted by statement_timeout{ms_note}"
+                    ));
+                }
+                return QueryError::Cancelled("SQLite query interrupted".into());
+            }
+            if with_sql {
+                QueryError::Database(format!("{e} (sql: {})", compiled.sql))
+            } else {
+                QueryError::Database(e.to_string())
+            }
+        };
+
+        let start = Instant::now();
+        let mut stmt = self
+            .conn
+            .prepare(&compiled.sql)
+            .map_err(|e| map_err(e, true))?;
+
+        let col_count = stmt.column_count();
+        let mut col_names = Vec::with_capacity(col_count);
+        let mut col_decl_types: Vec<Option<String>> = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let name = stmt
+                .column_name(i)
+                .map_err(|e| map_err(e, false))?
+                .to_string();
+            let decl = stmt
+                .columns()
+                .get(i)
+                .and_then(|c| c.decl_type())
+                .map(ToString::to_string);
+            col_names.push(name);
+            col_decl_types.push(decl);
+        }
+
+        let bound_values: Vec<rusqlite::types::Value> = compiled
+            .params
+            .iter()
+            .map(SqlValue::to_rusqlite_value)
+            .collect();
+
+        let mut rows_out: Vec<Vec<Value>> = Vec::new();
+        let mut inferred_types: Vec<Option<&'static str>> = vec![None; col_count];
+
+        let mut raw_rows = stmt
+            .query(params_from_iter(bound_values.iter()))
+            .map_err(|e| map_err(e, false))?;
+
+        while let Some(row) = raw_rows.next().map_err(|e| map_err(e, false))? {
+            let mut row_vals = Vec::with_capacity(col_count);
+            for (idx, inferred_slot) in inferred_types.iter_mut().enumerate() {
+                let raw_val = row.get_ref(idx).map_err(|e| map_err(e, false))?;
                 let (json_val, runtime_type) = rusqlite_ref_to_json(raw_val);
                 if inferred_slot.is_none() {
                     *inferred_slot = runtime_type;
@@ -358,6 +569,15 @@ impl QueryDriver for SqliteEngine {
         analyze: bool,
     ) -> Result<ExplainPlanSummary, QueryError> {
         SqliteEngine::explain_compiled(self, compiled, analyze)
+    }
+
+    fn execute_compiled_with_options(
+        &self,
+        compiled: &CompiledSql,
+        options: &QueryExecutionOptions,
+        registry: Option<&ActiveQueryRegistry>,
+    ) -> Result<DatasetResponse, QueryError> {
+        SqliteEngine::execute_compiled_with_options(self, compiled, options, registry)
     }
 }
 
@@ -902,9 +1122,10 @@ impl Aggregate<PercentileAcc, Option<f64>> for MedianAgg {
     }
 }
 
-/// Register deterministic continuous `PERCENTILE(val, p)`, `MEDIAN(val)`, and `SHA256_HEX(val)`
-/// functions on a SQLite connection so MBQL analytical aggregations and dynamic SQL PII masking
-/// execute with exact PostgreSQL 16 parity.
+/// Register deterministic continuous `PERCENTILE(val, p)`, `MEDIAN(val)`, `SHA256_HEX(val)`,
+/// `REGEXP_SUBSTR(text, pattern)`, and `REGEXP_MATCH(text, pattern, case_sensitive)` functions
+/// on a SQLite connection so MBQL analytical aggregations, regex expressions/filters, and dynamic
+/// SQL PII masking execute with exact PostgreSQL 16 parity.
 pub fn register_sqlite_analytical_functions(conn: &Connection) -> Result<(), QueryError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_aggregate_function("PERCENTILE", 2, flags, PercentileAgg)
@@ -934,6 +1155,28 @@ pub fn register_sqlite_analytical_functions(conn: &Connection) -> Result<(), Que
                 Ok(Some(crate::security::hex_encode(&digest)))
             }
         }
+    })
+    .map_err(|e| QueryError::Database(e.to_string()))?;
+    conn.create_scalar_function("REGEXP_SUBSTR", 2, flags, |ctx| {
+        let text: Option<String> = ctx.get(0)?;
+        let pattern: Option<String> = ctx.get(1)?;
+        let (Some(text), Some(pattern)) = (text, pattern) else {
+            return Ok(None::<String>);
+        };
+        crate::regex_lite::regex_find_first(&text, &pattern, true)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+    })
+    .map_err(|e| QueryError::Database(e.to_string()))?;
+    conn.create_scalar_function("REGEXP_MATCH", 3, flags, |ctx| {
+        let text: Option<String> = ctx.get(0)?;
+        let pattern: Option<String> = ctx.get(1)?;
+        let cs_flag: i64 = ctx.get(2)?;
+        let (Some(text), Some(pattern)) = (text, pattern) else {
+            return Ok(None::<i64>);
+        };
+        let matched = crate::regex_lite::regex_is_match(&text, &pattern, cs_flag != 0)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(Some(if matched { 1 } else { 0 }))
     })
     .map_err(|e| QueryError::Database(e.to_string()))?;
     Ok(())

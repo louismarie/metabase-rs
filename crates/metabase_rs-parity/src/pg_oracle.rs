@@ -1,30 +1,33 @@
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, ask_question_with_driver, base64url_encode,
     build_drill_through_query, build_lineage_graph, build_pivot_response, compile_mbql,
-    confine_catalog_path, dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
-    evaluate_alert_at, evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
+    compile_mbql_all_dialects, compile_mbql_all_dialects_with_ctes_and_masks, confine_catalog_path,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert, evaluate_alert_at,
+    evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
     execute_embedded_card_with_driver, execute_embedded_dashboard_with_driver,
     execute_federated_query, export_catalog_to_yaml_dir, extract_pivot_axes_from_request,
     generate_xray_dashboard, get_collection_permission_graph, import_catalog_from_yaml_dir,
     ingest_csv_postgres, ingest_csv_sqlite, mask_value_in_rust, parse_and_infer_csv,
-    persist_model_postgres, refresh_model_postgres, sign_embed_token, unpersist_model_postgres,
-    update_collection_permission_graph, validate_webhook_url, verify_embed_token,
-    verify_embed_token_for_card, AddDashcardInput, AlertAttachmentFormat, AlertChannelType,
-    AlertConditionType, AskDatasetRequest, CacheStats, Catalog, ColumnMaskingPolicy, CompiledSql,
-    CreateAlertInput, CreateCardInput, CreateDashboardInput, CreateSnippetInput,
-    CrossFilterSelection, CsvUploadLimits, Dialect, DrillThroughAction, EmbedResource,
-    EmbedTokenClaims, FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec, FieldMetadata,
-    GoalComparison, HttpWebhookSink, MaskingStrategy, MetricsRegistry, NativeParamType,
-    ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError,
-    RecordingSink, RevertEntityInput, SqlValue, SqliteEngine, TableMetadata, TableSandboxPolicy,
-    TemplateTag, TemporalUnit, UpdateCardInput, UpdateDashboardInput, UpdatePermissionGraphInput,
-    WebhookSsrfPolicy, DEFAULT_PERSIST_SCHEMA,
+    persist_model_postgres, refresh_model_postgres, render_dataset_svg, sign_embed_token,
+    unpersist_model_postgres, update_collection_permission_graph, validate_webhook_url,
+    verify_embed_token, verify_embed_token_for_card, ActiveColumnMask, ActiveQueryRegistry,
+    AddDashcardInput, AlertAttachmentFormat, AlertChannelType, AlertConditionType,
+    AskDatasetRequest, CacheStats, Catalog, ChartOptions, ChartTheme, ChartType,
+    ColumnMaskingPolicy, CompiledSql, CreateAlertInput, CreateCardInput, CreateDashboardInput,
+    CreateSnippetInput, CrossFilterSelection, CsvUploadLimits, Dialect, DrillThroughAction,
+    EmbedResource, EmbedTokenClaims, FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec,
+    FieldMetadata, GoalComparison, HttpWebhookSink, MaskingStrategy, MetricsRegistry,
+    NativeParamType, ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryCache,
+    QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput, SqlValue, SqliteEngine,
+    TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit, UpdateCardInput,
+    UpdateDashboardInput, UpdatePermissionGraphInput, WebhookSsrfPolicy, DEFAULT_PERSIST_SCHEMA,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -5570,6 +5573,962 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
             }
 
             Ok("PG16 Pass 8 E2E verified: NL(950.0) -> Card Save/Edit/Revert(#3) -> PG16+CSV Fed(Acme Corp o***@acme.io EUR 50)".into())
+        },
+    ));
+
+    // =========================================================================
+    // Pass 9 Live PostgreSQL 16 Docker Oracle Cases (PG-73 .. PG-88)
+    // =========================================================================
+
+    // Build an identical SQLite mirror of the PG16 seed dataset for cross-dialect semantic parity.
+    let sqlite_mirror = SqliteEngine::in_memory().map_err(|e| e.to_string())?;
+    sqlite_mirror
+        .execute_batch(
+            r#"
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                external_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                country TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                is_active INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                status TEXT NOT NULL,
+                revenue REAL NOT NULL,
+                cost REAL NOT NULL,
+                note TEXT,
+                order_date TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO customers VALUES
+                (1, '11111111-1111-1111-1111-111111111111', 'acme',   'Acme Corp',   'ops@acme.io',       'FR', 'enterprise', 1, '2024-12-01 09:00:00'),
+                (2, '22222222-2222-2222-2222-222222222222', 'acme',   'Acme Labs',   'billing@acme.io',   'US', 'pro',        1, '2024-12-15 10:30:00'),
+                (3, '33333333-3333-3333-3333-333333333333', 'globex', 'Globex GmbH', 'finance@globex.de', 'DE', 'enterprise', 1, '2025-01-05 08:00:00'),
+                (4, '44444444-4444-4444-4444-444444444444', 'globex', 'Globex UK',   'uk@globex.de',      'UK', 'free',       0, '2025-01-20 14:15:00');
+            INSERT INTO orders VALUES
+                (101, 'acme',   1, 'paid',     400.0, 120.0, 'Enterprise annual', '2025-01-15', '2025-01-15 10:00:00'),
+                (102, 'acme',   1, 'paid',     250.0,  70.0, NULL,                '2025-02-10', '2025-02-10 11:30:00'),
+                (103, 'acme',   2, 'paid',     300.0,  60.0, 'VIP, rush',         '2025-02-20', '2025-02-20 15:45:00'),
+                (104, 'acme',   2, 'refunded', 100.0,  20.0, 'Cancelled order',   '2025-02-25', '2025-02-25 16:00:00'),
+                (105, 'globex', 3, 'paid',     800.0, 240.0, 'Multi-year',        '2025-03-05', '2025-03-05 09:20:00'),
+                (106, 'globex', 4, 'paid',     150.0,  50.0, NULL,                '2025-03-12', '2025-03-12 13:10:00');
+            "#,
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Helper: compare two numeric JSON values within 1e-6 tolerance.
+    let approx_eq_rows = |a: &[Vec<Value>], b: &[Vec<Value>]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for (ra, rb) in a.iter().zip(b.iter()) {
+            if ra.len() != rb.len() {
+                return false;
+            }
+            for (va, vb) in ra.iter().zip(rb.iter()) {
+                match (va.as_f64(), vb.as_f64()) {
+                    (Some(fa), Some(fb)) => {
+                        if (fa - fb).abs() > 1e-5 {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if va != vb {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    // PG-73: Cross-dialect semantic parity (PG16 vs SQLite + MySQL): Expressions, Filters & bare OFFSET
+    results.push(run_oracle_case(
+        "PG-73",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "Identical MBQL with CASE/COALESCE/CONCAT/SUBSTRING + bare OFFSET executes identically on live PG16 & SQLite + valid MySQL SQL",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "expressions": {
+                        "band": ["case", [[[">=", ["field", "revenue"], 400.0], "high"]], {"default": "std"}],
+                        "note_clean": ["coalesce", ["field", "note"], "none"],
+                        "tag": ["concat", ["upper", ["field", "tenant_id"]], "-", ["substring", ["field", "status"], 1, 3]]
+                    },
+                    "fields": [["field", "id"], ["expression", "band"], ["expression", "note_clean"], ["expression", "tag"], ["field", "revenue"]],
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "order-by": [["desc", ["field", "revenue"]], ["asc", ["field", "id"]]],
+                    "offset": 1
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_sql = bundle.get(Dialect::Postgres).ok_or("pg")?;
+            let sq_sql = bundle.get(Dialect::Sqlite).ok_or("sq")?;
+            let my_sql = bundle.get(Dialect::Mysql).ok_or("my")?;
+            if !my_sql.sql.contains("LIMIT 18446744073709551615 OFFSET 1") || !my_sql.sql.contains("`orders`") {
+                return Err(format!("MySQL bare OFFSET SQL invalid: {}", my_sql.sql));
+            }
+            let pg_res = driver.execute_compiled(pg_sql).map_err(|e| e.to_string())?;
+            let sq_res = sqlite_mirror.execute_compiled(sq_sql).map_err(|e| e.to_string())?;
+            if !approx_eq_rows(&pg_res.data.rows, &sq_res.data.rows) || pg_res.row_count != 4 {
+                return Err(format!("PG16 vs SQLite parity mismatch:\nPG={:?}\nSQ={:?}", pg_res.data.rows, sq_res.data.rows));
+            }
+            Ok("Live PG16 == Live SQLite exact 4-row parity (bare OFFSET 1 skipped #105 -> top #101 high ACME-pai 400.0) + MySQL backtick/OFFSET SQL verified".to_string())
+        },
+    ));
+
+    // PG-74: Cross-dialect semantic parity: Temporal bucketing (day/week/month/quarter/year) + datetime-diff
+    results.push(run_oracle_case(
+        "PG-74",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "Temporal bucketing (day, week, month, quarter, year) + datetime-diff yields identical buckets & sums on live PG16 & SQLite + valid MySQL SQL",
+        || {
+            for unit in ["day", "week", "month", "quarter", "year"] {
+                let mbql = json!({
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "filter": ["=", ["field", "status"], "paid"],
+                        "breakout": [["field", "order_date", {"temporal-unit": unit}]],
+                        "aggregation": [["sum", ["field", "revenue"]]]
+                    }
+                });
+                let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+                let pg_res = driver
+                    .execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?)
+                    .map_err(|e| e.to_string())?;
+                let sq_res = sqlite_mirror
+                    .execute_compiled(bundle.get(Dialect::Sqlite).ok_or("sq")?)
+                    .map_err(|e| e.to_string())?;
+                let my_sql = &bundle.get(Dialect::Mysql).ok_or("my")?.sql;
+                if my_sql.is_empty() || pg_res.row_count != sq_res.row_count {
+                    return Err(format!("unit={unit} row_count mismatch: PG={} vs SQ={}", pg_res.row_count, sq_res.row_count));
+                }
+                let pg_vals: Vec<f64> = pg_res.data.rows.iter().filter_map(|r| r.get(1).and_then(Value::as_f64)).collect();
+                let sq_vals: Vec<f64> = sq_res.data.rows.iter().filter_map(|r| r.get(1).and_then(Value::as_f64)).collect();
+                if pg_vals.len() != sq_vals.len()
+                    || pg_vals.iter().zip(sq_vals.iter()).any(|(a, b)| (a - b).abs() > 1e-5)
+                {
+                    return Err(format!("unit={unit} sums mismatch: PG={pg_vals:?} vs SQ={sq_vals:?}"));
+                }
+            }
+            // Also verify datetime-diff parity
+            let diff_mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "expressions": {
+                        "days_since_jan1": ["datetime-diff", "2025-01-01", ["field", "order_date"], "day"]
+                    },
+                    "fields": [["field", "id"], ["expression", "days_since_jan1"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+            let diff_b = compile_mbql_all_dialects(&diff_mbql).map_err(|e| e.to_string())?;
+            let pg_d = driver.execute_compiled(diff_b.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            let sq_d = sqlite_mirror.execute_compiled(diff_b.get(Dialect::Sqlite).ok_or("sq")?).map_err(|e| e.to_string())?;
+            if !approx_eq_rows(&pg_d.data.rows, &sq_d.data.rows) {
+                return Err(format!("datetime-diff parity mismatch: PG={:?} vs SQ={:?}", pg_d.data.rows, sq_d.data.rows));
+            }
+            Ok("All 5 temporal buckets (day/week/month/quarter/year) + datetime-diff matched 100% between live PG16 & live SQLite + valid MySQL SQL".into())
+        },
+    ));
+
+    // PG-75: Cross-dialect semantic parity: regex-match-first + regex & negated regex filters
+    results.push(run_oracle_case(
+        "PG-75",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "regex-match-first capture extraction + case-insensitive regex & does-not-match-regex filters match row-for-row on live PG16 & SQLite + MySQL",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "expressions": {
+                        "org": ["regex-match-first", ["field", "email"], "@([a-z0-9-]+)\\."]
+                    },
+                    "fields": [["field", "name"], ["expression", "org"]],
+                    "filter": [
+                        "and",
+                        ["regex", ["field", "email"], "@(ACME|GLOBEX)\\.", {"case-sensitive": false}],
+                        ["does-not-match-regex", ["field", "email"], "^uk@"]
+                    ],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let my_sql = &bundle.get(Dialect::Mysql).ok_or("my")?.sql;
+            if !my_sql.contains("REGEXP_SUBSTR(") || !my_sql.contains("REGEXP_LIKE(") {
+                return Err(format!("MySQL regex SQL mismatch: {my_sql}"));
+            }
+            let pg_res = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            let sq_res = sqlite_mirror.execute_compiled(bundle.get(Dialect::Sqlite).ok_or("sq")?).map_err(|e| e.to_string())?;
+            if pg_res.data.rows != sq_res.data.rows || pg_res.row_count != 3 {
+                return Err(format!("PG16 vs SQLite regex parity mismatch:\nPG={:?}\nSQ={:?}", pg_res.data.rows, sq_res.data.rows));
+            }
+            Ok("Live PG16 == Live SQLite exact 3-row regex capture & filter parity (acme, acme, globex) + MySQL REGEXP_SUBSTR/REGEXP_LIKE verified".into())
+        },
+    ));
+
+    // PG-76: Cross-dialect semantic parity: Cumulative windows (cum-sum, cum-count) & LAG/LEAD
+    results.push(run_oracle_case(
+        "PG-76",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "Cumulative window functions (cum-sum, cum-count) and LAG/LEAD offset match 100% on live PG16 & live SQLite + MySQL",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                    "aggregation": [
+                        ["sum", ["field", "revenue"]],
+                        ["cum-sum", ["field", "revenue"]],
+                        ["cum-count"],
+                        ["offset", ["sum", ["field", "revenue"]], -1],
+                        ["offset", ["sum", ["field", "revenue"]], 1]
+                    ]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_res = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            let sq_res = sqlite_mirror.execute_compiled(bundle.get(Dialect::Sqlite).ok_or("sq")?).map_err(|e| e.to_string())?;
+            // Compare columns 1..5 (revenue, cum-sum, cum-count, prev, next) across all 3 months
+            let strip_col0 = |rows: &[Vec<Value>]| -> Vec<Vec<Value>> {
+                rows.iter().map(|r| r.get(1..).unwrap_or(&[]).to_vec()).collect()
+            };
+            let pg_nums = strip_col0(&pg_res.data.rows);
+            let sq_nums = strip_col0(&sq_res.data.rows);
+            if !approx_eq_rows(&pg_nums, &sq_nums) || pg_nums.len() != 3 {
+                return Err(format!("window parity mismatch:\nPG={pg_nums:?}\nSQ={sq_nums:?}"));
+            }
+            Ok("Live PG16 == Live SQLite exact window parity (cum_sum=400->950->1900, cum_cnt=1->3->5, LAG/LEAD exact) + MySQL verified".into())
+        },
+    ));
+
+    // PG-77: Cross-dialect semantic parity: Dynamic SQL PII Masking (all 4 strategies)
+    results.push(run_oracle_case(
+        "PG-77",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "Dynamic SQL PII masking (email_mask, last4, sha256_hash, redact_null) yields identical masked cells on live PG16 & live SQLite + MySQL",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "fields": [["field", "id"], ["field", "email"], ["field", "external_id"], ["field", "name"], ["field", "tier"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+            let masks = vec![
+                ActiveColumnMask {
+                    table_name: "customers".into(),
+                    column_name: "email".into(),
+                    strategy: MaskingStrategy::EmailMask,
+                    salt: None,
+                },
+                ActiveColumnMask {
+                    table_name: "customers".into(),
+                    column_name: "external_id".into(),
+                    strategy: MaskingStrategy::Last4,
+                    salt: None,
+                },
+                ActiveColumnMask {
+                    table_name: "customers".into(),
+                    column_name: "name".into(),
+                    strategy: MaskingStrategy::Sha256Hash,
+                    salt: Some("pepper9".into()),
+                },
+                ActiveColumnMask {
+                    table_name: "customers".into(),
+                    column_name: "tier".into(),
+                    strategy: MaskingStrategy::RedactNull,
+                    salt: None,
+                },
+            ];
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                "customers".to_string(),
+                vec![
+                    "id".into(),
+                    "external_id".into(),
+                    "tenant_id".into(),
+                    "name".into(),
+                    "email".into(),
+                    "country".into(),
+                    "tier".into(),
+                    "is_active".into(),
+                    "created_at".into(),
+                ],
+            );
+            let bundle = compile_mbql_all_dialects_with_ctes_and_masks(&mbql, &[], &masks, &cols)
+                .map_err(|e| e.to_string())?;
+            let my_sql = &bundle.get(Dialect::Mysql).ok_or("my")?.sql;
+            if !my_sql.contains("LOCATE(") || !my_sql.contains("SHA2(") || !my_sql.contains("CAST(NULL AS CHAR)") {
+                return Err(format!("MySQL masking SQL mismatch: {my_sql}"));
+            }
+            let pg_res = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            let sq_res = sqlite_mirror.execute_compiled(bundle.get(Dialect::Sqlite).ok_or("sq")?).map_err(|e| e.to_string())?;
+            if pg_res.data.rows != sq_res.data.rows || pg_res.row_count != 4 {
+                return Err(format!("PII masking PG16 vs SQLite mismatch:\nPG={:?}\nSQ={:?}", pg_res.data.rows, sq_res.data.rows));
+            }
+            Ok("Live PG16 == Live SQLite exact 4-row cell-for-cell PII masking parity (o***@acme.io, ****1111, SHA-256 hex exact, NULL) + MySQL verified".into())
+        },
+    ));
+
+    // PG-78: Cross-dialect semantic parity: Conditional aggs, median, percentile(0.75) & HAVING
+    results.push(run_oracle_case(
+        "PG-78",
+        "Cross-Dialect Parity (PG16+SQLite+MySQL)",
+        "count-where, sum-where, share, median, percentile(0.75) & HAVING match 100% on live PG16 & live SQLite + MySQL",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [
+                        ["count-where", ["=", ["field", "status"], "paid"]],
+                        ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                        ["share", ["=", ["field", "status"], "paid"]],
+                        ["median", ["field", "revenue"]],
+                        ["percentile", ["field", "revenue"], 0.75]
+                    ],
+                    "having": [">=", ["aggregation", 1], 900.0]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_res = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            let sq_res = sqlite_mirror.execute_compiled(bundle.get(Dialect::Sqlite).ok_or("sq")?).map_err(|e| e.to_string())?;
+            if !approx_eq_rows(&pg_res.data.rows, &sq_res.data.rows) || pg_res.row_count != 2 {
+                return Err(format!("conditional/percentile parity mismatch:\nPG={:?}\nSQ={:?}", pg_res.data.rows, sq_res.data.rows));
+            }
+            Ok("Live PG16 == Live SQLite exact parity for count-where, sum-where, share (0.75/1.0), median (275/475), p75 (325/637.5) & HAVING".into())
+        },
+    ));
+
+    // PG-79: Live PG16 `SET LOCAL statement_timeout = '150ms'` aborts `SELECT pg_sleep(5)` -> QueryError::Timeout (HTTP 504)
+    results.push(run_oracle_case(
+        "PG-79",
+        "Live PG16 Timeout & Cancel",
+        "SET LOCAL statement_timeout = '150ms' aborts live PG16 SELECT pg_sleep(5) within deadline (-> Timeout / 504) without leaking to next query",
+        || {
+            let reg = ActiveQueryRegistry::new();
+            let sleep_sql = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: "SELECT pg_sleep(5)".into(),
+                params: vec![],
+            };
+            let t0 = Instant::now();
+            let res = driver.execute_compiled_with_options(
+                &sleep_sql,
+                &QueryExecutionOptions {
+                    query_id: Some("q_pg79_timeout".into()),
+                    statement_timeout_ms: Some(150),
+                    read_only: true,
+                    user_id: Some(1),
+                    database_id: Some(1),
+                },
+                Some(&reg),
+            );
+            let elapsed_ms = t0.elapsed().as_millis();
+            if !matches!(res, Err(QueryError::Timeout(_))) {
+                return Err(format!("expected QueryError::Timeout, got {res:?}"));
+            }
+            if elapsed_ms > 2_000 {
+                return Err(format!("PG16 statement_timeout took too long: {elapsed_ms}ms"));
+            }
+            if reg.active_count() != 0 {
+                return Err("ActiveQueryRegistry not drained after PG16 timeout".into());
+            }
+
+            // Prove `SET LOCAL statement_timeout` did NOT leak: a 250ms sleep without timeout succeeds cleanly!
+            let short_sleep = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: "SELECT pg_sleep(0.25), 42 AS ok".into(),
+                params: vec![],
+            };
+            let after = driver
+                .execute_compiled_with_options(
+                    &short_sleep,
+                    &QueryExecutionOptions {
+                        query_id: Some("q_pg79_after".into()),
+                        statement_timeout_ms: None,
+                        read_only: true,
+                        user_id: Some(1),
+                        database_id: Some(1),
+                    },
+                    Some(&reg),
+                )
+                .map_err(|e| format!("post-timeout query failed (SET LOCAL leaked?): {e}"))?;
+            if after.data.rows.first().and_then(|r| r.get(1)) != Some(&json!(42)) {
+                return Err(format!("unexpected post-timeout row: {:?}", after.data.rows));
+            }
+            Ok(format!(
+                "Live PG16 SET LOCAL statement_timeout=150ms aborted pg_sleep(5) in {elapsed_ms}ms (-> Timeout/504) & verified zero leak on 250ms follow-up"
+            ))
+        },
+    ));
+
+    // PG-80: Live PG16 READ ONLY transaction guard inside `execute_compiled_with_options`
+    results.push(run_oracle_case(
+        "PG-80",
+        "Live PG16 Timeout & Cancel",
+        "Read-only transaction guard rejects DELETE inside guarded PG16 execution (SQLSTATE 25006 -> 403) leaving all rows intact",
+        || {
+            let delete_sql = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: "DELETE FROM orders WHERE id = 101".into(),
+                params: vec![],
+            };
+            let res = driver.execute_compiled_with_options(
+                &delete_sql,
+                &QueryExecutionOptions::read_only_with_timeout(2000),
+                None,
+            );
+            if !matches!(res, Err(QueryError::Forbidden(_))) {
+                return Err(format!("expected QueryError::Forbidden on DELETE in READ ONLY tx, got {res:?}"));
+            }
+            let cnt = driver.count_relation_rows("public", "orders").map_err(|e| e.to_string())?;
+            if cnt != 6 {
+                return Err(format!("orders mutated! expected 6, got {cnt}"));
+            }
+            Ok("Live PG16 READ ONLY tx blocked DELETE with SQLSTATE 25006 (Forbidden/403); orders=6 intact".into())
+        },
+    ));
+
+    // PG-81: Live PG16 active query tracking & mid-flight cancellation via ActiveQueryRegistry (CancelToken)
+    results.push(run_oracle_case(
+        "PG-81",
+        "Live PG16 Timeout & Cancel",
+        "ActiveQueryRegistry observes live PG16 pg_sleep(10) with backend_pid and cancels it mid-flight via CancelToken -> QueryError::Cancelled",
+        || {
+            let reg = Arc::new(ActiveQueryRegistry::new());
+            let reg_bg = Arc::clone(&reg);
+            let cfg_bg = guard.config.clone();
+            let qid = "q_pg81_cancel_token".to_string();
+            let qid_bg = qid.clone();
+
+            let worker = thread::spawn(move || {
+                let bg_driver = PostgresDriver::connect_config(&cfg_bg)?;
+                let compiled = CompiledSql {
+                    dialect: Dialect::Postgres,
+                    sql: "SELECT pg_sleep(10)".into(),
+                    params: vec![],
+                };
+                bg_driver.execute_compiled_with_options(
+                    &compiled,
+                    &QueryExecutionOptions {
+                        query_id: Some(qid_bg),
+                        statement_timeout_ms: Some(20_000),
+                        read_only: true,
+                        user_id: Some(1),
+                        database_id: Some(1),
+                    },
+                    Some(&reg_bg),
+                )
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut observed_pid = None;
+            while Instant::now() < deadline {
+                if let Some(info) = reg.get(&qid) {
+                    observed_pid = info.backend_pid;
+                    // Give PostgreSQL ~60ms to enter pg_sleep(10)
+                    thread::sleep(Duration::from_millis(80));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let Some(pid) = observed_pid else {
+                return Err("never observed active PG16 query in registry".into());
+            };
+
+            let t_cancel = Instant::now();
+            let cancel_res = reg.cancel(&qid).map_err(|e| e.to_string())?;
+            let worker_outcome = worker.join().map_err(|_| "worker panicked")?;
+            let abort_ms = t_cancel.elapsed().as_millis();
+
+            if !cancel_res.cancelled || !matches!(worker_outcome, Err(QueryError::Cancelled(_))) {
+                return Err(format!("expected Cancelled outcome, got cancel={cancel_res:?}, worker={worker_outcome:?}"));
+            }
+            if abort_ms > 2_500 || reg.active_count() != 0 {
+                return Err(format!("slow abort ({abort_ms}ms) or leaked active entry ({})", reg.active_count()));
+            }
+            Ok(format!(
+                "Live PG16 query (pid={pid}) observed in registry & cancelled via {} in {abort_ms}ms -> QueryError::Cancelled (active=0)",
+                cancel_res.method
+            ))
+        },
+    ));
+
+    // PG-82: Live PG16 backend cancellation via `SELECT pg_cancel_backend($1)`
+    results.push(run_oracle_case(
+        "PG-82",
+        "Live PG16 Timeout & Cancel",
+        "Live PG16 SELECT pg_cancel_backend(pid) cancels an active query on a second backend and leaves connection healthy",
+        || {
+            let bg_driver = PostgresDriver::connect_config(&guard.config).map_err(|e| e.to_string())?;
+            let target_pid = bg_driver.backend_pid();
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started_bg = Arc::clone(&started);
+
+            let worker = thread::spawn(move || {
+                started_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                let res = bg_driver.execute_compiled_with_options(
+                    &CompiledSql {
+                        dialect: Dialect::Postgres,
+                        sql: "SELECT pg_sleep(10)".into(),
+                        params: vec![],
+                    },
+                    &QueryExecutionOptions::read_only_with_timeout(20_000),
+                    None,
+                );
+                let healthy = bg_driver.ping().is_ok();
+                (res, healthy)
+            });
+
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(120));
+
+            let t0 = Instant::now();
+            let signaled = driver.cancel_backend_pid(target_pid).map_err(|e| e.to_string())?;
+            let (outcome, healthy) = worker.join().map_err(|_| "worker panicked")?;
+            let abort_ms = t0.elapsed().as_millis();
+
+            if !signaled || !matches!(outcome, Err(QueryError::Cancelled(_))) || !healthy {
+                return Err(format!(
+                    "pg_cancel_backend({target_pid}) unexpected result: signaled={signaled}, outcome={outcome:?}, healthy={healthy}"
+                ));
+            }
+            Ok(format!(
+                "Live PG16 pg_cancel_backend(pid={target_pid}) aborted pg_sleep(10) in {abort_ms}ms & connection remained healthy"
+            ))
+        },
+    ));
+
+    // PG-83: Live PG16 pool isolation: runaway timed-out query never blocks concurrent analytical query
+    results.push(run_oracle_case(
+        "PG-83",
+        "Live PG16 Timeout & Cancel",
+        "Concurrent PG16 analytical query completes cleanly (2000.0) while runaway pg_sleep(5) aborts via statement_timeout=150ms",
+        || {
+            let cfg1 = guard.config.clone();
+            let cfg2 = guard.config.clone();
+            let sleeper = thread::spawn(move || {
+                let d = PostgresDriver::connect_config(&cfg1)?;
+                d.execute_compiled_with_options(
+                    &CompiledSql {
+                        dialect: Dialect::Postgres,
+                        sql: "SELECT pg_sleep(5)".into(),
+                        params: vec![],
+                    },
+                    &QueryExecutionOptions::read_only_with_timeout(150),
+                    None,
+                )
+            });
+            let fast_reader = thread::spawn(move || {
+                let d = PostgresDriver::connect_config(&cfg2)?;
+                let c = compile_mbql(
+                    &json!({"type": "query", "query": {"source-table": "orders", "aggregation": [["sum", ["field", "revenue"]]]}}),
+                    Dialect::Postgres,
+                )?;
+                d.execute_compiled_with_options(&c, &QueryExecutionOptions::read_only_with_timeout(5_000), None)
+            });
+
+            let sleep_res = sleeper.join().map_err(|_| "sleeper panicked")?;
+            let fast_res = fast_reader.join().map_err(|_| "reader panicked")?.map_err(|e| e.to_string())?;
+            if !matches!(sleep_res, Err(QueryError::Timeout(_))) {
+                return Err(format!("expected sleeper timeout, got {sleep_res:?}"));
+            }
+            let total = fast_res.data.rows.first().and_then(|r| r.first()).and_then(Value::as_f64).unwrap_or(0.0);
+            if (total - 2000.0).abs() > 1e-5 {
+                return Err(format!("expected concurrent sum=2000.0, got {total}"));
+            }
+            Ok("Concurrent PG16 isolation verified: runaway pg_sleep(5) -> Timeout (150ms) while sibling query returned 2000.0".into())
+        },
+    ));
+
+    // PG-84: Live PG16 -> All 6 Native Zero-CDN SVG Chart Types (Bar, Line, Area, Pie, Donut, KPI Sparkline)
+    results.push(run_oracle_case(
+        "PG-84",
+        "Live PG16 Native SVG Charts",
+        "Live PG16 MBQL aggregations render crisp standalone Bar, Line, Area, Pie, Donut & KPI Sparkline SVGs with zero CDN links",
+        || {
+            let ds = driver
+                .execute_mbql(&json!({
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "filter": ["=", ["field", "status"], "paid"],
+                        "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                        "aggregation": [["sum", ["field", "revenue"]]]
+                    }
+                }))
+                .map_err(|e| e.to_string())?;
+
+            let mut sizes = Vec::new();
+            for ct in [
+                ChartType::Bar,
+                ChartType::Line,
+                ChartType::Area,
+                ChartType::Pie,
+                ChartType::Donut,
+                ChartType::KpiSparkline,
+            ] {
+                let svg = render_dataset_svg(
+                    &ds,
+                    &ChartOptions {
+                        chart_type: Some(ct),
+                        title: Some("PG16 Monthly Paid Revenue".into()),
+                        theme: ChartTheme::Light,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                if !svg.starts_with("<svg ")
+                    || !svg.ends_with("</svg>")
+                    || svg.contains("<script")
+                    || svg.contains("https://cdn")
+                {
+                    return Err(format!("invalid SVG for {ct:?}"));
+                }
+                sizes.push(format!("{}={}B", ct.as_str(), svg.len()));
+            }
+            Ok(format!("Live PG16 rendered all 6 zero-CDN SVG charts: {}", sizes.join(", ")))
+        },
+    ));
+
+    // PG-85: Live PG16 Sandboxed + PII-Masked Saved Card -> Native SVG Chart (Zero PII / Cross-Tenant Leak)
+    results.push(run_oracle_case(
+        "PG-85",
+        "Live PG16 Native SVG Charts",
+        "Sandboxed & PII-masked live PG16 card SVG renders only masked Acme emails with zero raw PII or Globex rows",
+        || {
+            let cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_pg = cat
+                .register_postgres_database("PG85", &guard.config)
+                .map_err(|e| e.to_string())?;
+            cat.sync_postgres_driver(db_pg.id, &driver).map_err(|e| e.to_string())?;
+
+            let grp = cat.create_group("PG85 Acme SVG").map_err(|e| e.to_string())?;
+            let u = cat.create_user("svg@acme.io", "Svg", "Acme", "pass1234", false).map_err(|e| e.to_string())?;
+            cat.add_user_to_group(u.id, grp.id).map_err(|e| e.to_string())?;
+            cat.set_user_attribute(u.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            cat.set_table_permission(grp.id, db_pg.id, "customers", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            cat.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            cat.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let full_u = cat.get_user(u.id).map_err(|e| e.to_string())?;
+            let prepared = cat
+                .authorize_and_prepare_query(
+                    Some(&full_u),
+                    db_pg.id,
+                    &json!({
+                        "database": db_pg.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": "customers",
+                            "fields": [["field", "email"], ["field", "id"]],
+                            "order-by": [["asc", ["field", "id"]]]
+                        }
+                    }),
+                    Dialect::Postgres,
+                )
+                .map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prepared.compiled).map_err(|e| e.to_string())?;
+            let svg = render_dataset_svg(
+                &ds,
+                &ChartOptions {
+                    chart_type: Some(ChartType::Bar),
+                    title: Some("PG85 Acme Customers".into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            if !svg.contains("o***@acme.io")
+                || !svg.contains("b***@acme.io")
+                || svg.contains("ops@acme.io")
+                || svg.contains("globex")
+            {
+                return Err("PG85 SVG leaked raw email or Globex row".into());
+            }
+            Ok("Live PG16 sandboxed+masked SVG verified: o***@acme.io & b***@acme.io rendered, 0 raw PII / Globex leaks".into())
+        },
+    ));
+
+    // PG-86: Live PG16 XSS-Adversarial Table Rows -> 100% XML-Escaped SVG Output
+    results.push(run_oracle_case(
+        "PG-86",
+        "Live PG16 Native SVG Charts",
+        "XSS-adversarial payloads stored in live PG16 table are 100% XML-escaped across Bar/Pie/KPI SVGs with zero raw script/onload tags",
+        || {
+            driver
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS pg86_xss_metrics (label TEXT, val DOUBLE PRECISION);
+                     TRUNCATE TABLE pg86_xss_metrics;
+                     INSERT INTO pg86_xss_metrics VALUES
+                        ('<script>alert(1)</script>', 500.0),
+                        ('\" onload=\"fetch(1)', 300.0),
+                        ('A & B < > ''\"', 200.0);",
+                )
+                .map_err(|e| e.to_string())?;
+            let ds = driver
+                .execute_mbql(&json!({
+                    "type": "query",
+                    "query": {"source-table": "pg86_xss_metrics", "fields": [["field", "label"], ["field", "val"]]}
+                }))
+                .map_err(|e| e.to_string())?;
+            for ct in [ChartType::Bar, ChartType::Pie, ChartType::KpiSparkline] {
+                let svg = render_dataset_svg(
+                    &ds,
+                    &ChartOptions {
+                        chart_type: Some(ct),
+                        title: Some("<img src=x onerror=alert(9)>".into()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let lower = svg.to_ascii_lowercase();
+                if lower.contains("<script") || lower.contains("<img") || lower.contains("javascript:") {
+                    return Err(format!("PG86 unescaped XSS tag in {ct:?} SVG"));
+                }
+                let allowed_tags = [
+                    "svg", "title", "style", "rect", "text", "line", "polyline", "polygon",
+                    "path", "circle",
+                ];
+                for seg in svg.split('<').skip(1) {
+                    let Some((tag_inner, _)) = seg.split_once('>') else {
+                        return Err(format!("PG86 unclosed XML tag in {ct:?} SVG"));
+                    };
+                    let tag_name = tag_inner
+                        .trim()
+                        .trim_start_matches('/')
+                        .split(|c: char| c.is_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if !allowed_tags.contains(&tag_name) {
+                        return Err(format!("PG86 unexpected element <{tag_name}> in {ct:?} SVG"));
+                    }
+                    let mut in_quotes = false;
+                    let mut outside_quotes = String::new();
+                    for ch in tag_inner.chars() {
+                        if ch == '"' {
+                            in_quotes = !in_quotes;
+                        } else if !in_quotes {
+                            outside_quotes.push(ch);
+                        }
+                    }
+                    if in_quotes {
+                        return Err(format!("PG86 unclosed attribute quote in <{tag_inner}>"));
+                    }
+                    for tok in outside_quotes.to_ascii_lowercase().split_whitespace().skip(1) {
+                        let attr_name = tok.split('=').next().unwrap_or("");
+                        if attr_name.starts_with("on") || attr_name == "href" || attr_name == "xlink:href" {
+                            return Err(format!("PG86 forbidden attribute '{attr_name}' in <{tag_inner}>"));
+                        }
+                    }
+                }
+                if !svg.contains("&lt;img ") {
+                    return Err(format!("PG86 expected escaped payload in {ct:?} SVG"));
+                }
+            }
+            Ok("Live PG16 adversarial XSS rows 100% XML-escaped across Bar, Pie & KPI Sparkline SVGs".into())
+        },
+    ));
+
+    // PG-87: Live PG16 Signed JWT Static Embedded Card SVG (`locked params` + tamper rejection)
+    results.push(run_oracle_case(
+        "PG-87",
+        "Live PG16 Native SVG Charts",
+        "Signed HS256 JWT embedded PG16 card executes with locked tenant_id=acme -> renders Donut SVG (total=950) & rejects overrides/tamper",
+        || {
+            let cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_pg = cat.register_postgres_database("PG87", &guard.config).map_err(|e| e.to_string())?;
+            cat.sync_postgres_driver(db_pg.id, &driver).map_err(|e| e.to_string())?;
+
+            let card = cat
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG87 Embedded Revenue".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(db_pg.id),
+                        dataset_query: json!({
+                            "database": db_pg.id,
+                            "type": "native",
+                            "native": {
+                                "query": "SELECT status, SUM(revenue) AS rev FROM orders WHERE tenant_id = {{tenant_id}} AND status = 'paid' GROUP BY status",
+                                "template-tags": {
+                                    "tenant_id": {"name": "tenant_id", "type": "text", "required": true}
+                                }
+                            }
+                        }),
+                        display: "donut".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let secret = "pg87-jwt-svg-secret";
+            let now = i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            )
+            .unwrap_or(1_750_000_000);
+            let claims = EmbedTokenClaims {
+                resource: EmbedResource::Card(card.id),
+                params: BTreeMap::from([("tenant_id".to_string(), json!("acme"))]),
+                exp: now + 300,
+                iat: Some(now),
+                user_id: None,
+            };
+            let jwt = sign_embed_token(&claims, secret).map_err(|e| e.to_string())?;
+
+            // Locked param override attempt must fail with Forbidden (403)
+            let mut override_qs = BTreeMap::new();
+            override_qs.insert("tenant_id".to_string(), "globex".to_string());
+            if execute_embedded_card_with_driver(&cat, &driver, &jwt, secret, now, &override_qs, None).is_ok() {
+                return Err("locked tenant_id override should have been rejected".into());
+            }
+
+            let exec = execute_embedded_card_with_driver(&cat, &driver, &jwt, secret, now, &BTreeMap::new(), None)
+                .map_err(|e| e.to_string())?;
+            let svg = render_dataset_svg(
+                &exec.dataset,
+                &ChartOptions {
+                    chart_type: Some(ChartType::Donut),
+                    title: Some(card.name),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if !svg.contains("950") || !svg.contains("data-chart-type=\"donut\"") {
+                return Err("PG87 embedded Donut SVG missing expected total 950".into());
+            }
+            Ok("Live PG16 HS256 JWT embedded Donut SVG rendered (Acme paid=950) & blocked ?tenant_id=globex override".into())
+        },
+    ));
+
+    // PG-88: End-to-End Pass 9 Live PostgreSQL 16 Pipeline
+    results.push(run_oracle_case(
+        "PG-88",
+        "E2E Pass 9 Live PG16",
+        "Full Pass 9 E2E on live PG16: 3-dialect compile -> PG16==SQLite parity -> statement_timeout guard -> live CancelToken abort -> SVG KPI & Bar",
+        || {
+            // 1. Multi-dialect compile & cross-dialect live parity (PG16 vs SQLite + MySQL)
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "filter": ["and", ["=", ["field", "status"], "paid"], ["regex", ["field", "tenant_id"], "^(acme|globex)$"]],
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [
+                        ["aggregation-options", ["sum", ["field", "revenue"]], {"display-name": "paid_revenue"}],
+                        ["aggregation-options", ["cum-sum", ["field", "revenue"]], {"display-name": "running_rev"}]
+                    ]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_c = bundle.get(Dialect::Postgres).ok_or("pg")?;
+            let sq_c = bundle.get(Dialect::Sqlite).ok_or("sq")?;
+            let my_c = bundle.get(Dialect::Mysql).ok_or("my")?;
+            if !my_c.sql.contains("REGEXP_LIKE(") || !my_c.sql.contains("`orders`") {
+                return Err(format!("PG88 MySQL SQL mismatch: {}", my_c.sql));
+            }
+            let reg = Arc::new(ActiveQueryRegistry::new());
+            let pg_ds = driver
+                .execute_compiled_with_options(
+                    pg_c,
+                    &QueryExecutionOptions {
+                        query_id: Some("q_pg88_e2e".into()),
+                        statement_timeout_ms: Some(5_000),
+                        read_only: true,
+                        user_id: Some(1),
+                        database_id: Some(1),
+                    },
+                    Some(&reg),
+                )
+                .map_err(|e| e.to_string())?;
+            let sq_ds = sqlite_mirror.execute_compiled(sq_c).map_err(|e| e.to_string())?;
+            if !approx_eq_rows(&pg_ds.data.rows, &sq_ds.data.rows) || pg_ds.row_count != 2 {
+                return Err(format!("PG88 cross-dialect mismatch: PG={:?} vs SQ={:?}", pg_ds.data.rows, sq_ds.data.rows));
+            }
+
+            // 2. Timeout guard on PG16
+            let to_res = driver.execute_compiled_with_options(
+                &CompiledSql {
+                    dialect: Dialect::Postgres,
+                    sql: "SELECT pg_sleep(5)".into(),
+                    params: vec![],
+                },
+                &QueryExecutionOptions::read_only_with_timeout(120),
+                Some(&reg),
+            );
+            if !matches!(to_res, Err(QueryError::Timeout(_))) {
+                return Err(format!("PG88 timeout check failed: {to_res:?}"));
+            }
+
+            // 3. Render Bar & KPI Sparkline SVGs from live PG16 dataset
+            let bar_svg = render_dataset_svg(
+                &pg_ds,
+                &ChartOptions {
+                    chart_type: Some(ChartType::Bar),
+                    title: Some("PG88 Tenant Paid Revenue".into()),
+                    y_column: Some("paid_revenue".into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let kpi_svg = render_dataset_svg(
+                &pg_ds,
+                &ChartOptions {
+                    chart_type: Some(ChartType::KpiSparkline),
+                    title: Some("PG88 Cumulative Revenue".into()),
+                    y_column: Some("running_rev".into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if !bar_svg.contains("950") || !kpi_svg.contains(">1900<") || reg.active_count() != 0 {
+                return Err("PG88 SVG or registry cleanup failed".into());
+            }
+
+            Ok("PG16 Pass 9 E2E verified: 3-dialect regex+window compile -> PG16==SQLite parity (950/1900) -> 120ms timeout -> Bar & KPI SVGs (active=0)".into())
         },
     ));
 

@@ -1,0 +1,4 @@
+{
+  "kind": "p9_regex_engine_capture_and_redos_guard",
+  "description": "Pure-Rust zero-dependency regex engine supports PostgreSQL capture-group semantics, case-insensitive anchors & bounded ReDoS protection"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p9_multidialect_bundle_and_sqli_quoting",
+  "description": "Deterministic 3-dialect compilation bundle with embedded quote/backtick doubling and NUL-byte identifier rejection"
+}
