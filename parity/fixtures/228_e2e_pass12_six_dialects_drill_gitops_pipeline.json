@@ -1,0 +1,4 @@
+{
+  "kind": "p12_e2e_pass12_pipeline",
+  "description": "End-to-end Pass 12 offline pipeline: GitOps export->dry-run->apply -> sandboxed/masked cross-filter & zoom -> 6-warehouse compilation"
+}

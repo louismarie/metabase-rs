@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_view_underlying_records",
+  "description": "Interactive view-underlying-records stripping aggregation/breakout/having with clicked dimensions, time bucket & row cap"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p12_serialize_staging_prod_semantic_diff",
+  "description": "Cross-environment Staging->Prod semantic Added/Modified/Removed diff with field-level deltas & zero drift across divergent DB IDs"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p12_bigquery_quantiles_qualify_regex",
+  "description": "BigQuery APPROX_QUANTILES(100/1000)[OFFSET(k)], native QUALIFY, REGEXP_CONTAINS/EXTRACT, @pN binds & GROUPING SETS pivot"
+}

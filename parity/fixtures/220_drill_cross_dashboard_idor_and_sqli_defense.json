@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_idor_and_sqli_defense",
+  "description": "Cross-dashboard dashcard IDOR rejection (NotFound), native SQL AST drill rejection & parameter-only SQLi defense"
+}

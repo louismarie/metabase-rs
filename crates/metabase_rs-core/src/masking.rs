@@ -148,6 +148,30 @@ pub fn compile_masked_column_expr(
                      ELSE {stars_3} END"
                 )
             }
+            Dialect::Snowflake => {
+                let at_ph = bind(SqlValue::Text("@".to_string()));
+                let stars_ph = bind(SqlValue::Text("***".to_string()));
+                format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     WHEN POSITION({at_ph}, CAST({col_sql} AS VARCHAR)) > 1 THEN \
+                     CONCAT(LEFT(CAST({col_sql} AS VARCHAR), 1), {stars_ph}, SUBSTRING(CAST({col_sql} AS VARCHAR), POSITION({at_ph}, CAST({col_sql} AS VARCHAR)))) \
+                     WHEN LENGTH(CAST({col_sql} AS VARCHAR)) > 0 THEN \
+                     CONCAT(LEFT(CAST({col_sql} AS VARCHAR), 1), {stars_ph}) \
+                     ELSE {stars_ph} END"
+                )
+            }
+            Dialect::BigQuery => {
+                let at_ph = bind(SqlValue::Text("@".to_string()));
+                let stars_ph = bind(SqlValue::Text("***".to_string()));
+                format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     WHEN STRPOS(CAST({col_sql} AS STRING), {at_ph}) > 1 THEN \
+                     CONCAT(SUBSTR(CAST({col_sql} AS STRING), 1, 1), {stars_ph}, SUBSTR(CAST({col_sql} AS STRING), STRPOS(CAST({col_sql} AS STRING), {at_ph}))) \
+                     WHEN LENGTH(CAST({col_sql} AS STRING)) > 0 THEN \
+                     CONCAT(SUBSTR(CAST({col_sql} AS STRING), 1, 1), {stars_ph}) \
+                     ELSE {stars_ph} END"
+                )
+            }
         },
         MaskingStrategy::Last4 => {
             let prefix_ph = bind(SqlValue::Text("****".to_string()));
@@ -167,6 +191,13 @@ pub fn compile_masked_column_expr(
                 Dialect::ClickHouse => format!(
                     "CASE WHEN {col_sql} IS NULL THEN NULL \
                      ELSE concat({prefix_ph}, right(toString({col_sql}), 4)) END"
+                ),
+                Dialect::Snowflake => format!(
+                    "IFF({col_sql} IS NULL, NULL, CONCAT({prefix_ph}, RIGHT(CAST({col_sql} AS VARCHAR), 4)))"
+                ),
+                Dialect::BigQuery => format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     ELSE CONCAT({prefix_ph}, RIGHT(CAST({col_sql} AS STRING), 4)) END"
                 ),
             }
         }
@@ -189,12 +220,21 @@ pub fn compile_masked_column_expr(
                     "CASE WHEN {col_sql} IS NULL THEN NULL \
                      ELSE lower(hex(SHA256(concat({salt_ph}, toString({col_sql}))))) END"
                 ),
+                Dialect::Snowflake => format!(
+                    "IFF({col_sql} IS NULL, NULL, SHA2(CONCAT({salt_ph}, CAST({col_sql} AS VARCHAR)), 256))"
+                ),
+                Dialect::BigQuery => format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     ELSE TO_HEX(SHA256(CONCAT({salt_ph}, CAST({col_sql} AS STRING)))) END"
+                ),
             }
         }
         MaskingStrategy::RedactNull => match dialect {
             Dialect::Postgres | Dialect::Sqlite => "CAST(NULL AS TEXT)".to_string(),
             Dialect::Mysql => "CAST(NULL AS CHAR)".to_string(),
             Dialect::ClickHouse => "CAST(NULL AS Nullable(String))".to_string(),
+            Dialect::Snowflake => "CAST(NULL AS VARCHAR)".to_string(),
+            Dialect::BigQuery => "CAST(NULL AS STRING)".to_string(),
         },
     }
 }
@@ -359,8 +399,9 @@ pub fn build_native_masking_ctes(
             .unwrap_or(match dialect {
                 Dialect::Postgres => "public",
                 Dialect::Sqlite => "main",
-                Dialect::Mysql => "",
+                Dialect::Mysql | Dialect::BigQuery => "",
                 Dialect::ClickHouse => "default",
+                Dialect::Snowflake => "PUBLIC",
             });
         let source_rel = if schema_name.is_empty() {
             dialect.quote_ident(canonical_table)

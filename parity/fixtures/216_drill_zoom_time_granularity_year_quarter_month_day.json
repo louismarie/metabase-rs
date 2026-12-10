@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_zoom_time_granularity",
+  "description": "Chained zoom-time-granularity Year -> Quarter -> Month -> Day with bucket shorthand normalization & backward-zoom rejection"
+}

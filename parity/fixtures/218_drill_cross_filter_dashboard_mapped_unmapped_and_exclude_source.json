@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_cross_filter_dashboard",
+  "description": "Dashboard cross-filter propagation across mapped Native SQL, auto-compatible MBQL, exclude_source & unmapped preserved cards"
+}

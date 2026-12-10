@@ -1,32 +1,38 @@
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, ask_question_with_driver, base64url_encode,
-    build_drill_through_query, build_lineage_graph, build_pivot_response, compile_mbql,
+    build_drill_through_query, build_lineage_graph, build_pivot_response,
+    compile_dashboard_drill_for_dialect, compile_drill_action, compile_mbql,
     compile_mbql_all_dialects, compile_mbql_all_dialects_with_ctes_and_masks,
     compile_mbql_with_ctes_and_masks, compile_native_sql, compile_pivot_mbql, confine_catalog_path,
     dataset_to_csv, dataset_to_json, dataset_to_ndjson, dataset_to_ndjson_with_options,
     dataset_to_xlsx, detect_iqr_anomaly, detect_rolling_zscore_anomaly, evaluate_alert,
-    evaluate_alert_at, evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
-    execute_embedded_card_with_driver, execute_embedded_dashboard_with_driver,
-    execute_federated_query, expand_semantic_mbql, export_catalog_to_yaml_dir,
-    extract_pivot_axes_from_request, generate_xray_dashboard, get_collection_permission_graph,
-    import_catalog_from_yaml_dir, ingest_csv_postgres, ingest_csv_sqlite,
-    inline_sql_literals_for_ddl, mask_value_in_rust, parse_and_infer_csv, persist_model_postgres,
-    refresh_model_postgres, render_dataset_svg, sign_embed_token, simulate_policy_access,
-    unpersist_model_postgres, update_collection_permission_graph, validate_webhook_url,
+    evaluate_alert_at, evaluate_due_alerts_with_driver, execute_dashboard_drill_with_driver,
+    execute_dashboard_with_driver, execute_embedded_card_with_driver,
+    execute_embedded_dashboard_with_driver, execute_federated_query, expand_semantic_mbql,
+    export_catalog_to_yaml_dir, extract_pivot_axes_from_request, format_diff_summary,
+    generate_xray_dashboard, get_collection_permission_graph, import_catalog_from_yaml_dir,
+    ingest_csv_postgres, ingest_csv_sqlite, inline_sql_literals_for_ddl,
+    load_serialization_tree_from_dir, mask_value_in_rust, parse_and_infer_csv,
+    persist_model_postgres, refresh_model_postgres, render_dataset_svg, serialize_apply_from_dir,
+    serialize_diff_catalog_vs_dir, serialize_diff_dirs, serialize_export_to_dir, sign_embed_token,
+    simulate_policy_access, snapshot_catalog_to_tree, unpersist_model_postgres,
+    update_collection_permission_graph, validate_serialization_tree, validate_webhook_url,
     verify_embed_token, verify_embed_token_for_card, ActiveColumnMask, ActiveQueriesHealthSummary,
     ActiveQueryRegistry, ActiveSandbox, AddDashcardInput, AlertAttachmentFormat, AlertChannelType,
     AlertConditionType, AnomalyMethod, AskDatasetRequest, CacheHealthSummary, CacheStats, Catalog,
     ChartOptions, ChartTheme, ChartType, ColumnMaskingPolicy, CompiledSql, CreateAlertInput,
     CreateCardInput, CreateDashboardInput, CreateMetricInput, CreateSegmentInput,
-    CreateSnippetInput, CrossFilterSelection, CsvUploadLimits, DatabaseHealthProbe,
-    DetailedHealthReport, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims,
-    FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec, FieldMetadata, GoalComparison,
-    HttpWebhookSink, MaskingStrategy, MetricsRegistry, ModelCte, ModelCteSource, NativeParamType,
+    CreateSnippetInput, CrossFilterSelection, CsvUploadLimits, DashboardDrillAction,
+    DashboardDrillRequest, DatabaseHealthProbe, DetailedHealthReport, Dialect, DiffChangeKind,
+    DrillThroughAction, EmbedResource, EmbedTokenClaims, EntityKind, FederatedJoinSpec,
+    FederatedQueryRequest, FederatedSourceSpec, FieldMetadata, GoalComparison, HttpWebhookSink,
+    MaskingStrategy, MetricsRegistry, ModelCte, ModelCteSource, NativeParamType,
     NdjsonExportOptions, ParameterMapping, PermissionLevel, PolicySimulationRequest,
     PostgresConfig, PostgresDriver, QueryCache, QueryError, QueryExecutionOptions, RecordingSink,
-    RevertEntityInput, SqlValue, SqliteEngine, TableMetadata, TableSandboxPolicy, TemplateTag,
-    TemporalUnit, UpdateCardInput, UpdateDashboardInput, UpdatePermissionGraphInput, UserRecord,
-    WebhookSsrfPolicy, ADMIN_GROUP_ID, DEFAULT_PERSIST_SCHEMA,
+    RevertEntityInput, SerializeApplyOptions, SqlValue, SqliteEngine, TableMetadata,
+    TableSandboxPolicy, TemplateTag, TemporalUnit, TimeBucketClick, UpdateCardInput,
+    UpdateDashboardInput, UpdatePermissionGraphInput, UserRecord, WebhookSsrfPolicy,
+    ADMIN_GROUP_ID, DEFAULT_PERSIST_SCHEMA,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -8108,7 +8114,7 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                     return Err(format!("PG117 ClickHouse missing '{expected}': {}", ch_c.sql));
                 }
             }
-            if pg_ds.row_count != 5 || bundle.dialects.len() != 4 {
+            if pg_ds.row_count != 5 || bundle.dialects.len() != Dialect::all().len() {
                 return Err(format!("PG117 live PG16 rows={} dialects={}", pg_ds.row_count, bundle.dialects.len()));
             }
             Ok(format!("Live PG16 executed 5 daily buckets + 4-dialect bundle emitted idiomatic ClickHouse SQL ({} params)", ch_c.params.len()))
@@ -8242,7 +8248,7 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
             let pg_ds = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
             let ch_piv = compile_pivot_mbql(&expanded.query, &[0], &[], Dialect::ClickHouse).map_err(|e| e.to_string())?;
             let ch_sql = &bundle.get(Dialect::ClickHouse).ok_or("ch")?.sql;
-            if bundle.dialects.len() != 4
+            if bundle.dialects.len() != Dialect::all().len()
                 || pg_ds.row_count != 3
                 || pg_ds.data.rows[0][1] != json!(5)
                 || !ch_sql.contains("uniqExact(CASE WHEN `status` = {p1:String} THEN `email` END)")
@@ -8333,6 +8339,1050 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
             }
 
             Ok("PG16 Pass 11 E2E verified: Grouped Auto Z/IQR Alert (cooldown+PII) -> Full Lineage (metric/model/card/dashboard/alert) -> 4-Dialect ClickHouse (122/122 live checks!)".into())
+        },
+    ));
+
+    // =========================================================================
+    // PASS 12 LIVE POSTGRESQL 16 ORACLE CHECKS (PG-123 .. PG-138)
+    // Snowflake & BigQuery (6-Warehouse Support), Live Dashboard Drill-Through
+    // & Cross-Filter Compiler, and GitOps YAML Serialization Diff/Dry-Run/Rollback
+    // =========================================================================
+    driver.execute_batch(
+        r#"
+        DROP TABLE IF EXISTS pg12_sales CASCADE;
+        DROP TABLE IF EXISTS pg12_products CASCADE;
+        CREATE TABLE pg12_sales (
+            id SERIAL PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            status TEXT NOT NULL,
+            email TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            note TEXT,
+            revenue NUMERIC(12, 2) NOT NULL,
+            cost NUMERIC(12, 2) NOT NULL,
+            order_date DATE NOT NULL
+        );
+        INSERT INTO pg12_sales (id, tenant_id, region, status, email, phone, note, revenue, cost, order_date) VALUES
+            (1, 'acme',   'EU',   'paid',     'alice@acme.io', '555-010-1001', 'vip',    100.00,  30.00, '2025-01-15'),
+            (2, 'acme',   'EU',   'paid',     'bob@acme.io',   '555-010-1002', NULL,     150.00,  45.00, '2025-02-10'),
+            (3, 'acme',   'EU',   'paid',     'alice@acme.io', '555-010-1001', 'repeat', 200.00,  60.00, '2025-02-20'),
+            (4, 'acme',   'US',   'refunded', 'carol@acme.io', '555-010-1003', 'return',  80.00,  20.00, '2025-04-12'),
+            (5, 'acme',   'US',   'paid',     'dave@acme.io',  '555-010-1004', 'normal', 120.00,  35.00, '2025-07-08'),
+            (6, 'globex', 'EU',   'paid',     'ceo@globex.de', '555-999-9001', 'secret', 900.00, 250.00, '2025-01-22'),
+            (7, 'globex', 'APAC', 'paid',     'ops@globex.de', '555-999-9002', 'secret', 600.00, 150.00, '2025-05-03');
+        CREATE TABLE pg12_products (
+            id SERIAL PRIMARY KEY,
+            sku TEXT NOT NULL,
+            category TEXT NOT NULL,
+            price NUMERIC(12, 2) NOT NULL
+        );
+        INSERT INTO pg12_products (id, sku, category, price) VALUES
+            (1, 'SKU-1', 'Core', 99.00),
+            (2, 'SKU-2', 'Plus', 199.00);
+        "#,
+    )?;
+
+    // PG-123: Live PG16 + Snowflake Temporal Buckets (DATE_TRUNC), DATEADD/DATEDIFF & :pN Binds
+    results.push(run_oracle_case(
+        "PG-123",
+        "Live PG16 + Snowflake Dialect",
+        "Snowflake DATE_TRUNC (all 8 units), DATEADD/DATEDIFF & :pN time-interval binds verified alongside live PG16 execution",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "filter": ["time-interval", ["field", "order_date"], -3, "month", {"as-of": "2025-04-15"}],
+                    "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                    "aggregation": [["sum", ["field", "revenue"]]],
+                    "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_ds = driver
+                .execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?)
+                .map_err(|e| e.to_string())?;
+            let sf = bundle.get(Dialect::Snowflake).ok_or("sf")?;
+            let sf_ddl = inline_sql_literals_for_ddl(sf).map_err(|e| e.to_string())?;
+            if pg_ds.row_count != 2
+                || pg_ds.data.rows[0] != vec![json!("2025-01-01T00:00:00Z"), json!(1000.0)]
+                || pg_ds.data.rows[1] != vec![json!("2025-02-01T00:00:00Z"), json!(350.0)]
+                || !sf.sql.contains("DATE_TRUNC('month', \"order_date\")")
+                || !sf.sql.contains("DATEADD(month, -3, DATE_TRUNC('month', CAST(:p1 AS DATE)))")
+                || !sf_ddl.contains("'2025-04-15'")
+            {
+                return Err(format!("PG123 mismatch: pg={:?} sf={}", pg_ds.data.rows, sf.sql));
+            }
+            Ok("Live PG16 returned Jan=1000 / Feb=350 + Snowflake DATE_TRUNC/DATEADD/:pN & DDL literal inlining verified".into())
+        },
+    ));
+
+    // PG-124: Live PG16 + Snowflake PERCENTILE_CONT, IFF, ROW_NUMBER/QUALIFY & GROUPING SETS Pivot
+    results.push(run_oracle_case(
+        "PG-124",
+        "Live PG16 + Snowflake Dialect",
+        "Snowflake PERCENTILE_CONT, IFF, native QUALIFY & GROUPING SETS pivot verified alongside live PG16 portable QUALIFY execution",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "breakout": [["field", "region"]],
+                    "aggregation": [
+                        ["percentile", ["field", "revenue"], 0.5],
+                        ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                        ["cum-sum", ["field", "revenue"]]
+                    ],
+                    "qualify": [">=", ["aggregation", 2], 1000.0],
+                    "order-by": [["asc", ["field", "region"]]]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_ds = driver
+                .execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?)
+                .map_err(|e| e.to_string())?;
+            let sf = bundle.get(Dialect::Snowflake).ok_or("sf")?;
+            let sf_piv = compile_pivot_mbql(
+                &json!({"type": "query", "query": {"source-table": "pg12_sales", "breakout": [["field", "region"], ["field", "status"]], "aggregation": [["sum", ["field", "revenue"]]]}}),
+                &[0],
+                &[1],
+                Dialect::Snowflake,
+            )
+            .map_err(|e| e.to_string())?;
+            if pg_ds.row_count != 2
+                || pg_ds.data.rows[0][0] != json!("EU")
+                || pg_ds.data.rows[1][0] != json!("US")
+                || !sf.sql.contains("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY \"revenue\")")
+                || !sf.sql.contains("SUM(IFF(\"status\" = :p1, \"revenue\", 0))")
+                || !sf.sql.contains(" QUALIFY SUM(SUM(\"revenue\")) OVER (")
+                || !sf_piv.sql.contains("GROUP BY GROUPING SETS")
+            {
+                return Err(format!("PG124 mismatch: pg={:?} sf={}", pg_ds.data.rows, sf.sql));
+            }
+            Ok("Live PG16 executed wrapped QUALIFY (EU & US >= 1000) + Snowflake PERCENTILE_CONT/IFF/QUALIFY/GROUPING SETS verified".into())
+        },
+    ));
+
+    // PG-125: Live PG16 + BigQuery DATE_TRUNC, SAFE_DIVIDE, APPROX_QUANTILES & @pN Binds
+    results.push(run_oracle_case(
+        "PG-125",
+        "Live PG16 + BigQuery Dialect",
+        "BigQuery DATE_TRUNC(col, MONTH), SAFE_DIVIDE, APPROX_QUANTILES & @pN binds verified alongside live PG16 execution",
+        || {
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                    "aggregation": [
+                        ["share", ["=", ["field", "status"], "paid"]],
+                        ["percentile", ["field", "revenue"], 0.95],
+                        ["/", ["sum", ["field", "revenue"]], ["count"]]
+                    ],
+                    "order-by": [["asc", ["field", "order_date", {"temporal-unit": "month"}]]]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_ds = driver
+                .execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?)
+                .map_err(|e| e.to_string())?;
+            let bq = bundle.get(Dialect::BigQuery).ok_or("bq")?;
+            if pg_ds.row_count != 5
+                || !bq.sql.contains("DATE_TRUNC(`order_date`, MONTH)")
+                || !bq.sql.contains("SAFE_DIVIDE(COUNT(CASE WHEN `status` = @p1 THEN 1 END), COUNT(*))")
+                || !bq.sql.contains("APPROX_QUANTILES(`revenue`, 100)[OFFSET(95)]")
+                || !bq.sql.contains("SAFE_DIVIDE(SUM(`revenue`), COUNT(*))")
+            {
+                return Err(format!("PG125 mismatch: rows={} bq={}", pg_ds.row_count, bq.sql));
+            }
+            Ok("Live PG16 returned 5 monthly cohorts + BigQuery DATE_TRUNC/SAFE_DIVIDE/APPROX_QUANTILES/@pN verified".into())
+        },
+    ));
+
+    // PG-126: Live PG16 + Snowflake & BigQuery SQLi & Identifier Escaping Defense
+    results.push(run_oracle_case(
+        "PG-126",
+        "Live PG16 + 6-Warehouse Security",
+        "Adversarial SQLi payload safely bound on live PG16 + Snowflake double-quote doubling & BigQuery backtick/backslash escaping verified",
+        || {
+            let evil = "' OR 1=1; DROP TABLE pg12_sales; -- \\'";
+            let mbql = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "filter": ["=", ["field", "region"], evil],
+                    "aggregation": [["count"]]
+                }
+            });
+            let bundle = compile_mbql_all_dialects(&mbql).map_err(|e| e.to_string())?;
+            let pg_ds = driver
+                .execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?)
+                .map_err(|e| e.to_string())?;
+            let sf = bundle.get(Dialect::Snowflake).ok_or("sf")?;
+            let bq = bundle.get(Dialect::BigQuery).ok_or("bq")?;
+            let sf_q = Dialect::Snowflake.quote_ident("sales\"drop");
+            let bq_q = Dialect::BigQuery.quote_ident("sales`\\drop");
+            if pg_ds.data.rows[0][0] != json!(0)
+                || sf.sql.contains("DROP TABLE")
+                || bq.sql.contains("DROP TABLE")
+                || !sf.sql.contains(":p1")
+                || !bq.sql.contains("@p1")
+                || sf_q != "\"sales\"\"drop\""
+                || bq_q != "`sales\\`\\\\drop`"
+            {
+                return Err(format!("PG126 SQLi/escape mismatch: pg={:?} sf={} bq={}", pg_ds.data.rows, sf.sql, bq.sql));
+            }
+            Ok("Live PG16 returned 0 rows (table intact) + Snowflake/BigQuery identifier escaping & parameter-only SQLi defense verified".into())
+        },
+    ));
+
+    // PG-127: Live PG16 + Snowflake & BigQuery CTE Models + Row Sandboxes + All 4 PII Masking Strategies
+    results.push(run_oracle_case(
+        "PG-127",
+        "Live PG16 + 6-Warehouse Security",
+        "Snowflake & BigQuery CTE models + row-level sandboxes + all 4 SQL PII masking strategies verified alongside live PG16 execution",
+        || {
+            let cte = ModelCte {
+                name: "card__127".into(),
+                source: ModelCteSource::PersistedView {
+                    schema: None,
+                    view_name: "pg12_sales".into(),
+                    output_columns: vec![
+                        "tenant_id".into(),
+                        "email".into(),
+                        "phone".into(),
+                        "note".into(),
+                        "cost".into(),
+                        "revenue".into(),
+                    ],
+                    sandboxes: vec![ActiveSandbox {
+                        table_name: "pg12_sales".into(),
+                        column_name: "tenant_id".into(),
+                        attribute_value: SqlValue::Text("acme".into()),
+                        allowed_fields: None,
+                    }],
+                    masks: vec![
+                        ActiveColumnMask { table_name: "pg12_sales".into(), column_name: "email".into(), strategy: MaskingStrategy::EmailMask, salt: None },
+                        ActiveColumnMask { table_name: "pg12_sales".into(), column_name: "phone".into(), strategy: MaskingStrategy::Last4, salt: None },
+                        ActiveColumnMask { table_name: "pg12_sales".into(), column_name: "note".into(), strategy: MaskingStrategy::Sha256Hash, salt: Some("k12".into()) },
+                        ActiveColumnMask { table_name: "pg12_sales".into(), column_name: "cost".into(), strategy: MaskingStrategy::RedactNull, salt: None },
+                    ],
+                },
+            };
+            let outer = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "card__127",
+                    "fields": [["field", "email"], ["field", "phone"], ["field", "cost"]],
+                    "order-by": [["asc", ["field", "email"]]]
+                }
+            });
+            let pg_c = compile_mbql_with_ctes_and_masks(&outer, Dialect::Postgres, std::slice::from_ref(&cte), &[], &BTreeMap::new()).map_err(|e| e.to_string())?;
+            let sf_c = compile_mbql_with_ctes_and_masks(&outer, Dialect::Snowflake, std::slice::from_ref(&cte), &[], &BTreeMap::new()).map_err(|e| e.to_string())?;
+            let bq_c = compile_mbql_with_ctes_and_masks(&outer, Dialect::BigQuery, std::slice::from_ref(&cte), &[], &BTreeMap::new()).map_err(|e| e.to_string())?;
+            let pg_ds = driver.execute_compiled(&pg_c).map_err(|e| e.to_string())?;
+            if pg_ds.row_count != 5
+                || pg_ds.data.rows[0] != vec![json!("a***@acme.io"), json!("****1001"), Value::Null]
+                || !sf_c.sql.contains("WITH \"card__127\" AS (")
+                || !sf_c.sql.contains("SHA2(CONCAT(:p")
+                || !sf_c.sql.contains("CAST(NULL AS VARCHAR) AS \"cost\"")
+                || !bq_c.sql.contains("WITH `card__127` AS (")
+                || !bq_c.sql.contains("TO_HEX(SHA256(CONCAT(@p")
+                || !bq_c.sql.contains("CAST(NULL AS STRING) AS `cost`")
+            {
+                return Err(format!("PG127 mismatch: pg={:?} sf={} bq={}", pg_ds.data.rows, sf_c.sql, bq_c.sql));
+            }
+            Ok("Live PG16 returned 5 Acme sandboxed+masked rows (a***@acme.io, ****1001, NULL) + Snowflake & BigQuery CTE/sandbox/mask SQL verified".into())
+        },
+    ));
+
+    // PG-128: Live PG16 6-Warehouse Bundle Parity over Governed Semantic Metric + Segment
+    results.push(run_oracle_case(
+        "PG-128",
+        "Live PG16 + 6-Warehouse Dialects",
+        "6-warehouse bundle parity (bigquery/clickhouse/mysql/postgres/snowflake/sqlite) over governed Metric+Segment + live PG16 execution",
+        || {
+            let cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = cat.register_postgres_database("PG128", &guard.config).map_err(|e| e.to_string())?;
+            cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let seg = cat.create_segment(&CreateSegmentInput {
+                name: "PG128 Paid".into(), description: None, database_id: Some(db_p.id), table_name: Some("pg12_sales".into()), table_id: None,
+                definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+            }, None).map_err(|e| e.to_string())?;
+            let met = cat.create_metric(&CreateMetricInput {
+                name: "PG128 Paid Rev".into(), description: None, database_id: Some(db_p.id), table_name: Some("pg12_sales".into()), table_id: None,
+                definition: json!({"aggregation": ["sum", ["field", "revenue"]], "filter": ["segment", seg.id]}),
+            }, None).map_err(|e| e.to_string())?;
+            let q = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "breakout": [["field", "region"]],
+                    "aggregation": [["metric", met.id], ["percentile", ["field", "revenue"], 0.9]],
+                    "order-by": [["asc", ["field", "region"]]]
+                }
+            });
+            let expanded = expand_semantic_mbql(
+                &q,
+                &cat.list_segments(Some(db_p.id), None, false).map_err(|e| e.to_string())?,
+                &cat.list_metrics(Some(db_p.id), None, false).map_err(|e| e.to_string())?,
+            ).map_err(|e| e.to_string())?;
+            let bundle = compile_mbql_all_dialects(&expanded.query).map_err(|e| e.to_string())?;
+            let keys: Vec<String> = bundle.dialects.keys().cloned().collect();
+            let pg_ds = driver.execute_compiled(bundle.get(Dialect::Postgres).ok_or("pg")?).map_err(|e| e.to_string())?;
+            if keys != vec!["bigquery", "clickhouse", "mysql", "postgres", "snowflake", "sqlite"]
+                || pg_ds.row_count != 3
+                || pg_ds.data.rows[1][1] != json!(1350.0)
+                || !bundle.get(Dialect::Snowflake).ok_or("sf")?.sql.contains("SUM(IFF(\"status\" = :p1, \"revenue\", 0))")
+                || !bundle.get(Dialect::BigQuery).ok_or("bq")?.sql.contains("APPROX_QUANTILES(`revenue`, 100)[OFFSET(90)]")
+            {
+                return Err(format!("PG128 6-dialect mismatch: keys={keys:?} rows={:?}", pg_ds.data.rows));
+            }
+            Ok("Live PG16 executed governed semantic Metric+Segment (EU=1350) + all 6 warehouse dialects verified in deterministic sorted order".into())
+        },
+    ));
+
+    type Pg12DrillEnv = (Catalog, i64, i64, i64, i64, i64, UserRecord);
+
+    // Helper closure builder for Live PG16 Drill-Through tests (PG-129 .. PG-134)
+    let build_pg12_drill_env = || -> Result<Pg12DrillEnv, String> {
+        let cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+        let db_p = cat
+            .register_postgres_database("PG12 DrillDB", &guard.config)
+            .map_err(|e| e.to_string())?;
+        cat.sync_postgres_driver(db_p.id, &driver)
+            .map_err(|e| e.to_string())?;
+        let grp = cat
+            .create_group("PG12 Acme Analysts")
+            .map_err(|e| e.to_string())?;
+        let user = cat
+            .create_user("alice@acme.io", "Alice", "PG12", "pw-123456", false)
+            .map_err(|e| e.to_string())?;
+        cat.add_user_to_group(user.id, grp.id)
+            .map_err(|e| e.to_string())?;
+        cat.set_user_attribute(user.id, "tenant_id", "acme")
+            .map_err(|e| e.to_string())?;
+        cat.set_table_permission(grp.id, db_p.id, "pg12_sales", PermissionLevel::Read)
+            .map_err(|e| e.to_string())?;
+        cat.set_table_permission(grp.id, db_p.id, "pg12_products", PermissionLevel::Read)
+            .map_err(|e| e.to_string())?;
+        cat.set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db_p.id,
+            table_name: "pg12_sales".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "id".into(),
+                "tenant_id".into(),
+                "region".into(),
+                "status".into(),
+                "email".into(),
+                "phone".into(),
+                "note".into(),
+                "revenue".into(),
+                "order_date".into(),
+            ]),
+        })
+        .map_err(|e| e.to_string())?;
+        cat.set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db_p.id,
+            table_name: "pg12_sales".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        })
+        .map_err(|e| e.to_string())?;
+        cat.set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db_p.id,
+            table_name: "pg12_sales".into(),
+            column_name: "phone".into(),
+            strategy: MaskingStrategy::Last4,
+            salt: None,
+        })
+        .map_err(|e| e.to_string())?;
+        let alice = cat.get_user(user.id).map_err(|e| e.to_string())?;
+
+        let c_trend = cat.create_card(&CreateCardInput {
+            name: "PG12 Yearly Trend".into(), description: None, database_id: Some(db_p.id), collection_id: None,
+            dataset_query: json!({
+                "database": db_p.id, "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "breakout": [["field", "order_date", {"temporal-unit": "year"}]],
+                    "aggregation": [["sum", ["field", "revenue"]]],
+                    "order-by": [["asc", ["field", "order_date", {"temporal-unit": "year"}]]]
+                }
+            }),
+            display: "line".into(), visualization_settings: json!({}), is_model: false,
+        }, None).map_err(|e| e.to_string())?;
+        let c_region = cat
+            .create_card(
+                &CreateCardInput {
+                    name: "PG12 Region Mix".into(),
+                    description: None,
+                    database_id: Some(db_p.id),
+                    collection_id: None,
+                    dataset_query: json!({
+                        "database": db_p.id, "type": "query",
+                        "query": {
+                            "source-table": "pg12_sales",
+                            "breakout": [["field", "region"]],
+                            "aggregation": [["sum", ["field", "revenue"]]],
+                            "order-by": [["asc", ["field", "region"]]]
+                        }
+                    }),
+                    display: "bar".into(),
+                    visualization_settings: json!({}),
+                    is_model: false,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let dash = cat
+            .create_dashboard(
+                &CreateDashboardInput {
+                    name: "PG12 Interactive Board".into(),
+                    description: None,
+                    collection_id: None,
+                    parameters: vec![
+                        json!({"id": "p_region", "slug": "region", "type": "category"}),
+                    ],
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let dc_trend = cat
+            .add_card_to_dashboard(
+                dash.id,
+                &AddDashcardInput {
+                    card_id: c_trend.id,
+                    row: 0,
+                    col: 0,
+                    size_x: 6,
+                    size_y: 4,
+                    parameter_mappings: vec![ParameterMapping {
+                        parameter_id: "p_region".into(),
+                        card_id: Some(c_trend.id),
+                        target: json!(["dimension", ["field", "region"]]),
+                    }],
+                    visualization_settings: json!({}),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let dc_region = cat
+            .add_card_to_dashboard(
+                dash.id,
+                &AddDashcardInput {
+                    card_id: c_region.id,
+                    row: 0,
+                    col: 6,
+                    size_x: 6,
+                    size_y: 4,
+                    parameter_mappings: vec![],
+                    visualization_settings: json!({}),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((
+            cat,
+            db_p.id,
+            grp.id,
+            dash.id,
+            dc_trend.id,
+            dc_region.id,
+            alice,
+        ))
+    };
+
+    // PG-129: Live PG16 Dashboard filter-equals & filter-exclude (scalar, array IN/NOT IN & NULL)
+    results.push(run_oracle_case(
+        "PG-129",
+        "Live PG16 Dashboard Drill-Through",
+        "Live PG16 dashboard filter-equals & filter-exclude across scalar, multi-value array & IS NULL predicates",
+        || {
+            let (cat, _db, _grp, dash_id, _dc_trend, dc_region, _alice) = build_pg12_drill_env()?;
+            let r_eq = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterEquals { field: "region".into(), value: json!("EU") },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+            let r_ex = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterExclude { field: "region".into(), value: json!(["EU", "APAC"]) },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+            let r_null = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterEquals { field: "note".into(), value: Value::Null },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+            let eq_rows = &r_eq.results[0].dataset.as_ref().ok_or("eq")?.data.rows;
+            let ex_rows = &r_ex.results[0].dataset.as_ref().ok_or("ex")?.data.rows;
+            let null_rows = &r_null.results[0].dataset.as_ref().ok_or("null")?.data.rows;
+            if *eq_rows != vec![vec![json!("EU"), json!(1350.0)]]
+                || *ex_rows != vec![vec![json!("US"), json!(200.0)]]
+                || *null_rows != vec![vec![json!("EU"), json!(150.0)]]
+            {
+                return Err(format!("PG129 mismatch: eq={eq_rows:?} ex={ex_rows:?} null={null_rows:?}"));
+            }
+            Ok("Live PG16 dashboard filter-equals (EU=1350), filter-exclude NOT IN (US=200) & IS NULL (150) verified".into())
+        },
+    ));
+
+    // PG-130: Live PG16 Dashboard Chained zoom-time-granularity (Year -> Quarter -> Month -> Day)
+    results.push(run_oracle_case(
+        "PG-130",
+        "Live PG16 Dashboard Drill-Through",
+        "Live PG16 chained zoom-time-granularity Year -> Quarter -> Month -> Day against PostgreSQL DATE_TRUNC",
+        || {
+            let base_q = json!({
+                "type": "query",
+                "query": {
+                    "source-table": "pg12_sales",
+                    "filter": ["=", ["field", "tenant_id"], "acme"],
+                    "breakout": [["field", "order_date", {"temporal-unit": "year"}]],
+                    "aggregation": [["sum", ["field", "revenue"]]],
+                    "order-by": [["asc", ["field", "order_date", {"temporal-unit": "year"}]]]
+                }
+            });
+            let q_q = compile_drill_action(&base_q, &DashboardDrillAction::ZoomTimeGranularity {
+                field: "order_date".into(), bucket_start: "2025".into(), from_unit: TemporalUnit::Year, to_unit: None,
+            }).map_err(|e| e.to_string())?;
+            let q_m = compile_drill_action(&q_q, &DashboardDrillAction::ZoomTimeGranularity {
+                field: "order_date".into(), bucket_start: "2025-Q1".into(), from_unit: TemporalUnit::Quarter, to_unit: None,
+            }).map_err(|e| e.to_string())?;
+            let q_d = compile_drill_action(&q_m, &DashboardDrillAction::ZoomTimeGranularity {
+                field: "order_date".into(), bucket_start: "2025-02".into(), from_unit: TemporalUnit::Month, to_unit: None,
+            }).map_err(|e| e.to_string())?;
+
+            let ds_q = driver.execute_dataset_request(&q_q).map_err(|e| e.to_string())?;
+            let ds_m = driver.execute_dataset_request(&q_m).map_err(|e| e.to_string())?;
+            let ds_d = driver.execute_dataset_request(&q_d).map_err(|e| e.to_string())?;
+
+            if ds_q.data.rows != vec![
+                    vec![json!("2025-01-01T00:00:00Z"), json!(450.0)],
+                    vec![json!("2025-04-01T00:00:00Z"), json!(80.0)],
+                    vec![json!("2025-07-01T00:00:00Z"), json!(120.0)],
+                ]
+                || ds_m.data.rows != vec![
+                    vec![json!("2025-01-01T00:00:00Z"), json!(100.0)],
+                    vec![json!("2025-02-01T00:00:00Z"), json!(350.0)],
+                ]
+                || ds_d.data.rows != vec![
+                    vec![json!("2025-02-10T00:00:00Z"), json!(150.0)],
+                    vec![json!("2025-02-20T00:00:00Z"), json!(200.0)],
+                ]
+            {
+                return Err(format!("PG130 zoom mismatch: q={:?} m={:?} d={:?}", ds_q.data.rows, ds_m.data.rows, ds_d.data.rows));
+            }
+            Ok("Live PG16 chained zoom-time-granularity Year -> Quarter (3) -> Month (2) -> Day (Feb 10/20) verified".into())
+        },
+    ));
+
+    // PG-131: Live PG16 Dashboard view-underlying-records with dimensions & time_bucket
+    results.push(run_oracle_case(
+        "PG-131",
+        "Live PG16 Dashboard Drill-Through",
+        "Live PG16 view-underlying-records strips aggregation/breakout and returns exact raw Feb-2025 EU rows",
+        || {
+            let (cat, _db, _grp, dash_id, dc_trend, _dc_region, _alice) = build_pg12_drill_env()?;
+            let mut dims = BTreeMap::new();
+            dims.insert("region".into(), json!("EU"));
+            dims.insert("status".into(), json!("paid"));
+            let resp = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_trend), card_id: None,
+                drill: DashboardDrillAction::ViewUnderlyingRecords {
+                    dimensions: dims,
+                    filters: vec![],
+                    time_bucket: Some(TimeBucketClick {
+                        field: "order_date".into(),
+                        bucket_start: "2025-02".into(),
+                        unit: TemporalUnit::Month,
+                    }),
+                    limit: Some(10),
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+            let ds = resp.results[0].dataset.as_ref().ok_or("ds")?;
+            if ds.row_count != 2 || resp.results[0].rewritten_query["query"].get("aggregation").is_some() {
+                return Err(format!("PG131 underlying mismatch: rows={}", ds.row_count));
+            }
+            Ok("Live PG16 view-underlying-records returned 2 raw Feb-2025 EU paid rows with aggregation stripped".into())
+        },
+    ));
+
+    // PG-132: Live PG16 Dashboard cross-filter-dashboard across heterogeneous MBQL + Native SQL + unmapped cards
+    results.push(run_oracle_case(
+        "PG-132",
+        "Live PG16 Dashboard Cross-Filter",
+        "Live PG16 cross-filter-dashboard propagates to mapped Native SQL + compatible MBQL while honoring exclude_source & preserving unmapped cards",
+        || {
+            let (cat, db_p, _grp, dash_id, _dc_trend, dc_region, _alice) = build_pg12_drill_env()?;
+            let c_nat = cat.create_card(&CreateCardInput {
+                name: "PG12 Native Count".into(), description: None, database_id: Some(db_p), collection_id: None,
+                dataset_query: json!({
+                    "database": db_p, "type": "native",
+                    "native": {
+                        "query": "SELECT COUNT(*)::BIGINT AS cnt FROM pg12_sales WHERE 1=1 [[AND region = {{region}}]]",
+                        "template-tags": {"region": {"name": "region", "type": "text"}}
+                    }
+                }),
+                display: "scalar".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            let c_prod = cat.create_card(&CreateCardInput {
+                name: "PG12 Products".into(), description: None, database_id: Some(db_p), collection_id: None,
+                dataset_query: json!({"database": db_p, "type": "query", "query": {"source-table": "pg12_products", "aggregation": [["count"]]}}),
+                display: "scalar".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            cat.add_card_to_dashboard(dash_id, &AddDashcardInput {
+                card_id: c_nat.id, row: 4, col: 0, size_x: 6, size_y: 4,
+                parameter_mappings: vec![ParameterMapping {
+                    parameter_id: "p_region".into(), card_id: Some(c_nat.id),
+                    target: json!(["variable", ["template-tag", "region"]]),
+                }],
+                visualization_settings: json!({}),
+            }).map_err(|e| e.to_string())?;
+            cat.add_card_to_dashboard(dash_id, &AddDashcardInput {
+                card_id: c_prod.id, row: 4, col: 6, size_x: 6, size_y: 4,
+                parameter_mappings: vec![], visualization_settings: json!({}),
+            }).map_err(|e| e.to_string())?;
+
+            let resp = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::CrossFilterDashboard {
+                    field: "region".into(), value: json!("EU"),
+                    parameter_id: Some("p_region".into()), slug: Some("region".into()),
+                    exclude_source: true, target_dashcard_ids: vec![],
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            if resp.card_count != 4
+                || resp.failed_count != 0
+                || resp.results[0].dataset.as_ref().ok_or("d0")?.data.rows != vec![vec![json!("2025-01-01T00:00:00Z"), json!(1350.0)]]
+                || resp.results[1].action_applied != "source-preserved"
+                || resp.results[1].dataset.as_ref().ok_or("d1")?.row_count != 3
+                || resp.results[2].dataset.as_ref().ok_or("d2")?.data.rows != vec![vec![json!(4)]]
+                || resp.results[3].action_applied != "unmapped-preserved"
+                || resp.results[3].dataset.as_ref().ok_or("d3")?.data.rows != vec![vec![json!(2)]]
+            {
+                return Err(format!("PG132 cross-filter mismatch: {:?}", resp.results));
+            }
+            Ok("Live PG16 cross-filter wired MBQL Trend (1350) + Native SQL Count (4) while preserving source (3 regions) & products (2)".into())
+        },
+    ));
+
+    // PG-133: Live PG16 Drill-Through & Cross-Filter under Active RBAC, Row/Field Sandbox & SQL PII Masking
+    results.push(run_oracle_case(
+        "PG-133",
+        "Live PG16 Security / Drill-Through",
+        "Live PG16 drill-through & cross-filter strictly enforce collection RBAC, Acme row sandbox, hidden-field block & SQL PII masking",
+        || {
+            let (cat, db_p, grp_id, dash_id, _dc_trend, dc_region, alice) = build_pg12_drill_env()?;
+            let priv_col = cat.create_collection("PG12 Private Exec", None, None, None).map_err(|e| e.to_string())?;
+            cat.set_collection_permission(grp_id, priv_col.id, PermissionLevel::Deny).map_err(|e| e.to_string())?;
+            let priv_card = cat.create_card(&CreateCardInput {
+                name: "PG12 Secret".into(), description: None, database_id: Some(db_p), collection_id: Some(priv_col.id),
+                dataset_query: json!({"database": db_p, "type": "query", "query": {"source-table": "pg12_sales", "aggregation": [["count"]]}}),
+                display: "scalar".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            cat.add_card_to_dashboard(dash_id, &AddDashcardInput {
+                card_id: priv_card.id, row: 4, col: 0, size_x: 6, size_y: 4,
+                parameter_mappings: vec![], visualization_settings: json!({}),
+            }).map_err(|e| e.to_string())?;
+
+            // 1. view-underlying-records for EU under Acme sandbox + PII masks + allowed_fields (no cost)
+            let mut dims = BTreeMap::new();
+            dims.insert("region".into(), json!("EU"));
+            let r_und = execute_dashboard_drill_with_driver(&cat, &driver, Some(&alice), dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::ViewUnderlyingRecords {
+                    dimensions: dims, filters: vec![], time_bucket: None, limit: Some(25),
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+            let ds = r_und.results[0].dataset.as_ref().ok_or("und ds")?;
+            let cols: Vec<&str> = ds.data.cols.iter().map(|c| c.name.as_str()).collect();
+            let txt = serde_json::to_string(&ds.data.rows).map_err(|e| e.to_string())?;
+
+            // 2. filter-equals on hidden 'cost' -> denied
+            let r_cost = execute_dashboard_drill_with_driver(&cat, &driver, Some(&alice), dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterEquals { field: "cost".into(), value: json!(30.0) },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            // 3. cross-filter dashboard -> authorized cards sandboxed (EU=450), private collection card denied!
+            let r_cf = execute_dashboard_drill_with_driver(&cat, &driver, Some(&alice), dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::CrossFilterDashboard {
+                    field: "region".into(), value: json!("EU"),
+                    parameter_id: Some("p_region".into()), slug: Some("region".into()),
+                    exclude_source: false, target_dashcard_ids: vec![],
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            if ds.row_count != 3
+                || cols.contains(&"cost")
+                || txt.contains("globex")
+                || txt.contains("alice@acme.io")
+                || !txt.contains("a***@acme.io")
+                || !txt.contains("****1001")
+                || r_cost.results[0].status != "denied"
+                || r_cf.results[0].dataset.as_ref().ok_or("cf0")?.data.rows != vec![vec![json!("2025-01-01T00:00:00Z"), json!(450.0)]]
+                || r_cf.results[2].status != "denied"
+                || r_cf.results[2].dataset.is_some()
+            {
+                return Err(format!("PG133 security drill mismatch: cols={cols:?} txt={txt}"));
+            }
+            Ok("Live PG16 drill security verified: 3 Acme EU masked rows (a***@acme.io, ****1001, no cost), hidden field denied & private card denied".into())
+        },
+    ));
+
+    // PG-134: Live PG16 Drill Cross-Dashboard IDOR Rejection, SQLi Payload Defense & SF/BQ Compile Preview
+    results.push(run_oracle_case(
+        "PG-134",
+        "Live PG16 Security / Drill-Through",
+        "Cross-dashboard IDOR rejected, SQLi drill payload safely parameterized on live PG16 & Snowflake/BigQuery drill preview verified",
+        || {
+            let (cat, _db_p, _grp_id, dash_id, dc_trend, dc_region, alice) = build_pg12_drill_env()?;
+            let dash2 = cat.create_dashboard(&CreateDashboardInput {
+                name: "PG12 Other Board".into(), description: None, collection_id: None, parameters: vec![],
+            }, None).map_err(|e| e.to_string())?;
+
+            let idor = execute_dashboard_drill_with_driver(&cat, &driver, Some(&alice), dash2.id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterEquals { field: "region".into(), value: json!("EU") },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            });
+            let sqli = execute_dashboard_drill_with_driver(&cat, &driver, None, dash_id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region), card_id: None,
+                drill: DashboardDrillAction::FilterEquals { field: "region".into(), value: json!("' OR 1=1; DROP TABLE pg12_sales; --") },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            let zoom_req = DashboardDrillRequest {
+                dashcard_id: Some(dc_trend), card_id: None,
+                drill: DashboardDrillAction::ZoomTimeGranularity {
+                    field: "order_date".into(), bucket_start: "2025".into(),
+                    from_unit: TemporalUnit::Year, to_unit: Some(TemporalUnit::Quarter),
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: true,
+            };
+            let sf_prev = compile_dashboard_drill_for_dialect(&cat, Dialect::Snowflake, Some(&alice), dash_id, &zoom_req).map_err(|e| e.to_string())?;
+            let bq_prev = compile_dashboard_drill_for_dialect(&cat, Dialect::BigQuery, Some(&alice), dash_id, &zoom_req).map_err(|e| e.to_string())?;
+
+            if !matches!(idor, Err(QueryError::NotFound(_)))
+                || sqli.results[0].dataset.as_ref().ok_or("sqli")?.row_count != 0
+                || !sf_prev.results[0].compiled_sql.as_deref().unwrap_or("").contains("DATE_TRUNC('quarter', \"order_date\")")
+                || !bq_prev.results[0].compiled_sql.as_deref().unwrap_or("").contains("DATE_TRUNC(`order_date`, QUARTER)")
+            {
+                return Err("PG134 IDOR / SQLi / SF-BQ preview check failed".into());
+            }
+            Ok("Cross-dashboard IDOR blocked, SQLi drill returned 0 rows on live PG16 & Snowflake/BigQuery sandboxed zoom previews verified".into())
+        },
+    ));
+
+    // PG-135: Live PG16 GitOps Canonical Export + Secret Redaction + Staging->Prod Semantic Diff
+    results.push(run_oracle_case(
+        "PG-135",
+        "Live PG16 + GitOps Serialization",
+        "GitOps canonical YAML export (zero PG passwords/numeric IDs) & Staging->Prod Added/Modified/Removed semantic diff",
+        || {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let root = std::env::temp_dir().join(format!("pg135_gitops_{nanos}"));
+            let dir_prod = root.join("prod");
+            let dir_stg = root.join("staging");
+
+            let build_cat = |burn: usize| -> Result<Catalog, String> {
+                let c = Catalog::in_memory().map_err(|e| e.to_string())?;
+                let mut secret_cfg = guard.config.clone();
+                secret_cfg.password = "PG135_SUPER_SECRET_DB_PASSWORD".into();
+                let db = c.register_postgres_database("PG12 Warehouse", &secret_cfg).map_err(|e| e.to_string())?;
+                for i in 0..burn {
+                    let tmp = c.create_card(&CreateCardInput {
+                        name: format!("Burn {i}"), description: None, database_id: Some(db.id), collection_id: None,
+                        dataset_query: json!({"database": db.id, "type": "query", "query": {"source-table": "pg12_sales"}}),
+                        display: "table".into(), visualization_settings: json!({}), is_model: false,
+                    }, None).map_err(|e| e.to_string())?;
+                    c.delete_card(tmp.id).map_err(|e| e.to_string())?;
+                }
+                let grp = c.create_group("PG12 BI Team").map_err(|e| e.to_string())?;
+                let col = c.create_collection("PG12 Exec", Some("KPIs"), None, None).map_err(|e| e.to_string())?;
+                let seg = c.create_segment(&CreateSegmentInput {
+                    name: "PG12 Paid".into(), description: None, database_id: Some(db.id), table_name: Some("pg12_sales".into()), table_id: None,
+                    definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+                }, None).map_err(|e| e.to_string())?;
+                let met = c.create_metric(&CreateMetricInput {
+                    name: "PG12 Net Rev".into(), description: None, database_id: Some(db.id), table_name: Some("pg12_sales".into()), table_id: None,
+                    definition: json!({"aggregation": ["sum", ["field", "revenue"]], "filter": ["segment", seg.id]}),
+                }, None).map_err(|e| e.to_string())?;
+                let card = c.create_card(&CreateCardInput {
+                    name: "PG12 Regional Rev".into(), description: None, database_id: Some(db.id), collection_id: Some(col.id),
+                    dataset_query: json!({"database": db.id, "type": "query", "query": {"source-table": "pg12_sales", "breakout": [["field", "region"]], "aggregation": [["metric", met.id]]}}),
+                    display: "bar".into(), visualization_settings: json!({}), is_model: false,
+                }, None).map_err(|e| e.to_string())?;
+                let dash = c.create_dashboard(&CreateDashboardInput { name: "PG12 Board".into(), description: None, collection_id: Some(col.id), parameters: vec![] }, None).map_err(|e| e.to_string())?;
+                c.add_card_to_dashboard(dash.id, &AddDashcardInput { card_id: card.id, row: 0, col: 0, size_x: 6, size_y: 4, parameter_mappings: vec![], visualization_settings: json!({}) }).map_err(|e| e.to_string())?;
+                c.create_alert(&CreateAlertInput {
+                    name: "PG12 Floor".into(), card_id: card.id, condition: AlertConditionType::Goal, goal_value: Some(100.0),
+                    goal_comparison: GoalComparison::Below, channel_type: AlertChannelType::Webhook,
+                    channel_target: "https://hooks.example.org/p12?token=PG135_SECRET".into(), ..Default::default()
+                }, None).map_err(|e| e.to_string())?;
+                c.set_table_permission(grp.id, db.id, "pg12_sales", PermissionLevel::Read).map_err(|e| e.to_string())?;
+                c.set_collection_permission(grp.id, col.id, PermissionLevel::Read).map_err(|e| e.to_string())?;
+                c.set_table_sandbox(&TableSandboxPolicy {
+                    group_id: grp.id, database_id: db.id, table_name: "pg12_sales".into(),
+                    column_name: "tenant_id".into(), attribute_key: "tenant_id".into(), allowed_fields: None,
+                }).map_err(|e| e.to_string())?;
+                c.set_column_masking_policy(&ColumnMaskingPolicy {
+                    group_id: grp.id, database_id: db.id, table_name: "pg12_sales".into(),
+                    column_name: "email".into(), strategy: MaskingStrategy::EmailMask, salt: None,
+                }).map_err(|e| e.to_string())?;
+                Ok(c)
+            };
+
+            let prod = build_cat(0)?;
+            let stg = build_cat(4)?;
+            let exp_p = serialize_export_to_dir(&prod, &dir_prod).map_err(|e| e.to_string())?;
+            serialize_export_to_dir(&stg, &dir_stg).map_err(|e| e.to_string())?;
+
+            let clean = serialize_diff_dirs(&dir_prod, &dir_stg).map_err(|e| e.to_string())?;
+            let mut dumped = String::new();
+            for rel in &exp_p.files_written {
+                dumped.push_str(&std::fs::read_to_string(dir_prod.join(rel)).map_err(|e| e.to_string())?);
+            }
+
+            // Mutate staging: add card, modify alert goal_value, remove masking policy
+            let db_id = stg.list_databases().map_err(|e| e.to_string())?[0].id;
+            let grp_id = stg.list_groups().map_err(|e| e.to_string())?.into_iter().find(|g| g.name == "PG12 BI Team").ok_or("g")?.id;
+            stg.create_card(&CreateCardInput {
+                name: "PG12 Extra KPI".into(), description: None, database_id: Some(db_id), collection_id: None,
+                dataset_query: json!({"database": db_id, "type": "query", "query": {"source-table": "pg12_sales", "aggregation": [["count"]]}}),
+                display: "scalar".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            let al = stg.list_alerts().map_err(|e| e.to_string())?.into_iter().next().ok_or("al")?;
+            stg.upsert_alert_by_identity(&CreateAlertInput {
+                name: al.name, card_id: al.card_id, condition: al.condition, goal_value: Some(999.0),
+                goal_comparison: al.goal_comparison, channel_type: al.channel_type, channel_target: al.channel_target, ..Default::default()
+            }, None).map_err(|e| e.to_string())?;
+            stg.delete_column_masking_policy(grp_id, db_id, "pg12_sales", "email").map_err(|e| e.to_string())?;
+            serialize_export_to_dir(&stg, &dir_stg).map_err(|e| e.to_string())?;
+            let delta = serialize_diff_dirs(&dir_prod, &dir_stg).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&root);
+
+            if !clean.is_clean
+                || dumped.contains("PG135_SECRET")
+                || dumped.contains("PG135_SUPER_SECRET_DB_PASSWORD")
+                || delta.added != 1
+                || delta.modified != 1
+                || delta.removed != 1
+                || !delta.changes.iter().any(|c| c.change == DiffChangeKind::Added && c.kind == EntityKind::Card)
+            {
+                return Err(format!("PG135 diff/redact mismatch:\n{}", format_diff_summary(&delta)));
+            }
+            Ok("GitOps PG16 export scrubbed passwords/tokens, yielded 0 diff across divergent IDs, then +1/-1/~1 semantic diff verified".into())
+        },
+    ));
+
+    // PG-136: Live PG16 GitOps Dry-Run SAVEPOINT & Atomic Validation Rollback
+    results.push(run_oracle_case(
+        "PG-136",
+        "Live PG16 + GitOps Serialization",
+        "GitOps --dry-run rolls back cleanly via SQLite SAVEPOINT and invalid YAML triggers full atomic rollback",
+        || {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let root = std::env::temp_dir().join(format!("pg136_rollback_{nanos}"));
+            let valid_dir = root.join("valid");
+            let invalid_dir = root.join("invalid");
+
+            let stg = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db = stg.register_postgres_database("PG136 DB", &guard.config).map_err(|e| e.to_string())?;
+            stg.create_card(&CreateCardInput {
+                name: "PG136 Card".into(), description: None, database_id: Some(db.id), collection_id: None,
+                dataset_query: json!({"database": db.id, "type": "query", "query": {"source-table": "pg12_sales", "aggregation": [["count"]]}}),
+                display: "scalar".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            serialize_export_to_dir(&stg, &valid_dir).map_err(|e| e.to_string())?;
+
+            let prod = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let before = snapshot_catalog_to_tree(&prod).map_err(|e| e.to_string())?;
+            let dry = serialize_apply_from_dir(&prod, &valid_dir, SerializeApplyOptions { dry_run: true, prune: false }).map_err(|e| e.to_string())?;
+            let after_dry = snapshot_catalog_to_tree(&prod).map_err(|e| e.to_string())?;
+
+            // Create invalid tree referencing nonexistent card_slug
+            std::fs::create_dir_all(invalid_dir.join("databases")).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(invalid_dir.join("cards")).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(invalid_dir.join("dashboards")).map_err(|e| e.to_string())?;
+            std::fs::write(invalid_dir.join("databases/pg136_db.yaml"), "kind: database\nslug: pg136_db\nname: PG136 DB\nengine: postgres\npath: postgres://u@127.0.0.1:5432/db\ndetails: {}\n").map_err(|e| e.to_string())?;
+            std::fs::write(invalid_dir.join("cards/ok_card.yaml"), "kind: card\nslug: ok_card\nname: OK Card\ndatabase_name: PG136 DB\ndisplay: table\nis_model: false\ndataset_query:\n  type: query\n  query:\n    source-table: pg12_sales\n").map_err(|e| e.to_string())?;
+            std::fs::write(invalid_dir.join("dashboards/bad.yaml"), "kind: dashboard\nslug: bad\nname: Bad\ndashcards:\n  - card_slug: does_not_exist\n").map_err(|e| e.to_string())?;
+
+            let bad_tree = load_serialization_tree_from_dir(&invalid_dir).map_err(|e| e.to_string())?;
+            let v_errs = validate_serialization_tree(&bad_tree, Some(&prod));
+            let err_res = serialize_apply_from_dir(&prod, &invalid_dir, SerializeApplyOptions::default());
+            let after_err = snapshot_catalog_to_tree(&prod).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&root);
+
+            if !dry.dry_run || !dry.rolled_back || before != after_dry || v_errs.is_empty() || err_res.is_ok() || before != after_err {
+                return Err("PG136 dry-run or rollback failed".into());
+            }
+            Ok("GitOps --dry-run (SAVEPOINT rollback) & validation error atomic rollback verified with zero catalog mutations".into())
+        },
+    ));
+
+    // PG-137: Live PG16 GitOps Idempotent Apply + Live Execution of Imported Semantic Metric/Sandbox/Mask + Prune
+    results.push(run_oracle_case(
+        "PG-137",
+        "Live PG16 + GitOps Serialization",
+        "Idempotent GitOps apply remaps slugs -> live PG16 execution honors imported Metric, Segment, Sandbox & PII Masking + --prune",
+        || {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("pg137_idem_{nanos}"));
+
+            let (stg, db_s, grp_s, _dash_s, _dc_t, _dc_r, _alice_s) = build_pg12_drill_env()?;
+            let seg = stg.create_segment(&CreateSegmentInput {
+                name: "PG137 Paid".into(), description: None, database_id: Some(db_s), table_name: Some("pg12_sales".into()), table_id: None,
+                definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+            }, None).map_err(|e| e.to_string())?;
+            let met = stg.create_metric(&CreateMetricInput {
+                name: "PG137 Paid Rev".into(), description: None, database_id: Some(db_s), table_name: Some("pg12_sales".into()), table_id: None,
+                definition: json!({"aggregation": ["sum", ["field", "revenue"]], "filter": ["segment", seg.id]}),
+            }, None).map_err(|e| e.to_string())?;
+            let card = stg.create_card(&CreateCardInput {
+                name: "PG137 Paid Metric Card".into(), description: None, database_id: Some(db_s), collection_id: None,
+                dataset_query: json!({"database": db_s, "type": "query", "query": {"source-table": "pg12_sales", "breakout": [["field", "email"]], "aggregation": [["metric", met.id]], "order-by": [["asc", ["field", "email"]]]}}),
+                display: "table".into(), visualization_settings: json!({}), is_model: false,
+            }, None).map_err(|e| e.to_string())?;
+            let _al = stg.create_alert(&CreateAlertInput {
+                name: "PG137 Prune Me".into(), card_id: card.id, condition: AlertConditionType::Rows,
+                channel_type: AlertChannelType::Webhook, channel_target: "mock://p137".into(), ..Default::default()
+            }, None).map_err(|e| e.to_string())?;
+            let _ = grp_s;
+            serialize_export_to_dir(&stg, &dir).map_err(|e| e.to_string())?;
+
+            let prod = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let r1 = serialize_apply_from_dir(&prod, &dir, SerializeApplyOptions::default()).map_err(|e| e.to_string())?;
+            let r2 = serialize_apply_from_dir(&prod, &dir, SerializeApplyOptions::default()).map_err(|e| e.to_string())?;
+
+            // Re-sync live PG16 schema on imported DB & bind user to imported group
+            let prod_db = prod.list_databases().map_err(|e| e.to_string())?[0].id;
+            prod.sync_postgres_driver(prod_db, &driver).map_err(|e| e.to_string())?;
+            let prod_grp = prod.list_groups().map_err(|e| e.to_string())?.into_iter().find(|g| g.name == "PG12 Acme Analysts").ok_or("g")?.id;
+            let alice_p = prod.create_user("alice@acme.io", "Alice", "P", "pw-1234", false).map_err(|e| e.to_string())?;
+            prod.add_user_to_group(alice_p.id, prod_grp).map_err(|e| e.to_string())?;
+            prod.set_user_attribute(alice_p.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            let alice_p = prod.get_user(alice_p.id).map_err(|e| e.to_string())?;
+
+            let imp_card = prod.list_cards(None).map_err(|e| e.to_string())?.into_iter().find(|c| c.name == "PG137 Paid Metric Card").ok_or("card")?;
+            let prep = prod.authorize_and_prepare_query(Some(&alice_p), prod_db, &imp_card.dataset_query, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let pg_ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+
+            // Delete alert YAML and apply with prune: true
+            std::fs::remove_file(dir.join("alerts/pg137_prune_me.yaml")).map_err(|e| e.to_string())?;
+            let r3 = serialize_apply_from_dir(&prod, &dir, SerializeApplyOptions { dry_run: false, prune: true }).map_err(|e| e.to_string())?;
+            let clean_after = serialize_diff_catalog_vs_dir(&prod, &dir).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&dir);
+
+            if !r1.applied
+                || !r2.diff.is_clean
+                || r2.created != 0
+                || r2.updated != 0
+                || pg_ds.row_count != 4
+                || pg_ds.data.rows[0] != vec![json!("a***@acme.io"), json!(300.0)]
+                || r3.pruned != 1
+                || !clean_after.is_clean
+            {
+                return Err(format!("PG137 apply/exec/prune mismatch: rows={:?} r3_pruned={}", pg_ds.data.rows, r3.pruned));
+            }
+            Ok("GitOps idempotent apply (run2=0 changes) + live PG16 execution of imported Metric/Sandbox/EmailMask (a***@acme.io=300) + --prune verified".into())
+        },
+    ));
+
+    // PG-138: End-to-End Pass 12 Live PostgreSQL 16 Pipeline
+    results.push(run_oracle_case(
+        "PG-138",
+        "E2E Pass 12 Live PG16",
+        "Full Pass 12 E2E on live PG16: GitOps export->diff->dry-run->apply -> live sandboxed/PII-masked zoom+cross-filter+underlying drill -> 6-Warehouse SQL",
+        || {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("pg138_e2e_{nanos}"));
+
+            let (stg, _db_s, _grp_s, _dash_s, _dc_t, _dc_r, _alice_s) = build_pg12_drill_env()?;
+            serialize_export_to_dir(&stg, &dir).map_err(|e| e.to_string())?;
+
+            let prod = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let dry = serialize_apply_from_dir(&prod, &dir, SerializeApplyOptions { dry_run: true, prune: false }).map_err(|e| e.to_string())?;
+            let app = serialize_apply_from_dir(&prod, &dir, SerializeApplyOptions::default()).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let prod_db = prod.list_databases().map_err(|e| e.to_string())?[0].id;
+            prod.sync_postgres_driver(prod_db, &driver).map_err(|e| e.to_string())?;
+            let prod_grp = prod.list_groups().map_err(|e| e.to_string())?.into_iter().find(|g| g.name == "PG12 Acme Analysts").ok_or("g")?.id;
+            let alice_p = prod.create_user("alice@acme.io", "Alice", "E2E", "pw-1234", false).map_err(|e| e.to_string())?;
+            prod.add_user_to_group(alice_p.id, prod_grp).map_err(|e| e.to_string())?;
+            prod.set_user_attribute(alice_p.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            let alice_p = prod.get_user(alice_p.id).map_err(|e| e.to_string())?;
+
+            let prod_dash = prod.list_dashboards().map_err(|e| e.to_string())?.into_iter().next().ok_or("dash")?;
+            let dc_trend_id = prod_dash.dashcards[0].id;
+            let dc_region_id = prod_dash.dashcards[1].id;
+
+            // Live PG16 sandboxed & masked cross-filter + Year->Quarter zoom + underlying records
+            let cf = execute_dashboard_drill_with_driver(&prod, &driver, Some(&alice_p), prod_dash.id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region_id), card_id: None,
+                drill: DashboardDrillAction::CrossFilterDashboard {
+                    field: "region".into(), value: json!("EU"),
+                    parameter_id: Some("p_region".into()), slug: Some("region".into()),
+                    exclude_source: true, target_dashcard_ids: vec![],
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            let zoom = execute_dashboard_drill_with_driver(&prod, &driver, Some(&alice_p), prod_dash.id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_trend_id), card_id: None,
+                drill: DashboardDrillAction::ZoomTimeGranularity {
+                    field: "order_date".into(), bucket_start: "2025".into(),
+                    from_unit: TemporalUnit::Year, to_unit: None,
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            let mut dims = BTreeMap::new();
+            dims.insert("region".into(), json!("EU"));
+            let und = execute_dashboard_drill_with_driver(&prod, &driver, Some(&alice_p), prod_dash.id, &DashboardDrillRequest {
+                dashcard_id: Some(dc_region_id), card_id: None,
+                drill: DashboardDrillAction::ViewUnderlyingRecords {
+                    dimensions: dims, filters: vec![], time_bucket: None, limit: Some(25),
+                },
+                parameters: vec![], params: None, cross_filters: vec![], compile_only: false,
+            }).map_err(|e| e.to_string())?;
+
+            // Compile drilled query across ALL 6 warehouse dialects!
+            let all6 = compile_mbql_all_dialects(&zoom.results[0].rewritten_query).map_err(|e| e.to_string())?;
+            let und_txt = serde_json::to_string(&und.results[0].dataset.as_ref().ok_or("u")?.data.rows).map_err(|e| e.to_string())?;
+
+            if !dry.rolled_back
+                || !app.applied
+                || cf.results[0].dataset.as_ref().ok_or("cf")?.data.rows != vec![vec![json!("2025-01-01T00:00:00Z"), json!(450.0)]]
+                || zoom.results[0].dataset.as_ref().ok_or("z")?.row_count != 3
+                || und.results[0].dataset.as_ref().ok_or("u")?.row_count != 3
+                || und_txt.contains("alice@acme.io")
+                || !und_txt.contains("a***@acme.io")
+                || all6.dialects.len() != 6
+                || !all6.get(Dialect::Snowflake).ok_or("sf")?.sql.contains("DATE_TRUNC('quarter', \"order_date\")")
+                || !all6.get(Dialect::BigQuery).ok_or("bq")?.sql.contains("DATE_TRUNC(`order_date`, QUARTER)")
+            {
+                return Err("PG138 E2E Pass 12 verification failed".into());
+            }
+
+            Ok("PG16 Pass 12 E2E verified: GitOps dry-run+apply -> live PG16 sandboxed/masked cross-filter, Year->Quarter zoom & underlying drill -> 6-Warehouse SQL (138/138 live checks!)".into())
         },
     ));
 

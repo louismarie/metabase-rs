@@ -1,0 +1,4 @@
+{
+  "kind": "p12_snowflake_percentile_iff_qualify_pivot",
+  "description": "Snowflake PERCENTILE_CONT, IFF conditional/aggregation lowering, ROW_NUMBER + native QUALIFY & GROUPING SETS pivot"
+}

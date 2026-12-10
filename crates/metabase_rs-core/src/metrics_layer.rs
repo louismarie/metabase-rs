@@ -608,6 +608,18 @@ fn expand_query_obj(
             q.insert("having".to_string(), expanded);
         }
     }
+    if let Some(qualify) = q.get("qualify").cloned() {
+        if !qualify.is_null() {
+            let expanded = expand_segments_in_value(
+                &qualify,
+                &allowed_tables,
+                ctx,
+                &mut visiting_segments,
+                0,
+            )?;
+            q.insert("qualify".to_string(), expanded);
+        }
+    }
 
     // 3. Expand segment references inside `expressions` (e.g. `case` predicates).
     if let Some(exprs) = q.get("expressions").cloned() {

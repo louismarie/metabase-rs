@@ -6,8 +6,10 @@ mod ui;
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
     build_lineage_graph, compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir,
-    Catalog, Dialect, PostgresDriver, QueryDriver, SqliteEngine,
+    dataset_to_json, dataset_to_xlsx, export_catalog_to_yaml_dir, format_diff_summary,
+    import_catalog_from_yaml_dir, serialize_apply_from_dir, serialize_diff_catalog_vs_dir,
+    serialize_diff_dirs, serialize_export_to_dir, Catalog, Dialect, PostgresDriver, QueryDriver,
+    SerializeApplyOptions, SqliteEngine,
 };
 use serde_json::Value;
 use server::ServerConfig;
@@ -36,6 +38,8 @@ enum DialectArg {
     Sqlite,
     Mysql,
     Clickhouse,
+    Snowflake,
+    Bigquery,
     All,
 }
 
@@ -134,6 +138,11 @@ enum Command {
         #[arg(long = "in")]
         input: PathBuf,
     },
+    /// GitOps canonical YAML serialization: export, semantic diff, and idempotent import/apply with dry-run & rollback
+    Serialize {
+        #[command(subcommand)]
+        action: SerializeCommand,
+    },
     /// Inspect SQL, semantic metric/segment, model, dashboard, and alert lineage & breaking-change impact graph
     Lineage {
         /// Optional path to metadata catalog SQLite DB (defaults to empty in-memory catalog)
@@ -154,6 +163,50 @@ enum Command {
         /// Emit deterministic JSON output
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SerializeCommand {
+    /// Export collections, models, metrics, segments, cards, dashboards, alerts & permissions to canonical YAML
+    Export {
+        /// Path to internal metadata catalog SQLite DB
+        #[arg(long)]
+        meta_db: PathBuf,
+        /// Destination directory for canonical slug-addressed YAML tree
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compute semantic Added/Modified/Removed diff between two YAML trees or between a catalog and a YAML tree
+    Diff {
+        /// Source YAML directory (e.g. prod export); omit when diffing directly against --meta-db
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Optional metadata catalog SQLite DB to diff against --to
+        #[arg(long)]
+        meta_db: Option<PathBuf>,
+        /// Target/desired YAML directory (e.g. staging export)
+        #[arg(long)]
+        to: PathBuf,
+        /// Emit deterministic JSON diff report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and idempotently import/apply a GitOps YAML tree into a metadata catalog (with atomic rollback)
+    #[command(visible_alias = "apply")]
+    Import {
+        /// Path to target metadata catalog SQLite DB (created if missing)
+        #[arg(long)]
+        meta_db: PathBuf,
+        /// Source canonical YAML directory
+        #[arg(long = "in", alias = "dir")]
+        input: PathBuf,
+        /// Run full validation and SQLite SAVEPOINT apply, then roll back with zero persisted mutations
+        #[arg(long)]
+        dry_run: bool,
+        /// Prune entities present in catalog that were Removed in the desired YAML tree
+        #[arg(long)]
+        prune: bool,
     },
 }
 
@@ -189,6 +242,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 DialectArg::Clickhouse => {
                     let compiled = compile_dataset_request(target, Dialect::ClickHouse)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Snowflake => {
+                    let compiled = compile_dataset_request(target, Dialect::Snowflake)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Bigquery => {
+                    let compiled = compile_dataset_request(target, Dialect::BigQuery)?;
                     println!("{}", serde_json::to_string_pretty(&compiled)?);
                 }
             }
@@ -286,6 +347,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let report = import_catalog_from_yaml_dir(&catalog, &input)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Some(Command::Serialize { action }) => match action {
+            SerializeCommand::Export { meta_db, out } => {
+                let catalog = Catalog::open(&meta_db)?;
+                let report = serialize_export_to_dir(&catalog, &out)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            SerializeCommand::Diff {
+                from,
+                meta_db,
+                to,
+                json: as_json,
+            } => {
+                let report = if let Some(from_dir) = from {
+                    serialize_diff_dirs(&from_dir, &to)?
+                } else if let Some(db_path) = meta_db {
+                    let catalog = Catalog::open(&db_path)?;
+                    serialize_diff_catalog_vs_dir(&catalog, &to)?
+                } else {
+                    return Err("specify either --from <dir> or --meta-db <sqlite_path>".into());
+                };
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", format_diff_summary(&report));
+                }
+            }
+            SerializeCommand::Import {
+                meta_db,
+                input,
+                dry_run,
+                prune,
+            } => {
+                let catalog = Catalog::open(&meta_db)?;
+                let report = serialize_apply_from_dir(
+                    &catalog,
+                    &input,
+                    SerializeApplyOptions { dry_run, prune },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        },
         Some(Command::Lineage {
             meta_db,
             table,
@@ -357,7 +459,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => {
             println!(
-                "metabase-rs v{} — use `compile`, `query`, `serve`, `lineage`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
+                "metabase-rs v{} — use `compile`, `query`, `serve`, `serialize`, `lineage`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
         }

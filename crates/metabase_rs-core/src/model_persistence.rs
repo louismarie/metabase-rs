@@ -61,7 +61,11 @@ pub fn validate_persist_schema(schema: &str) -> Result<String, QueryError> {
 pub fn persisted_view_name_for_model(card_id: i64, name: &str, dialect: Dialect) -> String {
     let prefix = match dialect {
         Dialect::Sqlite => format!("__mb_cache_model_{card_id}_"),
-        Dialect::Postgres | Dialect::Mysql | Dialect::ClickHouse => format!("model_{card_id}_"),
+        Dialect::Postgres
+        | Dialect::Mysql
+        | Dialect::ClickHouse
+        | Dialect::Snowflake
+        | Dialect::BigQuery => format!("model_{card_id}_"),
     };
     let mut slug = String::with_capacity(name.len());
     let mut prev_us = false;
@@ -96,7 +100,7 @@ pub fn format_sql_literal(val: &SqlValue, dialect: Dialect) -> Result<String, Qu
     match val {
         SqlValue::Null => Ok("NULL".to_string()),
         SqlValue::Bool(b) => match dialect {
-            Dialect::Postgres | Dialect::ClickHouse => {
+            Dialect::Postgres | Dialect::ClickHouse | Dialect::Snowflake | Dialect::BigQuery => {
                 Ok(if *b { "TRUE" } else { "FALSE" }.to_string())
             }
             Dialect::Sqlite | Dialect::Mysql => Ok(if *b { "1" } else { "0" }.to_string()),
@@ -121,7 +125,11 @@ pub fn format_sql_literal(val: &SqlValue, dialect: Dialect) -> Result<String, Qu
                     "NUL byte is not allowed in persisted model literal".into(),
                 ));
             }
-            let escaped = s.replace('\'', "''");
+            let escaped = match dialect {
+                Dialect::BigQuery => s.replace('\\', "\\\\").replace('\'', "\\'"),
+                Dialect::Snowflake => s.replace('\\', "\\\\").replace('\'', "''"),
+                _ => s.replace('\'', "''"),
+            };
             Ok(format!("'{escaped}'"))
         }
     }
@@ -173,16 +181,18 @@ pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, Que
         // Preserve double-quoted or backtick-quoted identifiers verbatim.
         if b == b'"' || b == b'`' {
             let quote = b;
-            out.push(char::from(quote));
+            let start_pos = i;
             i += 1;
             while i < len {
                 let Some(&c) = bytes.get(i) else {
                     break;
                 };
-                out.push(char::from(c));
+                if compiled.dialect == Dialect::BigQuery && quote == b'`' && c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
                 if c == quote {
                     if bytes.get(i + 1) == Some(&quote) {
-                        out.push(char::from(quote));
                         i += 2;
                         continue;
                     }
@@ -190,6 +200,9 @@ pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, Que
                     break;
                 }
                 i += 1;
+            }
+            if let Some(seg) = sql.get(start_pos..i) {
+                out.push_str(seg);
             }
             continue;
         }
@@ -288,6 +301,47 @@ pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, Que
                                 continue;
                             }
                         }
+                    }
+                }
+            }
+            Dialect::Snowflake | Dialect::BigQuery => {
+                let sigil = if compiled.dialect == Dialect::Snowflake {
+                    b':'
+                } else {
+                    b'@'
+                };
+                let prev_is_colon = i > 0 && bytes.get(i - 1) == Some(&b':');
+                if b == sigil
+                    && !prev_is_colon
+                    && bytes.get(i + 1) == Some(&b'p')
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+                {
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < len && bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                        end += 1;
+                    }
+                    let next_is_ident = bytes
+                        .get(end)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+                    if !next_is_ident {
+                        let num_str = sql.get(start..end).unwrap_or("");
+                        let idx_1 = num_str.parse::<usize>().map_err(|_| {
+                            QueryError::InvalidMbql(format!("invalid placeholder 'p{num_str}'"))
+                        })?;
+                        let param = idx_1
+                            .checked_sub(1)
+                            .and_then(|idx| compiled.params.get(idx))
+                            .ok_or_else(|| {
+                                QueryError::InvalidMbql(format!(
+                                    "placeholder '{}p{idx_1}' out of bounds for {} parameters",
+                                    char::from(sigil),
+                                    compiled.params.len()
+                                ))
+                            })?;
+                        out.push_str(&format_sql_literal(param, compiled.dialect)?);
+                        i = end;
+                        continue;
                     }
                 }
             }

@@ -244,6 +244,7 @@ fn validate_mbql_field_visibility(
         "aggregation",
         "filter",
         "having",
+        "qualify",
         "order-by",
         "expressions",
     ] {

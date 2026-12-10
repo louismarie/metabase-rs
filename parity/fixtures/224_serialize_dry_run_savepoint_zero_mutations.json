@@ -1,0 +1,4 @@
+{
+  "kind": "p12_serialize_dry_run_savepoint",
+  "description": "GitOps serialize import --dry-run executes inside SQLite SAVEPOINT and rolls back unconditionally with zero catalog mutations"
+}

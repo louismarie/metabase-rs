@@ -1,0 +1,4 @@
+{
+  "kind": "p12_bigquery_escaping_sqli_and_ddl",
+  "description": "BigQuery backtick+backslash identifier escaping, @pN SQLi defense, NUL rejection & DDL literal inlining"
+}

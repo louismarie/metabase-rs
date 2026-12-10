@@ -1,0 +1,4 @@
+{
+  "kind": "p12_serialize_path_confinement_defense",
+  "description": "GitOps serialization path confinement blocks ../ traversal and absolute paths in manifest.yaml with Forbidden"
+}

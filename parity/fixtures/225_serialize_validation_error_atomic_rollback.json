@@ -1,0 +1,4 @@
+{
+  "kind": "p12_serialize_validation_atomic_rollback",
+  "description": "GitOps validation catches broken slugs, cyclic models & invalid alert bounds and rolls back atomically with zero partial state"
+}

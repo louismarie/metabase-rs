@@ -10,6 +10,8 @@ pub enum Dialect {
     Sqlite,
     Mysql,
     ClickHouse,
+    Snowflake,
+    BigQuery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -27,8 +29,15 @@ pub enum TemporalUnit {
 
 impl Dialect {
     /// Return all supported SQL dialects in deterministic canonical order.
-    pub fn all() -> [Self; 4] {
-        [Self::Postgres, Self::Sqlite, Self::Mysql, Self::ClickHouse]
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Postgres,
+            Self::Sqlite,
+            Self::Mysql,
+            Self::ClickHouse,
+            Self::Snowflake,
+            Self::BigQuery,
+        ]
     }
 
     pub fn from_name(name: &str) -> Result<Self, QueryError> {
@@ -37,17 +46,24 @@ impl Dialect {
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
             "mysql" | "mariadb" => Ok(Self::Mysql),
             "clickhouse" | "ch" => Ok(Self::ClickHouse),
+            "snowflake" | "sf" => Ok(Self::Snowflake),
+            "bigquery" | "bq" | "google_bigquery" | "google-bigquery" => Ok(Self::BigQuery),
             other => Err(QueryError::UnsupportedDialect(other.to_string())),
         }
     }
 
     pub fn quote_ident(self, ident: &str) -> String {
         match self {
-            Self::Postgres | Self::Sqlite => {
+            Self::Postgres | Self::Sqlite | Self::Snowflake => {
                 format!("\"{}\"", ident.replace('"', "\"\""))
             }
             Self::Mysql | Self::ClickHouse => {
                 format!("`{}`", ident.replace('`', "``"))
+            }
+            Self::BigQuery => {
+                // BigQuery GoogleSQL escapes backslashes and backticks with backslash inside `` `...` ``.
+                let escaped = ident.replace('\\', "\\\\").replace('`', "\\`");
+                format!("`{escaped}`")
             }
         }
     }
@@ -57,11 +73,17 @@ impl Dialect {
             Self::Postgres => format!("${one_based_index}"),
             Self::Sqlite | Self::Mysql => "?".to_string(),
             Self::ClickHouse => format!("{{p{one_based_index}:String}}"),
+            Self::Snowflake => format!(":p{one_based_index}"),
+            Self::BigQuery => format!("@p{one_based_index}"),
         }
     }
 
-    /// Emit a dialect-appropriate bind placeholder, including ClickHouse's strongly-typed
-    /// `{pN:<ClickHouseType>}` syntax (`Int64`, `Float64`, `Bool`, `String`, `Nullable(String)`).
+    /// Emit a dialect-appropriate bind placeholder:
+    /// - PostgreSQL: `$1..$N`
+    /// - SQLite / MySQL: `?`
+    /// - ClickHouse: `{pN:<ClickHouseType>}`
+    /// - Snowflake: `:pN`
+    /// - BigQuery: `@pN`
     pub fn typed_placeholder(self, one_based_index: usize, value: &SqlValue) -> String {
         match self {
             Self::Postgres => format!("${one_based_index}"),
@@ -76,12 +98,52 @@ impl Dialect {
                 };
                 format!("{{p{one_based_index}:{ch_type}}}")
             }
+            Self::Snowflake => format!(":p{one_based_index}"),
+            Self::BigQuery => format!("@p{one_based_index}"),
+        }
+    }
+
+    /// Whether this dialect supports a native `QUALIFY` clause for post-window filtering.
+    pub fn supports_native_qualify(self) -> bool {
+        matches!(self, Self::Snowflake | Self::BigQuery)
+    }
+
+    /// Emit a single-branch conditional expression (`IFF(cond, then, else)` on Snowflake,
+    /// `CASE WHEN ...` on other SQL dialects).
+    pub fn conditional_expr(
+        self,
+        cond_sql: &str,
+        then_sql: &str,
+        else_sql: Option<&str>,
+    ) -> String {
+        match self {
+            Self::Snowflake => {
+                format!(
+                    "IFF({cond_sql}, {then_sql}, {})",
+                    else_sql.unwrap_or("NULL")
+                )
+            }
+            _ => match else_sql {
+                Some(e) => format!("CASE WHEN {cond_sql} THEN {then_sql} ELSE {e} END"),
+                None => format!("CASE WHEN {cond_sql} THEN {then_sql} END"),
+            },
+        }
+    }
+
+    /// Emit zero-safe floating-point division (`SAFE_DIVIDE(num, den)` on BigQuery,
+    /// `(CAST(num AS <float>) / NULLIF(den, 0))` on other dialects).
+    pub fn safe_divide_expr(self, raw_num_sql: &str, cast_num_sql: &str, den_sql: &str) -> String {
+        match self {
+            Self::BigQuery => format!("SAFE_DIVIDE({raw_num_sql}, {den_sql})"),
+            _ => format!("({cast_num_sql} / NULLIF({den_sql}, 0))"),
         }
     }
 
     pub fn count_distinct_expr(self, expr_sql: &str) -> String {
         match self {
-            Self::Postgres | Self::Sqlite | Self::Mysql => format!("COUNT(DISTINCT {expr_sql})"),
+            Self::Postgres | Self::Sqlite | Self::Mysql | Self::Snowflake | Self::BigQuery => {
+                format!("COUNT(DISTINCT {expr_sql})")
+            }
             Self::ClickHouse => format!("uniqExact({expr_sql})"),
         }
     }
@@ -143,17 +205,38 @@ impl Dialect {
             (Self::ClickHouse, TemporalUnit::Month) => format!("toStartOfMonth({expr_sql})"),
             (Self::ClickHouse, TemporalUnit::Quarter) => format!("toStartOfQuarter({expr_sql})"),
             (Self::ClickHouse, TemporalUnit::Year) => format!("toStartOfYear({expr_sql})"),
+
+            (Self::Snowflake, unit) => {
+                format!("DATE_TRUNC('{}', {expr_sql})", pg_unit_name(unit))
+            }
+
+            (Self::BigQuery, TemporalUnit::Second) => {
+                format!("TIMESTAMP_TRUNC({expr_sql}, SECOND)")
+            }
+            (Self::BigQuery, TemporalUnit::Minute) => {
+                format!("TIMESTAMP_TRUNC({expr_sql}, MINUTE)")
+            }
+            (Self::BigQuery, TemporalUnit::Hour) => format!("TIMESTAMP_TRUNC({expr_sql}, HOUR)"),
+            (Self::BigQuery, TemporalUnit::Day) => format!("DATE_TRUNC({expr_sql}, DAY)"),
+            (Self::BigQuery, TemporalUnit::Week) => format!("DATE_TRUNC({expr_sql}, WEEK)"),
+            (Self::BigQuery, TemporalUnit::Month) => format!("DATE_TRUNC({expr_sql}, MONTH)"),
+            (Self::BigQuery, TemporalUnit::Quarter) => format!("DATE_TRUNC({expr_sql}, QUARTER)"),
+            (Self::BigQuery, TemporalUnit::Year) => format!("DATE_TRUNC({expr_sql}, YEAR)"),
         }
     }
 
     pub fn like_expr(self, expr_sql: &str, placeholder: &str, case_sensitive: bool) -> String {
         match (self, case_sensitive) {
-            (Self::Postgres | Self::ClickHouse, true) => format!("{expr_sql} LIKE {placeholder}"),
-            (Self::Postgres | Self::ClickHouse, false) => {
+            (Self::Postgres | Self::ClickHouse | Self::Snowflake, true) => {
+                format!("{expr_sql} LIKE {placeholder}")
+            }
+            (Self::Postgres | Self::ClickHouse | Self::Snowflake, false) => {
                 format!("{expr_sql} ILIKE {placeholder}")
             }
-            (Self::Sqlite | Self::Mysql, true) => format!("{expr_sql} LIKE {placeholder}"),
-            (Self::Sqlite | Self::Mysql, false) => {
+            (Self::Sqlite | Self::Mysql | Self::BigQuery, true) => {
+                format!("{expr_sql} LIKE {placeholder}")
+            }
+            (Self::Sqlite | Self::Mysql | Self::BigQuery, false) => {
                 format!("LOWER({expr_sql}) LIKE LOWER({placeholder})")
             }
         }
@@ -161,19 +244,25 @@ impl Dialect {
 
     pub fn concat_expr(self, parts: &[String]) -> String {
         match self {
-            Self::Postgres | Self::Mysql | Self::Sqlite => format!("CONCAT({})", parts.join(", ")),
+            Self::Postgres | Self::Mysql | Self::Sqlite | Self::Snowflake | Self::BigQuery => {
+                format!("CONCAT({})", parts.join(", "))
+            }
             Self::ClickHouse => format!("concat({})", parts.join(", ")),
         }
     }
 
     pub fn substring_expr(self, expr_sql: &str, start_sql: &str, len_sql: Option<&str>) -> String {
         match (self, len_sql) {
-            (Self::Sqlite, Some(len)) => format!("SUBSTR({expr_sql}, {start_sql}, {len})"),
-            (Self::Sqlite, None) => format!("SUBSTR({expr_sql}, {start_sql})"),
-            (Self::Postgres | Self::Mysql, Some(len)) => {
+            (Self::Sqlite | Self::BigQuery, Some(len)) => {
+                format!("SUBSTR({expr_sql}, {start_sql}, {len})")
+            }
+            (Self::Sqlite | Self::BigQuery, None) => format!("SUBSTR({expr_sql}, {start_sql})"),
+            (Self::Postgres | Self::Mysql | Self::Snowflake, Some(len)) => {
                 format!("SUBSTRING({expr_sql}, {start_sql}, {len})")
             }
-            (Self::Postgres | Self::Mysql, None) => format!("SUBSTRING({expr_sql}, {start_sql})"),
+            (Self::Postgres | Self::Mysql | Self::Snowflake, None) => {
+                format!("SUBSTRING({expr_sql}, {start_sql})")
+            }
             (Self::ClickHouse, Some(len)) => {
                 format!("substring({expr_sql}, {start_sql}, {len})")
             }
@@ -184,16 +273,17 @@ impl Dialect {
     pub fn regex_match_first_expr(self, expr_sql: &str, pattern_placeholder: &str) -> String {
         match self {
             Self::Postgres => format!("SUBSTRING({expr_sql} FROM {pattern_placeholder})"),
-            Self::Mysql | Self::Sqlite => {
+            Self::Mysql | Self::Sqlite | Self::Snowflake => {
                 format!("REGEXP_SUBSTR({expr_sql}, {pattern_placeholder})")
             }
             Self::ClickHouse => format!("extract({expr_sql}, {pattern_placeholder})"),
+            Self::BigQuery => format!("REGEXP_EXTRACT({expr_sql}, {pattern_placeholder})"),
         }
     }
 
     /// Dialect-specific boolean regex filter predicate (`~` / `~*` in PostgreSQL,
-    /// `REGEXP_LIKE(..., 'c'|'i')` in MySQL 8+, `REGEXP_MATCH(..., 1|0)` in SQLite,
-    /// and `match(...)` in ClickHouse).
+    /// `REGEXP_LIKE(..., 'c'|'i')` in MySQL 8+ & Snowflake, `REGEXP_MATCH(..., 1|0)` in SQLite,
+    /// `match(...)` in ClickHouse, and `REGEXP_CONTAINS(...)` in BigQuery).
     pub fn regex_match_filter_expr(
         self,
         expr_sql: &str,
@@ -203,29 +293,39 @@ impl Dialect {
         match (self, case_sensitive) {
             (Self::Postgres, true) => format!("{expr_sql} ~ {pattern_placeholder}"),
             (Self::Postgres, false) => format!("{expr_sql} ~* {pattern_placeholder}"),
-            (Self::Mysql, true) => format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'c')"),
-            (Self::Mysql, false) => format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'i')"),
+            (Self::Mysql | Self::Snowflake, true) => {
+                format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'c')")
+            }
+            (Self::Mysql | Self::Snowflake, false) => {
+                format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'i')")
+            }
             (Self::Sqlite, true) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 1)"),
             (Self::Sqlite, false) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 0)"),
             (Self::ClickHouse, true) => format!("match({expr_sql}, {pattern_placeholder})"),
             (Self::ClickHouse, false) => {
                 format!("match({expr_sql}, concat('(?i)', {pattern_placeholder}))")
             }
+            (Self::BigQuery, true) => format!("REGEXP_CONTAINS({expr_sql}, {pattern_placeholder})"),
+            (Self::BigQuery, false) => {
+                format!("REGEXP_CONTAINS({expr_sql}, CONCAT('(?i)', {pattern_placeholder}))")
+            }
         }
     }
 
     /// Dialect-specific `LIMIT` / `OFFSET` clause.
     ///
-    /// Both SQLite (`LIMIT -1 OFFSET N`) and MySQL (`LIMIT 18446744073709551615 OFFSET N`)
-    /// reject a bare `OFFSET N` without `LIMIT`, whereas PostgreSQL and ClickHouse allow standalone `OFFSET N`.
+    /// SQLite (`LIMIT -1 OFFSET N`), MySQL (`LIMIT 18446744073709551615 OFFSET N`), and
+    /// BigQuery (`LIMIT 9223372036854775807 OFFSET N`) require an explicit `LIMIT` before `OFFSET`,
+    /// whereas PostgreSQL, ClickHouse, and Snowflake allow standalone `OFFSET N`.
     pub fn limit_offset_clause(self, limit: Option<u64>, offset: Option<u64>) -> String {
         match (limit, offset) {
             (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
             (Some(l), None) => format!(" LIMIT {l}"),
             (None, Some(o)) => match self {
-                Self::Postgres | Self::ClickHouse => format!(" OFFSET {o}"),
+                Self::Postgres | Self::ClickHouse | Self::Snowflake => format!(" OFFSET {o}"),
                 Self::Sqlite => format!(" LIMIT -1 OFFSET {o}"),
                 Self::Mysql => format!(" LIMIT 18446744073709551615 OFFSET {o}"),
+                Self::BigQuery => format!(" LIMIT 9223372036854775807 OFFSET {o}"),
             },
             (None, None) => String::new(),
         }
@@ -234,11 +334,22 @@ impl Dialect {
     pub fn percentile_expr(self, expr_sql: &str, percentile: f64) -> String {
         let p_str = format_percentile_literal(percentile);
         match self {
-            Self::Postgres | Self::Mysql => {
+            Self::Postgres | Self::Mysql | Self::Snowflake => {
                 format!("PERCENTILE_CONT({p_str}) WITHIN GROUP (ORDER BY {expr_sql})")
             }
             Self::Sqlite => format!("PERCENTILE({expr_sql}, {p_str})"),
             Self::ClickHouse => format!("quantileExact({p_str})({expr_sql})"),
+            Self::BigQuery => {
+                let clamped = percentile.clamp(0.0, 1.0);
+                let scaled_100 = clamped * 100.0;
+                if (scaled_100 - scaled_100.round()).abs() < 1e-9 {
+                    let offset = (scaled_100.round() as usize).min(100);
+                    format!("APPROX_QUANTILES({expr_sql}, 100)[OFFSET({offset})]")
+                } else {
+                    let offset = ((clamped * 1000.0).round() as usize).min(1000);
+                    format!("APPROX_QUANTILES({expr_sql}, 1000)[OFFSET({offset})]")
+                }
+            }
         }
     }
 
@@ -310,6 +421,36 @@ impl Dialect {
                 };
                 format!("{fn_name}({}, {abs_d}, {expr_sql})", pg_unit_name(unit))
             }
+            Self::Snowflake => {
+                format!("DATEADD({}, {amount}, {expr_sql})", pg_unit_name(unit))
+            }
+            Self::BigQuery => {
+                let (is_sub, abs_d) = if amount < 0 {
+                    (true, amount.unsigned_abs())
+                } else {
+                    (false, amount.unsigned_abs())
+                };
+                match unit {
+                    TemporalUnit::Second | TemporalUnit::Minute | TemporalUnit::Hour => {
+                        let fn_name = if is_sub {
+                            "TIMESTAMP_SUB"
+                        } else {
+                            "TIMESTAMP_ADD"
+                        };
+                        format!(
+                            "{fn_name}(CAST({expr_sql} AS TIMESTAMP), INTERVAL {abs_d} {})",
+                            upper_unit_name(unit)
+                        )
+                    }
+                    _ => {
+                        let fn_name = if is_sub { "DATE_SUB" } else { "DATE_ADD" };
+                        format!(
+                            "{fn_name}(CAST({expr_sql} AS DATE), INTERVAL {abs_d} {})",
+                            upper_unit_name(unit)
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -364,6 +505,24 @@ impl Dialect {
                     pg_unit_name(unit)
                 )
             }
+            Self::Snowflake => {
+                format!(
+                    "DATEADD({}, ({amount_sql}), {expr_sql})",
+                    pg_unit_name(unit)
+                )
+            }
+            Self::BigQuery => match unit {
+                TemporalUnit::Second | TemporalUnit::Minute | TemporalUnit::Hour => {
+                    format!(
+                        "TIMESTAMP_ADD(CAST({expr_sql} AS TIMESTAMP), INTERVAL ({amount_sql}) {})",
+                        upper_unit_name(unit)
+                    )
+                }
+                _ => format!(
+                    "DATE_ADD(CAST({expr_sql} AS DATE), INTERVAL ({amount_sql}) {})",
+                    upper_unit_name(unit)
+                ),
+            },
         }
     }
 
@@ -435,6 +594,19 @@ impl Dialect {
             (Self::ClickHouse, unit) => {
                 format!("dateDiff('{}', {start_sql}, {end_sql})", pg_unit_name(unit))
             }
+            (Self::Snowflake, unit) => {
+                format!("DATEDIFF('{}', {start_sql}, {end_sql})", pg_unit_name(unit))
+            }
+            (Self::BigQuery, unit) => match unit {
+                TemporalUnit::Second | TemporalUnit::Minute | TemporalUnit::Hour => format!(
+                    "TIMESTAMP_DIFF(CAST({end_sql} AS TIMESTAMP), CAST({start_sql} AS TIMESTAMP), {})",
+                    upper_unit_name(unit)
+                ),
+                _ => format!(
+                    "DATE_DIFF(CAST({end_sql} AS DATE), CAST({start_sql} AS DATE), {})",
+                    upper_unit_name(unit)
+                ),
+            },
         }
     }
 
@@ -615,6 +787,26 @@ impl Dialect {
                 };
                 self.temporal_bucket(&base, unit)
             }
+            Self::Snowflake => {
+                let base = match bind_as_of.as_mut() {
+                    Some(f) => format!("CAST({} AS DATE)", f()),
+                    None => "CURRENT_DATE()".to_string(),
+                };
+                format!("DATE_TRUNC('{}', {base})", pg_unit_name(unit))
+            }
+            Self::BigQuery => {
+                let is_subday = matches!(
+                    unit,
+                    TemporalUnit::Hour | TemporalUnit::Minute | TemporalUnit::Second
+                );
+                let base = match (bind_as_of.as_mut(), is_subday) {
+                    (Some(f), true) => format!("CAST({} AS TIMESTAMP)", f()),
+                    (Some(f), false) => format!("CAST({} AS DATE)", f()),
+                    (None, true) => "CURRENT_TIMESTAMP()".to_string(),
+                    (None, false) => "CURRENT_DATE()".to_string(),
+                };
+                self.temporal_bucket(&base, unit)
+            }
         }
     }
 
@@ -693,6 +885,36 @@ impl Dialect {
                 };
                 format!("{fn_name}({}, {abs_d}, {start})", pg_unit_name(unit))
             }
+            Self::Snowflake => {
+                format!("DATEADD({}, {delta}, {start})", pg_unit_name(unit))
+            }
+            Self::BigQuery => {
+                let (is_sub, abs_d) = if delta < 0 {
+                    (true, delta.unsigned_abs())
+                } else {
+                    (false, delta.unsigned_abs())
+                };
+                match unit {
+                    TemporalUnit::Second | TemporalUnit::Minute | TemporalUnit::Hour => {
+                        let fn_name = if is_sub {
+                            "TIMESTAMP_SUB"
+                        } else {
+                            "TIMESTAMP_ADD"
+                        };
+                        format!(
+                            "{fn_name}({start}, INTERVAL {abs_d} {})",
+                            upper_unit_name(unit)
+                        )
+                    }
+                    _ => {
+                        let fn_name = if is_sub { "DATE_SUB" } else { "DATE_ADD" };
+                        format!(
+                            "{fn_name}({start}, INTERVAL {abs_d} {})",
+                            upper_unit_name(unit)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -723,6 +945,19 @@ fn pg_unit_name(unit: TemporalUnit) -> &'static str {
     }
 }
 
+fn upper_unit_name(unit: TemporalUnit) -> &'static str {
+    match unit {
+        TemporalUnit::Second => "SECOND",
+        TemporalUnit::Minute => "MINUTE",
+        TemporalUnit::Hour => "HOUR",
+        TemporalUnit::Day => "DAY",
+        TemporalUnit::Week => "WEEK",
+        TemporalUnit::Month => "MONTH",
+        TemporalUnit::Quarter => "QUARTER",
+        TemporalUnit::Year => "YEAR",
+    }
+}
+
 impl fmt::Display for Dialect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -730,6 +965,8 @@ impl fmt::Display for Dialect {
             Self::Sqlite => f.write_str("sqlite"),
             Self::Mysql => f.write_str("mysql"),
             Self::ClickHouse => f.write_str("clickhouse"),
+            Self::Snowflake => f.write_str("snowflake"),
+            Self::BigQuery => f.write_str("bigquery"),
         }
     }
 }

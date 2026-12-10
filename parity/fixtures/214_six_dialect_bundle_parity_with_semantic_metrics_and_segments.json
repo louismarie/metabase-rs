@@ -1,0 +1,4 @@
+{
+  "kind": "p12_six_dialect_bundle_semantic_qualify",
+  "description": "6-dialect bundle parity (bigquery/clickhouse/mysql/postgres/snowflake/sqlite) over governed Metric+Segment & portable/native QUALIFY"
+}

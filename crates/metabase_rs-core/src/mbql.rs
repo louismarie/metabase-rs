@@ -377,8 +377,8 @@ pub fn compile_mbql_with_ctes_and_masks(
     })
 }
 
-/// Deterministic bundle containing identical MBQL compiled across all four supported SQL dialects
-/// (`postgres`, `sqlite`, `mysql`, `clickhouse`).
+/// Deterministic bundle containing identical MBQL compiled across all six supported SQL dialects
+/// (`bigquery`, `clickhouse`, `mysql`, `postgres`, `snowflake`, `sqlite`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MultiDialectCompiledSql {
     pub dialects: BTreeMap<String, CompiledSql>,
@@ -390,14 +390,14 @@ impl MultiDialectCompiledSql {
     }
 }
 
-/// Compile a single MBQL AST cleanly across all four supported SQL dialects
-/// (`PostgreSQL`, `SQLite`, `MySQL/MariaDB`, and `ClickHouse`) in deterministic `BTreeMap` order.
+/// Compile a single MBQL AST cleanly across all six supported SQL dialects
+/// (`PostgreSQL`, `SQLite`, `MySQL/MariaDB`, `ClickHouse`, `Snowflake`, and `BigQuery`) in deterministic `BTreeMap` order.
 pub fn compile_mbql_all_dialects(mbql: &Value) -> Result<MultiDialectCompiledSql, QueryError> {
     compile_mbql_all_dialects_with_ctes_and_masks(mbql, &[], &[], &BTreeMap::new())
 }
 
 /// Compile a single MBQL AST (with optional model CTEs and PII masking policies) across
-/// `PostgreSQL`, `SQLite`, `MySQL/MariaDB`, and `ClickHouse`.
+/// `PostgreSQL`, `SQLite`, `MySQL/MariaDB`, `ClickHouse`, `Snowflake`, and `BigQuery`.
 pub fn compile_mbql_all_dialects_with_ctes_and_masks(
     mbql: &Value,
     model_ctes: &[ModelCte],
@@ -600,7 +600,7 @@ pub fn compile_pivot_mbql_with_ctes_and_masks(
     let grouping_sets = compute_pivot_grouping_sets(breakouts.len(), &eff_rows, &eff_cols);
 
     let main_sql = match dialect {
-        Dialect::Postgres | Dialect::ClickHouse => {
+        Dialect::Postgres | Dialect::ClickHouse | Dialect::Snowflake | Dialect::BigQuery => {
             compile_pivot_postgres(target_q, breakouts, aggs, &grouping_sets, &mut ctx)?
         }
         Dialect::Sqlite | Dialect::Mysql => {
@@ -929,7 +929,11 @@ fn compile_pivot_union(
                 order_parts.push(format!("CASE WHEN {qcol} IS NULL THEN 1 ELSE 0 END ASC"));
                 order_parts.push(format!("{qcol} ASC"));
             }
-            Dialect::Sqlite | Dialect::Postgres | Dialect::ClickHouse => {
+            Dialect::Sqlite
+            | Dialect::Postgres
+            | Dialect::ClickHouse
+            | Dialect::Snowflake
+            | Dialect::BigQuery => {
                 order_parts.push(format!("{qcol} ASC NULLS LAST"));
             }
         }
@@ -1086,8 +1090,9 @@ impl CompilerCtx {
         match self.dialect {
             Dialect::Postgres => format!("CAST({expr} AS DOUBLE PRECISION)"),
             Dialect::Sqlite => format!("CAST({expr} AS REAL)"),
-            Dialect::Mysql => format!("CAST({expr} AS DOUBLE)"),
+            Dialect::Mysql | Dialect::Snowflake => format!("CAST({expr} AS DOUBLE)"),
             Dialect::ClickHouse => format!("toFloat64({expr})"),
+            Dialect::BigQuery => format!("CAST({expr} AS FLOAT64)"),
         }
     }
 }
@@ -1321,18 +1326,59 @@ fn compile_query_inner(
         }
     }
 
+    // 5c. Compile post-window QUALIFY filter (native `QUALIFY` on Snowflake & BigQuery;
+    //     derived subquery wrapper `SELECT * FROM (...) AS "__mb_qualify" WHERE ...` on other dialects).
+    let mut wrapped_for_qualify = false;
+    if let Some(qualify) = q.get("qualify") {
+        if !qualify.is_null() {
+            if ctx.dialect.supports_native_qualify() {
+                let qualify_sql = compile_having_filter(
+                    qualify,
+                    &compiled_aggs,
+                    &group_by_items,
+                    &scope,
+                    ctx,
+                    depth + 1,
+                )?;
+                sql.push_str(" QUALIFY ");
+                sql.push_str(&qualify_sql);
+            } else {
+                let outer_alias = "__mb_qualify";
+                let q_outer = ctx.dialect.quote_ident(outer_alias);
+                let qualify_sql = compile_qualify_outer_filter(
+                    qualify,
+                    &compiled_aggs,
+                    outer_alias,
+                    ctx,
+                    depth + 1,
+                )?;
+                sql = format!("SELECT * FROM ({sql}) AS {q_outer} WHERE {qualify_sql}");
+                wrapped_for_qualify = true;
+            }
+        }
+    }
+
     // 6. Compile ORDER BY.
     if let Some(order_by) = q.get("order-by").and_then(Value::as_array) {
         if !order_by.is_empty() {
             let mut order_parts = Vec::with_capacity(order_by.len());
             for item in order_by {
-                order_parts.push(compile_order_by_item(
-                    item,
-                    &compiled_aggs,
-                    &scope,
-                    ctx,
-                    depth + 1,
-                )?);
+                if wrapped_for_qualify {
+                    order_parts.push(compile_wrapped_order_by_item(
+                        item,
+                        &compiled_aggs,
+                        "__mb_qualify",
+                        ctx,
+                    )?);
+                } else {
+                    order_parts.push(compile_order_by_item(
+                        item,
+                        &compiled_aggs,
+                        &scope,
+                        ctx,
+                        depth + 1,
+                    )?);
+                }
             }
             sql.push_str(" ORDER BY ");
             sql.push_str(&order_parts.join(", "));
@@ -1620,19 +1666,50 @@ fn compile_value_expr(
                         )?);
                     }
                     if op == "/" {
-                        // Prevent silent integer truncation across SQLite/Postgres/MySQL.
+                        // Prevent silent integer truncation across dialects; emit native `SAFE_DIVIDE` on BigQuery.
                         let mut iter = compiled_ops.into_iter();
                         let first = iter.next().ok_or_else(|| {
                             QueryError::InvalidMbql("division missing first operand".into())
                         })?;
-                        let mut acc = ctx.float_cast(&first);
-                        for next in iter {
-                            acc = format!("({acc} / {next})");
+                        if ctx.dialect == Dialect::BigQuery {
+                            let mut acc = first;
+                            for next in iter {
+                                acc = format!("SAFE_DIVIDE({acc}, {next})");
+                            }
+                            Ok(acc)
+                        } else {
+                            let mut acc = ctx.float_cast(&first);
+                            for next in iter {
+                                acc = format!("({acc} / {next})");
+                            }
+                            Ok(acc)
                         }
-                        Ok(acc)
                     } else {
                         Ok(format!("({})", compiled_ops.join(&format!(" {op} "))))
                     }
+                }
+                "if" | "iff" => {
+                    let cond = arr.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing condition operand"))
+                    })?;
+                    let then_val = arr.get(2).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("'{op}' missing true-branch value"))
+                    })?;
+                    let cond_sql = compile_filter(cond, scope, ctx, depth + 1)?;
+                    let then_sql = compile_value_expr(then_val, scope, ctx, visiting, depth + 1)?;
+                    let else_sql = match arr.get(3) {
+                        Some(else_val) => Some(compile_value_expr(
+                            else_val,
+                            scope,
+                            ctx,
+                            visiting,
+                            depth + 1,
+                        )?),
+                        None => None,
+                    };
+                    Ok(ctx
+                        .dialect
+                        .conditional_expr(&cond_sql, &then_sql, else_sql.as_deref()))
                 }
                 "case" => {
                     let clauses = arr.get(1).and_then(Value::as_array).ok_or_else(|| {
@@ -1643,6 +1720,41 @@ fn compile_value_expr(
                     if clauses.is_empty() {
                         return Err(QueryError::InvalidMbql(
                             "'case' requires at least one [cond, value] branch".into(),
+                        ));
+                    }
+                    if clauses.len() == 1 && ctx.dialect == Dialect::Snowflake {
+                        let pair = clauses.first().and_then(Value::as_array).ok_or_else(|| {
+                            QueryError::InvalidMbql(
+                                "each 'case' branch must be a [condition, value] array".into(),
+                            )
+                        })?;
+                        let cond = pair.first().ok_or_else(|| {
+                            QueryError::InvalidMbql("'case' branch missing condition".into())
+                        })?;
+                        let then_val = pair.get(1).ok_or_else(|| {
+                            QueryError::InvalidMbql("'case' branch missing result value".into())
+                        })?;
+                        let cond_sql = compile_filter(cond, scope, ctx, depth + 1)?;
+                        let then_sql =
+                            compile_value_expr(then_val, scope, ctx, visiting, depth + 1)?;
+                        let else_sql = match arr
+                            .get(2)
+                            .and_then(Value::as_object)
+                            .and_then(|opts| opts.get("default"))
+                        {
+                            Some(default_val) => Some(compile_value_expr(
+                                default_val,
+                                scope,
+                                ctx,
+                                visiting,
+                                depth + 1,
+                            )?),
+                            None => None,
+                        };
+                        return Ok(ctx.dialect.conditional_expr(
+                            &cond_sql,
+                            &then_sql,
+                            else_sql.as_deref(),
                         ));
                     }
                     let mut sql = String::from("CASE");
@@ -1929,6 +2041,9 @@ fn is_agg_operator(tag: &str) -> bool {
             | "cum-sum"
             | "cum-count"
             | "offset"
+            | "row-number"
+            | "rank"
+            | "dense-rank"
             | "aggregation-options"
             | "+"
             | "-"
@@ -2081,8 +2196,9 @@ fn compile_aggregation_raw(
                 )
             })?;
             let cond_sql = compile_filter(cond, scope, ctx, depth + 1)?;
+            let inner = ctx.dialect.conditional_expr(&cond_sql, "1", None);
             Ok(CompiledAgg {
-                sql_expr: format!("COUNT(CASE WHEN {cond_sql} THEN 1 END)"),
+                sql_expr: format!("COUNT({inner})"),
                 alias: "count".to_string(),
                 raw_node: node.clone(),
             })
@@ -2099,8 +2215,9 @@ fn compile_aggregation_raw(
             // Compile predicate BEFORE value so bound parameters match SQL left-to-right order.
             let cond_sql = compile_filter(cond, scope, ctx, depth + 1)?;
             let val_sql = compile_value_expr(val, scope, ctx, &mut visiting, depth + 1)?;
+            let inner = ctx.dialect.conditional_expr(&cond_sql, &val_sql, Some("0"));
             Ok(CompiledAgg {
-                sql_expr: format!("SUM(CASE WHEN {cond_sql} THEN {val_sql} ELSE 0 END)"),
+                sql_expr: format!("SUM({inner})"),
                 alias: "sum".to_string(),
                 raw_node: node.clone(),
             })
@@ -2110,9 +2227,15 @@ fn compile_aggregation_raw(
                 QueryError::InvalidMbql("share aggregation requires a filter predicate".into())
             })?;
             let cond_sql = compile_filter(cond, scope, ctx, depth + 1)?;
-            let num_sql = ctx.float_cast(&format!("COUNT(CASE WHEN {cond_sql} THEN 1 END)"));
+            let cond_count = format!(
+                "COUNT({})",
+                ctx.dialect.conditional_expr(&cond_sql, "1", None)
+            );
+            let cast_num_sql = ctx.float_cast(&cond_count);
             Ok(CompiledAgg {
-                sql_expr: format!("({num_sql} / NULLIF(COUNT(*), 0))"),
+                sql_expr: ctx
+                    .dialect
+                    .safe_divide_expr(&cond_count, &cast_num_sql, "COUNT(*)"),
                 alias: "share".to_string(),
                 raw_node: node.clone(),
             })
@@ -2229,6 +2352,72 @@ fn compile_aggregation_raw(
                 raw_node: node.clone(),
             })
         }
+        "row-number" | "rank" | "dense-rank" => {
+            let fn_name = match op {
+                "row-number" => "ROW_NUMBER",
+                "rank" => "RANK",
+                _ => "DENSE_RANK",
+            };
+            let alias = match op {
+                "row-number" => "row_number",
+                "rank" => "rank",
+                _ => "dense_rank",
+            };
+            let mut over_parts = Vec::new();
+            if let Some(opts) = arr.get(1).and_then(Value::as_object) {
+                if let Some(part_by) = opts.get("partition-by").and_then(Value::as_array) {
+                    if !part_by.is_empty() {
+                        let mut p_sql = Vec::with_capacity(part_by.len());
+                        for p in part_by {
+                            p_sql.push(compile_agg_operand(
+                                p,
+                                group_by_items,
+                                scope,
+                                ctx,
+                                depth + 1,
+                            )?);
+                        }
+                        over_parts.push(format!("PARTITION BY {}", p_sql.join(", ")));
+                    }
+                }
+                if let Some(ord_by) = opts.get("order-by").and_then(Value::as_array) {
+                    if !ord_by.is_empty() {
+                        let mut o_sql = Vec::with_capacity(ord_by.len());
+                        for item in ord_by {
+                            let item_arr = item.as_array().ok_or_else(|| {
+                                QueryError::InvalidMbql(
+                                    "window order-by entry must be [dir, expr]".into(),
+                                )
+                            })?;
+                            let dir = match item_arr.first().and_then(Value::as_str) {
+                                Some("asc") => "ASC",
+                                Some("desc") => "DESC",
+                                other => {
+                                    return Err(QueryError::InvalidMbql(format!(
+                                        "invalid window order-by direction: {other:?}"
+                                    )));
+                                }
+                            };
+                            let target = item_arr.get(1).ok_or_else(|| {
+                                QueryError::InvalidMbql("window order-by entry missing expr".into())
+                            })?;
+                            let expr_sql =
+                                compile_agg_operand(target, group_by_items, scope, ctx, depth + 1)?;
+                            o_sql.push(format!("{expr_sql} {dir}"));
+                        }
+                        over_parts.push(format!("ORDER BY {}", o_sql.join(", ")));
+                    }
+                }
+            }
+            if over_parts.is_empty() && !group_by_items.is_empty() {
+                over_parts.push(format!("ORDER BY {}", group_by_items.join(", ")));
+            }
+            Ok(CompiledAgg {
+                sql_expr: format!("{fn_name}() OVER ({})", over_parts.join(" ")),
+                alias: alias.to_string(),
+                raw_node: node.clone(),
+            })
+        }
         "+" | "-" | "*" | "/" => {
             let operands = arr.get(1..).unwrap_or(&[]);
             if operands.len() < 2 {
@@ -2251,11 +2440,19 @@ fn compile_aggregation_raw(
                 let first = iter.next().ok_or_else(|| {
                     QueryError::InvalidMbql("division aggregation missing first operand".into())
                 })?;
-                let mut acc = ctx.float_cast(&first);
-                for next in iter {
-                    acc = format!("({acc} / NULLIF({next}, 0))");
+                if ctx.dialect == Dialect::BigQuery {
+                    let mut acc = first;
+                    for next in iter {
+                        acc = format!("SAFE_DIVIDE({acc}, {next})");
+                    }
+                    acc
+                } else {
+                    let mut acc = ctx.float_cast(&first);
+                    for next in iter {
+                        acc = format!("({acc} / NULLIF({next}, 0))");
+                    }
+                    acc
                 }
-                acc
             } else {
                 format!("({})", compiled_ops.join(&format!(" {op} ")))
             };
@@ -2313,7 +2510,11 @@ fn compile_aggregation_raw(
                 let d_sql = compile_agg_operand(digits, group_by_items, scope, ctx, depth + 1)?;
                 match ctx.dialect {
                     Dialect::Postgres => format!("ROUND(CAST({arg_sql} AS NUMERIC), {d_sql})"),
-                    Dialect::Sqlite | Dialect::Mysql | Dialect::ClickHouse => {
+                    Dialect::Sqlite
+                    | Dialect::Mysql
+                    | Dialect::ClickHouse
+                    | Dialect::Snowflake
+                    | Dialect::BigQuery => {
                         format!("ROUND({arg_sql}, {d_sql})")
                     }
                 }
@@ -2345,6 +2546,8 @@ fn is_field_or_expr_node(val: &Value) -> bool {
                     | "-"
                     | "*"
                     | "/"
+                    | "if"
+                    | "iff"
                     | "case"
                     | "coalesce"
                     | "concat"
@@ -2777,6 +2980,13 @@ fn compile_having_operand(
                     let first = iter.next().ok_or_else(|| {
                         QueryError::InvalidMbql("HAVING division missing first operand".into())
                     })?;
+                    if ctx.dialect == Dialect::BigQuery {
+                        let mut acc = first;
+                        for next in iter {
+                            acc = format!("SAFE_DIVIDE({acc}, {next})");
+                        }
+                        return Ok(acc);
+                    }
                     let mut acc = ctx.float_cast(&first);
                     for next in iter {
                         acc = format!("({acc} / {next})");
@@ -2959,6 +3169,239 @@ fn compile_order_by_item(
     let mut visiting = BTreeSet::new();
     let expr_sql = compile_value_expr(target, scope, ctx, &mut visiting, depth + 1)?;
     Ok(format!("{expr_sql} {dir}"))
+}
+
+fn compile_qualify_outer_operand(
+    val: &Value,
+    compiled_aggs: &[CompiledAgg],
+    outer_alias: &str,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<String, QueryError> {
+    if depth >= MAX_DEPTH {
+        return Err(QueryError::InvalidMbql(
+            "maximum QUALIFY operand nesting depth exceeded".into(),
+        ));
+    }
+    let q_outer = ctx.dialect.quote_ident(outer_alias);
+    if let Some(arr) = val.as_array() {
+        if let Some(tag) = arr.first().and_then(Value::as_str) {
+            if tag == "aggregation" {
+                let idx = arr.get(1).and_then(Value::as_u64).ok_or_else(|| {
+                    QueryError::InvalidMbql("QUALIFY aggregation reference missing index".into())
+                })?;
+                let idx_usize = usize::try_from(idx).map_err(|_| {
+                    QueryError::InvalidMbql("QUALIFY aggregation index overflow".into())
+                })?;
+                let agg = compiled_aggs.get(idx_usize).ok_or_else(|| {
+                    QueryError::InvalidMbql(format!(
+                        "QUALIFY aggregation index {idx_usize} out of bounds"
+                    ))
+                })?;
+                return Ok(format!("{q_outer}.{}", ctx.dialect.quote_ident(&agg.alias)));
+            }
+            if tag == "field" {
+                let col = match arr.get(1) {
+                    Some(Value::String(s)) => {
+                        validate_identifier(s, "QUALIFY field name")?;
+                        s.clone()
+                    }
+                    Some(Value::Number(n)) => {
+                        let id = n.as_u64().ok_or_else(|| {
+                            QueryError::InvalidMbql("QUALIFY field id must be non-negative".into())
+                        })?;
+                        format!("field_{id}")
+                    }
+                    _ => {
+                        return Err(QueryError::InvalidMbql(
+                            "QUALIFY field reference missing column name".into(),
+                        ))
+                    }
+                };
+                return Ok(format!("{q_outer}.{}", ctx.dialect.quote_ident(&col)));
+            }
+            if matches!(tag, "+" | "-" | "*" | "/") {
+                let operands = arr.get(1..).unwrap_or(&[]);
+                if operands.len() < 2 {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "QUALIFY arithmetic operator '{tag}' requires at least 2 operands"
+                    )));
+                }
+                let mut compiled_ops = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    compiled_ops.push(compile_qualify_outer_operand(
+                        operand,
+                        compiled_aggs,
+                        outer_alias,
+                        ctx,
+                        depth + 1,
+                    )?);
+                }
+                if tag == "/" {
+                    let mut iter = compiled_ops.into_iter();
+                    let first = iter.next().ok_or_else(|| {
+                        QueryError::InvalidMbql("QUALIFY division missing first operand".into())
+                    })?;
+                    let mut acc = ctx.float_cast(&first);
+                    for next in iter {
+                        acc = format!("({acc} / {next})");
+                    }
+                    return Ok(acc);
+                }
+                return Ok(format!("({})", compiled_ops.join(&format!(" {tag} "))));
+            }
+            // Match inline window expression against an already-projected aggregation.
+            if let Some(matched) = compiled_aggs.iter().find(|a| &a.raw_node == val) {
+                return Ok(format!(
+                    "{q_outer}.{}",
+                    ctx.dialect.quote_ident(&matched.alias)
+                ));
+            }
+            return Err(QueryError::InvalidMbql(format!(
+                "QUALIFY on {} must reference a projected ['aggregation', idx] or field",
+                ctx.dialect
+            )));
+        }
+    }
+    let sql_val = SqlValue::from_json(val)?;
+    Ok(ctx.bind(sql_val))
+}
+
+fn compile_qualify_outer_filter(
+    node: &Value,
+    compiled_aggs: &[CompiledAgg],
+    outer_alias: &str,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<String, QueryError> {
+    if depth >= MAX_DEPTH {
+        return Err(QueryError::InvalidMbql(
+            "maximum QUALIFY filter nesting depth exceeded".into(),
+        ));
+    }
+    let arr = node
+        .as_array()
+        .ok_or_else(|| QueryError::InvalidMbql("QUALIFY clause must be a JSON array".into()))?;
+    let op = arr
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| QueryError::InvalidMbql("QUALIFY clause missing operator".into()))?;
+    match op {
+        "and" | "or" => {
+            let children = arr.get(1..).unwrap_or(&[]);
+            if children.is_empty() {
+                return Err(QueryError::InvalidMbql(format!(
+                    "QUALIFY logical operator '{op}' requires at least 1 child"
+                )));
+            }
+            let kw = if op == "and" { " AND " } else { " OR " };
+            let mut parts = Vec::with_capacity(children.len());
+            for child in children {
+                parts.push(compile_qualify_outer_filter(
+                    child,
+                    compiled_aggs,
+                    outer_alias,
+                    ctx,
+                    depth + 1,
+                )?);
+            }
+            if parts.len() == 1 {
+                Ok(parts.into_iter().next().unwrap_or_default())
+            } else {
+                Ok(format!("({})", parts.join(kw)))
+            }
+        }
+        "not" => {
+            let child = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'not' requires 1 operand".into())
+            })?;
+            let inner =
+                compile_qualify_outer_filter(child, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            Ok(format!("NOT ({inner})"))
+        }
+        "is-null" => {
+            let lhs = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'is-null' requires 1 operand".into())
+            })?;
+            let lhs_sql =
+                compile_qualify_outer_operand(lhs, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            Ok(format!("{lhs_sql} IS NULL"))
+        }
+        "not-null" => {
+            let lhs = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'not-null' requires 1 operand".into())
+            })?;
+            let lhs_sql =
+                compile_qualify_outer_operand(lhs, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            Ok(format!("{lhs_sql} IS NOT NULL"))
+        }
+        "=" | "!=" | "<" | "<=" | ">" | ">=" => {
+            let lhs = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("QUALIFY '{op}' missing left operand"))
+            })?;
+            let rhs = arr.get(2).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("QUALIFY '{op}' missing right operand"))
+            })?;
+            let lhs_sql =
+                compile_qualify_outer_operand(lhs, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            if rhs.is_null() && (op == "=" || op == "!=") {
+                return if op == "=" {
+                    Ok(format!("{lhs_sql} IS NULL"))
+                } else {
+                    Ok(format!("{lhs_sql} IS NOT NULL"))
+                };
+            }
+            let rhs_sql =
+                compile_qualify_outer_operand(rhs, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            Ok(format!("{lhs_sql} {op} {rhs_sql}"))
+        }
+        "between" => {
+            let lhs = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'between' missing target operand".into())
+            })?;
+            let low = arr.get(2).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'between' missing lower bound".into())
+            })?;
+            let high = arr.get(3).ok_or_else(|| {
+                QueryError::InvalidMbql("QUALIFY 'between' missing upper bound".into())
+            })?;
+            let lhs_sql =
+                compile_qualify_outer_operand(lhs, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            let low_sql =
+                compile_qualify_outer_operand(low, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            let high_sql =
+                compile_qualify_outer_operand(high, compiled_aggs, outer_alias, ctx, depth + 1)?;
+            Ok(format!("{lhs_sql} BETWEEN {low_sql} AND {high_sql}"))
+        }
+        other => Err(QueryError::InvalidMbql(format!(
+            "unsupported QUALIFY operator: {other}"
+        ))),
+    }
+}
+
+fn compile_wrapped_order_by_item(
+    item: &Value,
+    compiled_aggs: &[CompiledAgg],
+    outer_alias: &str,
+    ctx: &mut CompilerCtx,
+) -> Result<String, QueryError> {
+    let arr = item
+        .as_array()
+        .ok_or_else(|| QueryError::InvalidMbql("order-by entry must be a JSON array".into()))?;
+    let dir = match arr.first().and_then(Value::as_str) {
+        Some("asc") => "ASC",
+        Some("desc") => "DESC",
+        other => {
+            return Err(QueryError::InvalidMbql(format!(
+                "unsupported order-by direction: {other:?}"
+            )));
+        }
+    };
+    let target = arr
+        .get(1)
+        .ok_or_else(|| QueryError::InvalidMbql("order-by entry missing target".into()))?;
+    let target_sql = compile_qualify_outer_operand(target, compiled_aggs, outer_alias, ctx, 0)?;
+    Ok(format!("{target_sql} {dir}"))
 }
 
 /// Extract all physical table names (or numeric IDs formatted as `table_<id>`) referenced by

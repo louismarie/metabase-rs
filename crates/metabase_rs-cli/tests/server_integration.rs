@@ -4559,3 +4559,490 @@ fn pass11_http_alerts_lineage_clickhouse_and_cli_integration() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pass12_http_dashboard_drill_and_cli_serialize_and_six_dialects() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mb_p12_http_{nanos}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("analytics.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+    let prod_meta_path = dir.join("prod_meta.sqlite");
+    let export_dir = dir.join("gitops_export");
+
+    {
+        let engine = SqliteEngine::open(&db_path).expect("open db");
+        engine
+            .execute_batch(
+                "CREATE TABLE orders (
+                    id INTEGER PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    revenue REAL NOT NULL,
+                    cost REAL NOT NULL,
+                    order_date TEXT NOT NULL
+                );
+                INSERT INTO orders VALUES
+                    (1, 'acme',   'EU', 'paid',     'alice@acme.io', 120.0, 40.0, '2025-01-15'),
+                    (2, 'acme',   'EU', 'paid',     'bob@acme.io',   180.0, 50.0, '2025-02-12'),
+                    (3, 'acme',   'US', 'refunded', 'carol@acme.io',  90.0, 20.0, '2025-04-05'),
+                    (4, 'globex', 'EU', 'paid',     'ceo@globex.de', 700.0, 200.0,'2025-01-22');",
+            )
+            .expect("seed");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@metabase.local",
+            "--admin-password",
+            "metabase",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![],
+    };
+
+    let admin_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "admin@metabase.local", "password": "metabase"})),
+        )
+        .body,
+    )
+    .expect("admin login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Create sandboxed + PII-masked Acme analyst
+    let grp_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Acme P12"})),
+        )
+        .body,
+    )
+    .expect("grp")["id"]
+        .as_i64()
+        .expect("gid");
+    let uid = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({
+                "email": "analyst@acme.io",
+                "first_name": "Ana",
+                "last_name": "P12",
+                "password": "secret-pass-123",
+                "is_superuser": false,
+                "group_ids": [grp_id]
+            })),
+        )
+        .body,
+    )
+    .expect("u")["id"]
+        .as_i64()
+        .expect("uid");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{uid}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"attributes": {"tenant_id": "acme"}})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "orders", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id",
+                "allowed_fields": ["id", "tenant_id", "region", "status", "email", "revenue", "order_date"]
+            })),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/masking",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "email",
+                "strategy": "email_mask"
+            })),
+        )
+        .status,
+        200
+    );
+    let analyst_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "analyst@acme.io", "password": "secret-pass-123"})),
+        )
+        .body,
+    )
+    .expect("analyst login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Create 2 cards + dashboard
+    let card1_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "P12 Revenue Over Time",
+                "database_id": 1,
+                "display": "line",
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "breakout": [["field", "order_date", {"temporal-unit": "year"}]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "order_date", {"temporal-unit": "year"}]]]
+                    }
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("c1")["id"]
+        .as_i64()
+        .expect("c1 id");
+    let card2_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "P12 Revenue by Region",
+                "database_id": 1,
+                "display": "bar",
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "breakout": [["field", "region"]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "region"]]]
+                    }
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("c2")["id"]
+        .as_i64()
+        .expect("c2 id");
+    let dash_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/dashboard",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "P12 Exec Drill Board",
+                "parameters": [{"id": "p_region", "slug": "region", "type": "category"}]
+            })),
+        )
+        .body,
+    )
+    .expect("d")["id"]
+        .as_i64()
+        .expect("d id");
+    let dc1_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            &format!("/api/dashboard/{dash_id}/cards"),
+            Some(&admin_tok),
+            Some(&json!({
+                "card_id": card1_id,
+                "row": 0,
+                "col": 0,
+                "parameter_mappings": [{"parameter_id": "p_region", "card_id": card1_id, "target": ["dimension", ["field", "region"]]}]
+            })),
+        )
+        .body,
+    )
+    .expect("dc1")["id"]
+        .as_i64()
+        .expect("dc1 id");
+    let dc2_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            &format!("/api/dashboard/{dash_id}/cards"),
+            Some(&admin_tok),
+            Some(&json!({"card_id": card2_id, "row": 0, "col": 6})),
+        )
+        .body,
+    )
+    .expect("dc2")["id"]
+        .as_i64()
+        .expect("dc2 id");
+
+    // 1. POST /api/dashboard/:id/drill — zoom-time-granularity (Year -> Quarter) under Acme sandbox
+    let r_zoom = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/drill"),
+        Some(&analyst_tok),
+        Some(&json!({
+            "dashcard_id": dc1_id,
+            "drill": {
+                "action": "zoom-time-granularity",
+                "field": "order_date",
+                "bucket_start": "2025",
+                "from_unit": "year"
+            }
+        })),
+    );
+    assert_eq!(r_zoom.status, 200);
+    let zj: Value = serde_json::from_slice(&r_zoom.body).expect("zj");
+    assert_eq!(zj["sandboxed"], json!(true));
+    assert_eq!(zj["masked"], json!(true));
+    assert_eq!(
+        zj["results"][0]["dataset"]["data"]["rows"],
+        json!([["2025-Q1", 300.0], ["2025-Q2", 90.0]])
+    );
+
+    // 2. POST /api/dashboard/:id/drill — view-underlying-records (PII masked + hidden 'cost' excluded)
+    let r_und = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/drill"),
+        Some(&analyst_tok),
+        Some(&json!({
+            "dashcard_id": dc2_id,
+            "drill": {
+                "action": "view-underlying-records",
+                "dimensions": {"region": "EU"},
+                "limit": 20
+            }
+        })),
+    );
+    assert_eq!(r_und.status, 200);
+    let uj_text = String::from_utf8_lossy(&r_und.body);
+    assert!(uj_text.contains("a***@acme.io"));
+    assert!(!uj_text.contains("alice@acme.io"));
+    assert!(!uj_text.contains("globex"));
+
+    // 3. POST /api/dashboard/:id/drill — cross-filter-dashboard
+    let r_cf = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/drill"),
+        Some(&analyst_tok),
+        Some(&json!({
+            "dashcard_id": dc2_id,
+            "drill": {
+                "action": "cross-filter-dashboard",
+                "field": "region",
+                "value": "EU",
+                "parameter_id": "p_region",
+                "exclude_source": true
+            }
+        })),
+    );
+    assert_eq!(r_cf.status, 200);
+    let cfj: Value = serde_json::from_slice(&r_cf.body).expect("cfj");
+    assert_eq!(cfj["card_count"], json!(2));
+    assert_eq!(cfj["failed_count"], json!(0));
+    assert_eq!(
+        cfj["results"][0]["dataset"]["data"]["rows"],
+        json!([["2025-01-01", 300.0]])
+    );
+
+    // 4. POST /api/dataset/compile — 6-warehouse dialect compilation (incl. Snowflake & BigQuery)
+    let r_comp = http_call(
+        port,
+        "POST",
+        "/api/dataset/compile",
+        Some(&admin_tok),
+        Some(&json!({
+            "dialect": "all",
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                "aggregation": [
+                    ["percentile", ["field", "revenue"], 0.9],
+                    ["share", ["=", ["field", "status"], "paid"]]
+                ]
+            }
+        })),
+    );
+    assert_eq!(r_comp.status, 200);
+    let cj: Value = serde_json::from_slice(&r_comp.body).expect("cj");
+    assert_eq!(
+        cj["dialects"].as_object().map(serde_json::Map::len),
+        Some(6)
+    );
+    let sf_sql = cj["dialects"]["snowflake"]["sql"].as_str().expect("sf");
+    let bq_sql = cj["dialects"]["bigquery"]["sql"].as_str().expect("bq");
+    assert!(sf_sql.contains("DATE_TRUNC('month', \"order_date\")"));
+    assert!(sf_sql.contains("PERCENTILE_CONT(0.9)"));
+    assert!(sf_sql.contains("IFF(\"status\" = :p1"));
+    assert!(bq_sql.contains("DATE_TRUNC(`order_date`, MONTH)"));
+    assert!(bq_sql.contains("APPROX_QUANTILES(`revenue`, 100)[OFFSET(90)]"));
+    assert!(bq_sql.contains("SAFE_DIVIDE("));
+
+    // 5. CLI `metabase-rs serialize export | diff | import --dry-run | apply`
+    let exp_out = Command::new(bin)
+        .args([
+            "serialize",
+            "export",
+            "--meta-db",
+            meta_path.to_str().expect("m"),
+            "--out",
+            export_dir.to_str().expect("e"),
+        ])
+        .output()
+        .expect("serialize export");
+    assert!(exp_out.status.success());
+
+    let diff_out = Command::new(bin)
+        .args([
+            "serialize",
+            "diff",
+            "--meta-db",
+            prod_meta_path.to_str().expect("pm"),
+            "--to",
+            export_dir.to_str().expect("e"),
+            "--json",
+        ])
+        .output()
+        .expect("serialize diff");
+    assert!(diff_out.status.success());
+    let diff_j: Value = serde_json::from_slice(&diff_out.stdout).expect("diff json");
+    assert_eq!(diff_j["is_clean"], json!(false));
+    assert!(diff_j["added"].as_u64().unwrap_or(0) >= 5);
+
+    let dry_out = Command::new(bin)
+        .args([
+            "serialize",
+            "import",
+            "--meta-db",
+            prod_meta_path.to_str().expect("pm"),
+            "--in",
+            export_dir.to_str().expect("e"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("serialize dry-run");
+    assert!(dry_out.status.success());
+    let dry_j: Value = serde_json::from_slice(&dry_out.stdout).expect("dry json");
+    assert_eq!(dry_j["dry_run"], json!(true));
+    assert_eq!(dry_j["rolled_back"], json!(true));
+
+    // Apply via `serialize apply` alias, then verify clean diff
+    let apply_out = Command::new(bin)
+        .args([
+            "serialize",
+            "apply",
+            "--meta-db",
+            prod_meta_path.to_str().expect("pm"),
+            "--in",
+            export_dir.to_str().expect("e"),
+        ])
+        .output()
+        .expect("serialize apply");
+    assert!(apply_out.status.success());
+    let apply_j: Value = serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(apply_j["applied"], json!(true));
+
+    let clean_diff = Command::new(bin)
+        .args([
+            "serialize",
+            "diff",
+            "--meta-db",
+            prod_meta_path.to_str().expect("pm"),
+            "--to",
+            export_dir.to_str().expect("e"),
+            "--json",
+        ])
+        .output()
+        .expect("clean diff");
+    assert!(clean_diff.status.success());
+    let clean_j: Value = serde_json::from_slice(&clean_diff.stdout).expect("clean json");
+    assert_eq!(clean_j["is_clean"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

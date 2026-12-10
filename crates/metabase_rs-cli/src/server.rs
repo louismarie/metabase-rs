@@ -8,21 +8,22 @@ use metabase_rs_core::{
     generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
     hash_session_token, infer_chart_type, ingest_csv_postgres, ingest_csv_sqlite,
     notification_audit_summary, now_unix_secs, params_for_dashcard, parse_and_infer_csv,
-    persist_model_postgres, persist_model_sqlite, refresh_model_postgres, refresh_model_sqlite,
-    render_dataset_svg, resolve_embed_params, resolve_embed_user, sign_embed_token,
-    simulate_policy_access, unpersist_model_postgres, unpersist_model_sqlite,
+    persist_model_postgres, persist_model_sqlite, plan_dashboard_drill, refresh_model_postgres,
+    refresh_model_sqlite, render_dataset_svg, resolve_embed_params, resolve_embed_user,
+    sign_embed_token, simulate_policy_access, unpersist_model_postgres, unpersist_model_sqlite,
     update_collection_permission_graph, validate_json_nesting_depth, validate_query_id,
     validate_statement_timeout_ms, verify_embed_token_for_card, verify_embed_token_for_dashboard,
     ActiveQueriesHealthSummary, ActiveQueryRegistry, AddDashcardInput, AlertChannelType,
     AskDatasetRequest, CacheHealthSummary, Catalog, ChartOptions, ChartTheme, ChartType,
     ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
     CreateMetricInput, CreateSegmentInput, CreateSnippetInput, CronSchedule, CrossFilterSelection,
-    CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult, DatabaseHealthProbe,
-    DatabaseRecord, DatasetResponse, DetailedHealthReport, Dialect, DrillThroughAction,
-    EmbedResource, EmbedTokenClaims, EmbeddedCardExecutionResponse, FederatedQueryRequest,
-    HttpWebhookSink, MaskingStrategy, MetricsRegistry, NdjsonExportOptions, NotificationSink,
-    PermissionLevel, PolicySimulationRequest, PostgresConfig, PostgresDriver, PreparedQuery,
-    QueryCache, QueryDriver, QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput,
+    CsvUploadLimits, DashboardDrillRequest, DashboardDrillResponse, DashboardExecutionResponse,
+    DashcardExecutionResult, DatabaseHealthProbe, DatabaseRecord, DatasetResponse,
+    DetailedHealthReport, Dialect, DrillThroughAction, DrilledDashcardResult, EmbedResource,
+    EmbedTokenClaims, EmbeddedCardExecutionResponse, FederatedQueryRequest, HttpWebhookSink,
+    MaskingStrategy, MetricsRegistry, NdjsonExportOptions, NotificationSink, PermissionLevel,
+    PolicySimulationRequest, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache,
+    QueryDriver, QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput,
     ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput,
     UpdateMetricInput, UpdatePermissionGraphInput, UpdateSegmentInput, UpdateSnippetInput,
     UserRecord, ADMIN_GROUP_ID, DEFAULT_NDJSON_MAX_BYTES, DEFAULT_NDJSON_MAX_ROWS,
@@ -1029,6 +1030,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("POST", ["api", "dashboard", id_str, "execute"]) => {
             handle_execute_dashboard(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "dashboard", id_str, "drill"]) => {
+            handle_drill_dashboard(id_str, current_user.as_ref(), &req.body, state)
         }
 
         // Data Lineage & Impact Graph
@@ -3037,6 +3041,277 @@ fn handle_execute_dashboard(
         "dashboard_execute",
         state,
     )
+}
+
+fn handle_drill_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(dash_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid dashboard id");
+    };
+    let drill_req: DashboardDrillRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid dashboard drill payload: {err}")),
+    };
+
+    let t0 = Instant::now();
+    let plan = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match plan_dashboard_drill(&catalog, user, dash_id, &drill_req) {
+            Ok(p) => p,
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    };
+
+    let mut results = Vec::with_capacity(plan.targets.len());
+    let mut failed_count = 0usize;
+    let mut any_sandboxed = false;
+    let mut any_masked = false;
+
+    for target in plan.targets {
+        let prep_step = {
+            let catalog = match state.catalog.lock() {
+                Ok(c) => c,
+                Err(_) => return internal_error("catalog lock poisoned"),
+            };
+            if let Err(err) = catalog.authorize_collection_access(
+                user,
+                target.collection_id,
+                PermissionLevel::Read,
+            ) {
+                failed_count += 1;
+                results.push(DrilledDashcardResult {
+                    dashcard_id: target.dashcard_id,
+                    card_id: target.card_id,
+                    card_name: target.card_name,
+                    display: target.display,
+                    action_applied: target.action_applied,
+                    status: "denied".to_string(),
+                    sandboxed: false,
+                    masked: false,
+                    rewritten_query: target.rewritten_query,
+                    compiled_sql: None,
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+            let db = match catalog.get_database(target.database_id) {
+                Ok(d) => d,
+                Err(err) => {
+                    failed_count += 1;
+                    results.push(DrilledDashcardResult {
+                        dashcard_id: target.dashcard_id,
+                        card_id: target.card_id,
+                        card_name: target.card_name,
+                        display: target.display,
+                        action_applied: target.action_applied,
+                        status: "failed".to_string(),
+                        sandboxed: false,
+                        masked: false,
+                        rewritten_query: target.rewritten_query,
+                        compiled_sql: None,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let dialect = match Dialect::from_name(&db.engine) {
+                Ok(d) => d,
+                Err(err) => {
+                    failed_count += 1;
+                    results.push(DrilledDashcardResult {
+                        dashcard_id: target.dashcard_id,
+                        card_id: target.card_id,
+                        card_name: target.card_name,
+                        display: target.display,
+                        action_applied: target.action_applied,
+                        status: "failed".to_string(),
+                        sandboxed: false,
+                        masked: false,
+                        rewritten_query: target.rewritten_query,
+                        compiled_sql: None,
+                        dataset: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+            match catalog.authorize_and_prepare_query(user, db.id, &target.rewritten_query, dialect)
+            {
+                Ok(prepared) => Ok((db, prepared)),
+                Err(err) => Err(err),
+            }
+        };
+
+        let (db, prepared) = match prep_step {
+            Ok(v) => v,
+            Err(err) => {
+                failed_count += 1;
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                results.push(DrilledDashcardResult {
+                    dashcard_id: target.dashcard_id,
+                    card_id: target.card_id,
+                    card_name: target.card_name,
+                    display: target.display,
+                    action_applied: target.action_applied,
+                    status: if matches!(err, QueryError::Forbidden(_)) {
+                        "denied".to_string()
+                    } else {
+                        "failed".to_string()
+                    },
+                    sandboxed: false,
+                    masked: false,
+                    rewritten_query: target.rewritten_query,
+                    compiled_sql: None,
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+
+        let is_sb = !prepared.sandboxes.is_empty();
+        let is_masked = !prepared.masks.is_empty();
+        if is_sb {
+            any_sandboxed = true;
+        }
+        if is_masked {
+            any_masked = true;
+        }
+        let compiled_sql = prepared.compiled.sql.clone();
+
+        if drill_req.compile_only {
+            results.push(DrilledDashcardResult {
+                dashcard_id: target.dashcard_id,
+                card_id: target.card_id,
+                card_name: target.card_name,
+                display: target.display,
+                action_applied: target.action_applied,
+                status: "compiled".to_string(),
+                sandboxed: is_sb,
+                masked: is_masked,
+                rewritten_query: target.rewritten_query,
+                compiled_sql: Some(compiled_sql),
+                dataset: None,
+                error: None,
+            });
+            continue;
+        }
+
+        let cached = state
+            .cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&prepared.cache_key));
+        let card_t0 = Instant::now();
+        let (ds_res, cache_hit) = if let Some(hit) = cached {
+            (Ok(hit), true)
+        } else {
+            let exec_opts = QueryExecutionOptions {
+                statement_timeout_ms: state.default_statement_timeout_ms,
+                read_only: true,
+                user_id: user.map(|u| u.id),
+                database_id: Some(db.id),
+                ..Default::default()
+            };
+            match execute_prepared_on_db(&db, &prepared, &exec_opts, Some(&state.active_queries)) {
+                Ok(fresh) => {
+                    if let Ok(mut cache) = state.cache.lock() {
+                        cache.put(prepared.cache_key.clone(), fresh.clone());
+                    }
+                    (Ok(fresh), false)
+                }
+                Err(err) => (Err(err), false),
+            }
+        };
+        let card_us = u64::try_from(card_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        match ds_res {
+            Ok(dataset) => {
+                state.metrics.record_query_ok(cache_hit, card_us);
+                results.push(DrilledDashcardResult {
+                    dashcard_id: target.dashcard_id,
+                    card_id: target.card_id,
+                    card_name: target.card_name,
+                    display: target.display,
+                    action_applied: target.action_applied,
+                    status: "completed".to_string(),
+                    sandboxed: is_sb,
+                    masked: is_masked,
+                    rewritten_query: target.rewritten_query,
+                    compiled_sql: Some(compiled_sql),
+                    dataset: Some(dataset),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                state.metrics.record_query_error(card_us);
+                results.push(DrilledDashcardResult {
+                    dashcard_id: target.dashcard_id,
+                    card_id: target.card_id,
+                    card_name: target.card_name,
+                    display: target.display,
+                    action_applied: target.action_applied,
+                    status: "failed".to_string(),
+                    sandboxed: is_sb,
+                    masked: is_masked,
+                    rewritten_query: target.rewritten_query,
+                    compiled_sql: Some(compiled_sql),
+                    dataset: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    let card_count = results.len();
+    let dur_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(0);
+    state.record_audit(
+        user.map(|u| u.id),
+        "dashboard_drill",
+        None,
+        Some("dashboard"),
+        Some(&plan.dashboard.id.to_string()),
+        json!({
+            "action": plan.action,
+            "card_count": card_count,
+            "failed_count": failed_count,
+            "sandboxed": any_sandboxed,
+            "masked": any_masked,
+        }),
+        if failed_count == 0 { "ok" } else { "partial" },
+        dur_ms,
+    );
+
+    let resp = DashboardDrillResponse {
+        dashboard_id: plan.dashboard.id,
+        dashboard_name: plan.dashboard.name,
+        action: plan.action,
+        source_dashcard_id: plan.source_dashcard_id,
+        source_card_id: plan.source_card_id,
+        applied_parameters: plan.applied_parameters,
+        active_cross_filters: plan.active_cross_filters,
+        results,
+        card_count,
+        failed_count,
+        sandboxed: any_sandboxed,
+        masked: any_masked,
+    };
+    json_ok(&resp)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_rbac_sandbox_pii_preservation",
+  "description": "Strict preservation of collection RBAC, row-level sandboxes, field-level whitelist & PII column masking across all drill actions"
+}

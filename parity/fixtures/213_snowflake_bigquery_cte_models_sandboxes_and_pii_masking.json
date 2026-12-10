@@ -1,0 +1,4 @@
+{
+  "kind": "p12_sf_bq_ctes_sandboxes_pii_masking",
+  "description": "Snowflake & BigQuery CTE models, row-level sandboxes & all 4 SQL PII masking strategies (EmailMask/Last4/Sha256/RedactNull)"
+}

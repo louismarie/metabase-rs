@@ -1,0 +1,4 @@
+{
+  "kind": "p12_serialize_idempotent_apply_and_prune",
+  "description": "GitOps idempotent apply (0 diff on 2nd run) with topological slug->ID remapping & safe reverse-order --prune deletion"
+}

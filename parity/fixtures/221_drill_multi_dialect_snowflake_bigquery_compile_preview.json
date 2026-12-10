@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_sf_bq_compile_preview",
+  "description": "Snowflake & BigQuery drill-through compile preview preserving sandboxes, PII masking CTEs & warehouse-native SQL"
+}

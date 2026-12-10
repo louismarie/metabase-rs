@@ -114,6 +114,14 @@ impl PermissionLevel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TablePermissionRule {
+    pub group_id: i64,
+    pub database_id: i64,
+    pub table_name: String,
+    pub access: PermissionLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseRecord {
     pub id: i64,
     pub name: String,
@@ -793,6 +801,104 @@ impl Catalog {
             .map_err(|e| QueryError::Database(e.to_string()))?;
         let id = self.conn.last_insert_rowid();
         self.get_database(id)
+    }
+
+    /// Register (or update) any supported warehouse database (`postgres`, `sqlite`, `mysql`,
+    /// `clickhouse`, `snowflake`, `bigquery`) in the metadata catalog.
+    pub fn register_warehouse_database(
+        &self,
+        name: &str,
+        engine: &str,
+        path: &str,
+        details: &Value,
+    ) -> Result<DatabaseRecord, QueryError> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "database name cannot be empty".to_string(),
+            ));
+        }
+        let dialect = Dialect::from_name(engine)?;
+        let norm_engine = dialect.to_string();
+        let now = now_unix_secs();
+        let details_json =
+            serde_json::to_string(details).map_err(|e| QueryError::Serialization(e.to_string()))?;
+
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM databases WHERE name = ?1",
+                params![trimmed_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+        {
+            self.conn
+                .execute(
+                    "UPDATE databases SET engine = ?1, path = ?2, details_json = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![norm_engine, path, details_json, now, existing_id],
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            return self.get_database(existing_id);
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO databases (name, engine, details_json, path, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![trimmed_name, norm_engine, details_json, path, now, now],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        self.get_database(id)
+    }
+
+    /// Execute `f` inside a SQLite `SAVEPOINT` for guaranteed atomic rollback on error or dry-run.
+    pub fn with_savepoint<T, F>(
+        &self,
+        savepoint_name: &str,
+        rollback_always: bool,
+        f: F,
+    ) -> Result<T, QueryError>
+    where
+        F: FnOnce() -> Result<T, QueryError>,
+    {
+        if savepoint_name.is_empty()
+            || !savepoint_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(QueryError::InvalidMbql(format!(
+                "invalid savepoint name '{savepoint_name}'"
+            )));
+        }
+        self.conn
+            .execute_batch(&format!("SAVEPOINT {savepoint_name};"))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        match f() {
+            Ok(val) => {
+                if rollback_always {
+                    self.conn
+                        .execute_batch(&format!(
+                            "ROLLBACK TO SAVEPOINT {savepoint_name}; RELEASE SAVEPOINT {savepoint_name};"
+                        ))
+                        .map_err(|e| QueryError::Database(e.to_string()))?;
+                } else {
+                    self.conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {savepoint_name};"))
+                        .map_err(|e| QueryError::Database(e.to_string()))?;
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {savepoint_name}; RELEASE SAVEPOINT {savepoint_name};"
+                ));
+                Err(err)
+            }
+        }
     }
 
     pub fn get_database(&self, db_id: i64) -> Result<DatabaseRecord, QueryError> {
@@ -5356,6 +5462,166 @@ impl Catalog {
     // -------------------------------------------------------------------------
     // Idempotent GitOps Catalog Upsert Helpers
     // -------------------------------------------------------------------------
+
+    pub fn list_all_table_permissions(&self) -> Result<Vec<TablePermissionRule>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT group_id, database_id, table_name, access
+                 FROM table_permissions
+                 ORDER BY group_id ASC, database_id ASC, table_name ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let access_s: String = r.get(3)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    access_s,
+                ))
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (group_id, database_id, table_name, access_s) =
+                row.map_err(|e| QueryError::Database(e.to_string()))?;
+            let access = PermissionLevel::from_str_level(&access_s)?;
+            out.push(TablePermissionRule {
+                group_id,
+                database_id,
+                table_name,
+                access,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_table_permission(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        table_name: &str,
+    ) -> Result<bool, QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM table_permissions WHERE group_id = ?1 AND database_id = ?2 AND table_name = ?3",
+                params![group_id, database_id, table_name],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_collection_permission(
+        &self,
+        group_id: i64,
+        collection_id: i64,
+    ) -> Result<bool, QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM collection_permissions WHERE group_id = ?1 AND collection_id = ?2",
+                params![group_id, collection_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_table_sandbox(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        table_name: &str,
+    ) -> Result<bool, QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM table_sandboxes WHERE group_id = ?1 AND database_id = ?2 AND table_name = ?3",
+                params![group_id, database_id, table_name],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_dashboard(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM dashboards WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("dashboard {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_collection(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM collections WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("collection {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn upsert_segment_by_identity(
+        &self,
+        input: &CreateSegmentInput,
+        creator_id: Option<i64>,
+    ) -> Result<(SegmentRecord, bool), QueryError> {
+        let db_id = input.database_id.unwrap_or(1);
+        let name = input.name.trim();
+        match self.get_segment_by_name(db_id, name) {
+            Ok(existing) => {
+                let updated = self.update_segment(
+                    existing.id,
+                    &UpdateSegmentInput {
+                        name: Some(name.to_string()),
+                        description: Some(input.description.clone()),
+                        table_name: input.table_name.clone(),
+                        definition: Some(input.definition.clone()),
+                        archived: Some(false),
+                    },
+                )?;
+                return Ok((updated, false));
+            }
+            Err(QueryError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        let created = self.create_segment(input, creator_id)?;
+        Ok((created, true))
+    }
+
+    pub fn upsert_metric_by_identity(
+        &self,
+        input: &CreateMetricInput,
+        creator_id: Option<i64>,
+    ) -> Result<(MetricRecord, bool), QueryError> {
+        let db_id = input.database_id.unwrap_or(1);
+        let name = input.name.trim();
+        match self.get_metric_by_name(db_id, name) {
+            Ok(existing) => {
+                let updated = self.update_metric(
+                    existing.id,
+                    &UpdateMetricInput {
+                        name: Some(name.to_string()),
+                        description: Some(input.description.clone()),
+                        table_name: input.table_name.clone(),
+                        definition: Some(input.definition.clone()),
+                        archived: Some(false),
+                    },
+                )?;
+                return Ok((updated, false));
+            }
+            Err(QueryError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+        let created = self.create_metric(input, creator_id)?;
+        Ok((created, true))
+    }
 
     pub fn ensure_group(&self, name: &str) -> Result<(PermissionGroup, bool), QueryError> {
         let trimmed = name.trim();

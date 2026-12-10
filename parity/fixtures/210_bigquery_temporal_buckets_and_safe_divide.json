@@ -1,0 +1,4 @@
+{
+  "kind": "p12_bigquery_temporal_and_safe_divide",
+  "description": "BigQuery 6th SQL dialect DATE_TRUNC/TIMESTAMP_TRUNC (all 8 units), SAFE_DIVIDE, DATE_ADD/DATE_DIFF & MAX_INT64 OFFSET"
+}

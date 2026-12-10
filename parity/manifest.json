@@ -1238,6 +1238,138 @@
       "category": "E2E Pass 11",
       "description": "End-to-end Pass 11 offline pipeline: Grouped Auto Z/IQR Alert (cooldown+PII) -> Full Lineage Impact -> 4-Dialect ClickHouse SQL",
       "fixture": "fixtures/206_e2e_pass11_alerts_lineage_clickhouse_pipeline.json"
+    },
+    {
+      "id": "207_snowflake_temporal_buckets_dateadd_datediff",
+      "category": "Snowflake SQL Dialect",
+      "description": "Snowflake 5th SQL dialect DATE_TRUNC (all 8 units), DATEADD, DATEDIFF & :pN time-interval binds",
+      "fixture": "fixtures/207_snowflake_temporal_buckets_dateadd_datediff.json"
+    },
+    {
+      "id": "208_snowflake_percentile_iff_qualify_and_pivot",
+      "category": "Snowflake SQL Dialect",
+      "description": "Snowflake PERCENTILE_CONT, IFF conditional/aggregation lowering, ROW_NUMBER + native QUALIFY & GROUPING SETS pivot",
+      "fixture": "fixtures/208_snowflake_percentile_iff_qualify_and_pivot.json"
+    },
+    {
+      "id": "209_snowflake_double_quote_escaping_and_sqli_defense",
+      "category": "Security / Snowflake Dialect",
+      "description": "Snowflake double-quote identifier doubling, :pN SQLi defense, NUL-byte rejection & ::cast-safe DDL literal inlining",
+      "fixture": "fixtures/209_snowflake_double_quote_escaping_and_sqli_defense.json"
+    },
+    {
+      "id": "210_bigquery_temporal_buckets_and_safe_divide",
+      "category": "BigQuery SQL Dialect",
+      "description": "BigQuery 6th SQL dialect DATE_TRUNC/TIMESTAMP_TRUNC (all 8 units), SAFE_DIVIDE, DATE_ADD/DATE_DIFF & MAX_INT64 OFFSET",
+      "fixture": "fixtures/210_bigquery_temporal_buckets_and_safe_divide.json"
+    },
+    {
+      "id": "211_bigquery_approx_quantiles_qualify_and_regex",
+      "category": "BigQuery SQL Dialect",
+      "description": "BigQuery APPROX_QUANTILES(100/1000)[OFFSET(k)], native QUALIFY, REGEXP_CONTAINS/EXTRACT, @pN binds & GROUPING SETS pivot",
+      "fixture": "fixtures/211_bigquery_approx_quantiles_qualify_and_regex.json"
+    },
+    {
+      "id": "212_bigquery_backtick_backslash_escaping_and_sqli_defense",
+      "category": "Security / BigQuery Dialect",
+      "description": "BigQuery backtick+backslash identifier escaping, @pN SQLi defense, NUL rejection & DDL literal inlining",
+      "fixture": "fixtures/212_bigquery_backtick_backslash_escaping_and_sqli_defense.json"
+    },
+    {
+      "id": "213_snowflake_bigquery_cte_models_sandboxes_and_pii_masking",
+      "category": "Security / 6-Warehouse Dialects",
+      "description": "Snowflake & BigQuery CTE models, row-level sandboxes & all 4 SQL PII masking strategies (EmailMask/Last4/Sha256/RedactNull)",
+      "fixture": "fixtures/213_snowflake_bigquery_cte_models_sandboxes_and_pii_masking.json"
+    },
+    {
+      "id": "214_six_dialect_bundle_parity_with_semantic_metrics_and_segments",
+      "category": "6-Warehouse Dialects",
+      "description": "6-dialect bundle parity (bigquery/clickhouse/mysql/postgres/snowflake/sqlite) over governed Metric+Segment & portable/native QUALIFY",
+      "fixture": "fixtures/214_six_dialect_bundle_parity_with_semantic_metrics_and_segments.json"
+    },
+    {
+      "id": "215_drill_filter_equals_and_exclude_scalar_array_null",
+      "category": "Dashboard Drill-Through",
+      "description": "Interactive dashboard drill-through filter-equals & filter-exclude across scalar, multi-value array (IN/NOT IN) & NULL predicates",
+      "fixture": "fixtures/215_drill_filter_equals_and_exclude_scalar_array_null.json"
+    },
+    {
+      "id": "216_drill_zoom_time_granularity_year_quarter_month_day",
+      "category": "Dashboard Drill-Through",
+      "description": "Chained zoom-time-granularity Year -> Quarter -> Month -> Day with bucket shorthand normalization & backward-zoom rejection",
+      "fixture": "fixtures/216_drill_zoom_time_granularity_year_quarter_month_day.json"
+    },
+    {
+      "id": "217_drill_view_underlying_records_with_dimensions_and_time_bucket",
+      "category": "Dashboard Drill-Through",
+      "description": "Interactive view-underlying-records stripping aggregation/breakout/having with clicked dimensions, time bucket & row cap",
+      "fixture": "fixtures/217_drill_view_underlying_records_with_dimensions_and_time_bucket.json"
+    },
+    {
+      "id": "218_drill_cross_filter_dashboard_mapped_unmapped_and_exclude_source",
+      "category": "Dashboard Cross-Filter",
+      "description": "Dashboard cross-filter propagation across mapped Native SQL, auto-compatible MBQL, exclude_source & unmapped preserved cards",
+      "fixture": "fixtures/218_drill_cross_filter_dashboard_mapped_unmapped_and_exclude_source.json"
+    },
+    {
+      "id": "219_drill_preserves_rbac_row_sandbox_field_whitelist_and_pii_masking",
+      "category": "Security / Drill-Through",
+      "description": "Strict preservation of collection RBAC, row-level sandboxes, field-level whitelist & PII column masking across all drill actions",
+      "fixture": "fixtures/219_drill_preserves_rbac_row_sandbox_field_whitelist_and_pii_masking.json"
+    },
+    {
+      "id": "220_drill_cross_dashboard_idor_and_sqli_defense",
+      "category": "Security / Drill-Through",
+      "description": "Cross-dashboard dashcard IDOR rejection (NotFound), native SQL AST drill rejection & parameter-only SQLi defense",
+      "fixture": "fixtures/220_drill_cross_dashboard_idor_and_sqli_defense.json"
+    },
+    {
+      "id": "221_drill_multi_dialect_snowflake_bigquery_compile_preview",
+      "category": "Dashboard Drill-Through",
+      "description": "Snowflake & BigQuery drill-through compile preview preserving sandboxes, PII masking CTEs & warehouse-native SQL",
+      "fixture": "fixtures/221_drill_multi_dialect_snowflake_bigquery_compile_preview.json"
+    },
+    {
+      "id": "222_serialize_export_canonical_slugs_zero_numeric_ids_and_secret_redaction",
+      "category": "GitOps Serialization",
+      "description": "Canonical YAML export of all 13 entity kinds using stable entity slugs (zero numeric DB IDs) with strict secret redaction",
+      "fixture": "fixtures/222_serialize_export_canonical_slugs_zero_numeric_ids_and_secret_redaction.json"
+    },
+    {
+      "id": "223_serialize_cross_environment_staging_to_prod_semantic_diff",
+      "category": "GitOps Serialization",
+      "description": "Cross-environment Staging->Prod semantic Added/Modified/Removed diff with field-level deltas & zero drift across divergent DB IDs",
+      "fixture": "fixtures/223_serialize_cross_environment_staging_to_prod_semantic_diff.json"
+    },
+    {
+      "id": "224_serialize_dry_run_savepoint_zero_mutations",
+      "category": "GitOps Serialization",
+      "description": "GitOps serialize import --dry-run executes inside SQLite SAVEPOINT and rolls back unconditionally with zero catalog mutations",
+      "fixture": "fixtures/224_serialize_dry_run_savepoint_zero_mutations.json"
+    },
+    {
+      "id": "225_serialize_validation_error_atomic_rollback",
+      "category": "GitOps Serialization",
+      "description": "GitOps validation catches broken slugs, cyclic models & invalid alert bounds and rolls back atomically with zero partial state",
+      "fixture": "fixtures/225_serialize_validation_error_atomic_rollback.json"
+    },
+    {
+      "id": "226_serialize_idempotent_apply_and_prune_lifecycle",
+      "category": "GitOps Serialization",
+      "description": "GitOps idempotent apply (0 diff on 2nd run) with topological slug->ID remapping & safe reverse-order --prune deletion",
+      "fixture": "fixtures/226_serialize_idempotent_apply_and_prune_lifecycle.json"
+    },
+    {
+      "id": "227_serialize_path_confinement_traversal_and_symlink_defense",
+      "category": "Security / GitOps Serialization",
+      "description": "GitOps serialization path confinement blocks ../ traversal and absolute paths in manifest.yaml with Forbidden",
+      "fixture": "fixtures/227_serialize_path_confinement_traversal_and_symlink_defense.json"
+    },
+    {
+      "id": "228_e2e_pass12_six_dialects_drill_gitops_pipeline",
+      "category": "E2E Pass 12",
+      "description": "End-to-end Pass 12 offline pipeline: GitOps export->dry-run->apply -> sandboxed/masked cross-filter & zoom -> 6-warehouse compilation",
+      "fixture": "fixtures/228_e2e_pass12_six_dialects_drill_gitops_pipeline.json"
     }
   ]
 }

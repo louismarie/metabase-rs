@@ -7,6 +7,7 @@ pub mod charts;
 pub mod csv_upload;
 pub mod dashboard_exec;
 pub mod dialect;
+pub mod drill;
 pub mod embed;
 pub mod engine;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod regex_lite;
 pub mod revisions;
 pub mod sandbox;
 pub mod security;
+pub mod serialize;
 pub mod snippets;
 pub mod types;
 pub mod xlsx;
@@ -52,8 +54,8 @@ pub use catalog::{
     apply_parameters_to_dataset_query, AddDashcardInput, AuditLogEntry, CardRecord, Catalog,
     CollectionRecord, CreateCardInput, CreateDashboardInput, DashboardRecord, DashcardRecord,
     DatabaseMetadata, DatabaseRecord, FieldMetadata, ParameterMapping, PermissionGroup,
-    PermissionLevel, PreparedQuery, SessionRecord, TableMetadata, UserRecord, ADMIN_GROUP_ID,
-    ALL_USERS_GROUP_ID, DEFAULT_SESSION_TTL_SECS, NATIVE_PERMISSION_TARGET,
+    PermissionLevel, PreparedQuery, SessionRecord, TableMetadata, TablePermissionRule, UserRecord,
+    ADMIN_GROUP_ID, ALL_USERS_GROUP_ID, DEFAULT_SESSION_TTL_SECS, NATIVE_PERMISSION_TARGET,
 };
 pub use charts::{
     escape_xml, infer_chart_type, render_dataset_svg, ChartOptions, ChartTheme, ChartType,
@@ -73,6 +75,12 @@ pub use dashboard_exec::{
     EmbeddedCardExecutionResponse,
 };
 pub use dialect::{Dialect, TemporalUnit};
+pub use drill::{
+    compile_dashboard_drill_for_dialect, compile_drill_action, execute_dashboard_drill_with_driver,
+    next_zoom_granularity, normalize_bucket_start, plan_dashboard_drill, DashboardDrillAction,
+    DashboardDrillPlan, DashboardDrillRequest, DashboardDrillResponse, DrilledDashcardResult,
+    PlannedDashcardDrill, TimeBucketClick, DEFAULT_UNDERLYING_LIMIT, MAX_UNDERLYING_LIMIT,
+};
 pub use embed::{
     base64_encode, base64url_decode, base64url_encode, embed_params_to_supplied_list,
     now_unix_secs, parse_embed_query_value, resolve_embed_params, sign_embed_token,
@@ -181,6 +189,15 @@ pub use security::{
     generate_session_token, hash_password, hash_session_token, sanitize_audit_detail,
     sanitize_spreadsheet_cell, validate_json_nesting_depth, verify_password,
     verify_session_token_hash, NativeSqlAnalysis, MAX_JSON_NESTING_DEPTH,
+};
+pub use serialize::{
+    diff_serialization_trees, format_diff_summary, load_serialization_tree_from_dir,
+    serialize_apply_from_dir, serialize_diff_catalog_vs_dir, serialize_diff_dirs,
+    serialize_export_to_dir, snapshot_catalog_to_tree, stable_slug, validate_serialization_tree,
+    write_serialization_tree_to_dir, DiffChangeKind, EntityDiff, EntityKind, FieldDiff,
+    SerializationDiffReport, SerializationEntityKey, SerializationTree,
+    SerializationValidationError, SerializeApplyOptions, SerializeApplyReport,
+    SerializeExportReport, SerializedEntity, GITOPS_SCHEMA_VERSION,
 };
 pub use snippets::{
     expand_sql_snippets_map, expand_sql_snippets_with, extract_snippet_references,

@@ -1,0 +1,4 @@
+{
+  "kind": "p12_drill_filter_equals_and_exclude",
+  "description": "Interactive dashboard drill-through filter-equals & filter-exclude across scalar, multi-value array (IN/NOT IN) & NULL predicates"
+}

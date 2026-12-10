@@ -5814,7 +5814,7 @@ fn pass11_clickhouse_dialect_full_compiler_ctes_sandboxes_and_escaping() {
     });
 
     let bundle = compile_mbql_all_dialects(&mbql).expect("bundle");
-    assert_eq!(bundle.dialects.len(), 4);
+    assert_eq!(bundle.dialects.len(), Dialect::all().len());
     let ch = bundle.get(Dialect::ClickHouse).expect("clickhouse");
     assert!(ch.sql.contains("`events``prod`"));
     assert!(ch.sql.contains("toStartOfMonth(`ts`)"));
@@ -5940,4 +5940,695 @@ proptest! {
         prop_assert!(fields.contains(&"email".to_string()));
         prop_assert!(fields.contains(&"note".to_string()));
     }
+
+    #[test]
+    fn prop_snowflake_and_bigquery_quote_ident_safe_and_deterministic(
+        ident in "[a-zA-Z0-9_`\"';\\\\\\-\\s]{1,32}"
+    ) {
+        let sf1 = Dialect::Snowflake.quote_ident(&ident);
+        let sf2 = Dialect::Snowflake.quote_ident(&ident);
+        prop_assert_eq!(&sf1, &sf2);
+        prop_assert!(sf1.starts_with('"') && sf1.ends_with('"'));
+        let sf_inner = &sf1[1..sf1.len() - 1];
+        prop_assert!(!sf_inner.replace("\"\"", "").contains('"'));
+
+        let bq1 = Dialect::BigQuery.quote_ident(&ident);
+        let bq2 = Dialect::BigQuery.quote_ident(&ident);
+        prop_assert_eq!(&bq1, &bq2);
+        prop_assert!(bq1.starts_with('`') && bq1.ends_with('`'));
+        let bq_inner = &bq1[1..bq1.len() - 1];
+        // Strip escaped pairs `\\` and `\``; zero unescaped backticks may remain.
+        let mut chars = bq_inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let next = chars.next();
+                prop_assert!(matches!(next, Some('\\') | Some('`')));
+            } else {
+                prop_assert_ne!(c, '`');
+            }
+        }
+    }
+
+    #[test]
+    fn prop_drill_compile_malformed_inputs_never_panic(
+        field in "[a-zA-Z0-9_\\s;'\"]{0,24}",
+        bucket in "[0-9\\-TQ:Zz a-zA-Z]{0,24}",
+        val in "[a-zA-Z0-9'\"\\\\;\\-\\s]{0,32}",
+    ) {
+        let base = json!({
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "breakout": [["field", "order_date", {"temporal-unit": "month"}]],
+                "aggregation": [["sum", ["field", "revenue"]]]
+            }
+        });
+        let a1 = metabase_rs_core::DashboardDrillAction::FilterEquals {
+            field: field.clone(),
+            value: json!(val.clone()),
+        };
+        let _ = metabase_rs_core::compile_drill_action(&base, &a1);
+
+        let a2 = metabase_rs_core::DashboardDrillAction::FilterExclude {
+            field: field.clone(),
+            value: json!(val),
+        };
+        let _ = metabase_rs_core::compile_drill_action(&base, &a2);
+
+        let a3 = metabase_rs_core::DashboardDrillAction::ZoomTimeGranularity {
+            field,
+            bucket_start: bucket,
+            from_unit: TemporalUnit::Year,
+            to_unit: None,
+        };
+        let _ = metabase_rs_core::compile_drill_action(&base, &a3);
+    }
+
+    #[test]
+    fn prop_stable_slug_deterministic_and_alphanumeric(
+        raw in "[^\\x00]{0,40}"
+    ) {
+        let s1 = metabase_rs_core::stable_slug(&raw);
+        let s2 = metabase_rs_core::stable_slug(&raw);
+        prop_assert_eq!(&s1, &s2);
+        prop_assert!(!s1.is_empty());
+        prop_assert!(s1.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+    }
+}
+
+#[test]
+fn pass12_snowflake_and_bigquery_six_dialect_compilation() {
+    use metabase_rs_core::compile_mbql_all_dialects;
+    let mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "sales\"raw`tbl",
+            "expressions": {
+                "tier_flag": ["case", [[["=", ["field", "tier"], "enterprise"], "VIP"]], {"default": "STD"}],
+                "unit_margin": ["/", ["-", ["field", "revenue"], ["field", "cost"]], ["field", "revenue"]]
+            },
+            "filter": [
+                "and",
+                ["=", ["field", "region"], "EU"],
+                ["contains", ["field", "note"], "vip", {"case-sensitive": false}],
+                ["regex", ["field", "email"], "^[a-z]+@"]
+            ],
+            "breakout": [
+                ["field", "order_date", {"temporal-unit": "month"}],
+                ["field", "region"]
+            ],
+            "aggregation": [
+                ["sum", ["field", "revenue"]],
+                ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                ["share", ["=", ["field", "status"], "paid"]],
+                ["percentile", ["field", "revenue"], 0.95],
+                ["cum-sum", ["field", "revenue"]]
+            ],
+            "qualify": [">=", ["aggregation", 4], 500.0],
+            "order-by": [["asc", ["field", "region"]]],
+            "offset": 5
+        }
+    });
+
+    let bundle = compile_mbql_all_dialects(&mbql).expect("6-dialect bundle");
+    let keys: Vec<String> = bundle.dialects.keys().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![
+            "bigquery",
+            "clickhouse",
+            "mysql",
+            "postgres",
+            "snowflake",
+            "sqlite"
+        ]
+    );
+
+    let sf = bundle.get(Dialect::Snowflake).expect("snowflake");
+    assert!(sf.sql.contains("\"sales\"\"raw`tbl\""));
+    assert!(sf.sql.contains("DATE_TRUNC('month', \"order_date\")"));
+    assert!(sf
+        .sql
+        .contains("PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY \"revenue\")"));
+    assert!(sf.sql.contains("IFF(\"status\" = :p"));
+    assert!(sf.sql.contains("ILIKE :p"));
+    assert!(sf.sql.contains("REGEXP_LIKE(\"email\""));
+    assert!(sf.sql.contains("QUALIFY SUM(SUM(\"revenue\")) OVER ("));
+    assert!(sf.sql.contains("OFFSET 5"));
+    assert!(!sf.sql.contains("SELECT * FROM (SELECT"));
+
+    let bq = bundle.get(Dialect::BigQuery).expect("bigquery");
+    assert!(bq.sql.contains("`sales\"raw\\`tbl`"));
+    assert!(bq.sql.contains("DATE_TRUNC(`order_date`, MONTH)"));
+    assert!(bq
+        .sql
+        .contains("APPROX_QUANTILES(`revenue`, 100)[OFFSET(95)]"));
+    assert!(bq.sql.contains("SAFE_DIVIDE("));
+    assert!(bq.sql.contains("REGEXP_CONTAINS(`email`, @p"));
+    assert!(bq.sql.contains("QUALIFY SUM(SUM(`revenue`)) OVER ("));
+    assert!(bq.sql.contains("LIMIT 9223372036854775807 OFFSET 5"));
+
+    // Postgres wraps QUALIFY into derived subquery so it executes cleanly on live PG16
+    let pg = bundle.get(Dialect::Postgres).expect("postgres");
+    assert!(pg.sql.starts_with("SELECT * FROM (SELECT "));
+    assert!(pg
+        .sql
+        .contains("AS \"__mb_qualify\" WHERE \"__mb_qualify\".\"cum_sum\" >="));
+
+    // DDL literal inlining for Snowflake (:pN) and BigQuery (@pN)
+    let sf_ddl = metabase_rs_core::inline_sql_literals_for_ddl(sf).expect("sf ddl");
+    assert!(!sf_ddl.contains(":p1"));
+    assert!(sf_ddl.contains("'EU'"));
+    let bq_ddl = metabase_rs_core::inline_sql_literals_for_ddl(bq).expect("bq ddl");
+    assert!(!bq_ddl.contains("@p1"));
+    assert!(bq_ddl.contains("'EU'"));
+}
+
+#[test]
+fn pass12_dashboard_drill_through_and_cross_filter_with_sandbox_and_pii() {
+    use metabase_rs_core::{ColumnMaskingPolicy, MaskingStrategy};
+    let engine = SqliteEngine::in_memory().expect("engine");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                region TEXT NOT NULL,
+                status TEXT NOT NULL,
+                email TEXT NOT NULL,
+                cost REAL NOT NULL,
+                revenue REAL NOT NULL,
+                order_date TEXT NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'acme',   'EU', 'paid',     'alice@acme.io', 30.0, 100.0, '2025-01-15'),
+                (2, 'acme',   'EU', 'paid',     'bob@acme.io',   40.0, 150.0, '2025-02-10'),
+                (3, 'acme',   'US', 'refunded', 'carol@acme.io', 20.0,  80.0, '2025-04-20'),
+                (4, 'globex', 'EU', 'paid',     'evil@globex.de',90.0, 900.0, '2025-01-20');",
+        )
+        .expect("seed");
+
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("DrillDB", ":memory:")
+        .expect("db");
+    catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let grp = catalog.create_group("Acme Drillers").expect("grp");
+    let alice = catalog
+        .create_user("alice@acme.io", "Alice", "D", "pw-1234", false)
+        .expect("user");
+    catalog.add_user_to_group(alice.id, grp.id).expect("add");
+    catalog
+        .set_user_attribute(alice.id, "tenant_id", "acme")
+        .expect("attr");
+    let alice = catalog.get_user(alice.id).expect("reload");
+    catalog
+        .set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "id".into(),
+                "tenant_id".into(),
+                "region".into(),
+                "status".into(),
+                "email".into(),
+                "revenue".into(),
+                "order_date".into(),
+            ]),
+        })
+        .expect("sb");
+    catalog
+        .set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        })
+        .expect("mask");
+
+    let card_trend = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Yearly Revenue Trend".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "breakout": [["field", "order_date", {"temporal-unit": "year"}]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "order_date", {"temporal-unit": "year"}]]]
+                    }
+                }),
+                display: "line".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card_trend");
+    let card_region = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Revenue by Region".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "breakout": [["field", "region"]],
+                        "aggregation": [["sum", ["field", "revenue"]]],
+                        "order-by": [["asc", ["field", "region"]]]
+                    }
+                }),
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card_region");
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Interactive Exec Board".into(),
+                description: None,
+                collection_id: None,
+                parameters: vec![json!({"id": "p_region", "slug": "region", "type": "category"})],
+            },
+            None,
+        )
+        .expect("dash");
+    let dc_trend = catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: card_trend.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![ParameterMapping {
+                    parameter_id: "p_region".into(),
+                    card_id: Some(card_trend.id),
+                    target: json!(["dimension", ["field", "region"]]),
+                }],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc1");
+    let dc_region = catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: card_region.id,
+                row: 0,
+                col: 6,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc2");
+
+    // 1. Zoom Year -> Quarter -> Month -> Day under Acme sandbox (Globex 900 excluded!)
+    let zoom_q = metabase_rs_core::execute_dashboard_drill_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        dash.id,
+        &metabase_rs_core::DashboardDrillRequest {
+            dashcard_id: Some(dc_trend.id),
+            card_id: None,
+            drill: metabase_rs_core::DashboardDrillAction::ZoomTimeGranularity {
+                field: "order_date".into(),
+                bucket_start: "2025".into(),
+                from_unit: TemporalUnit::Year,
+                to_unit: None,
+            },
+            parameters: vec![],
+            params: None,
+            cross_filters: vec![],
+            compile_only: false,
+        },
+    )
+    .expect("zoom_q");
+    assert!(zoom_q.sandboxed && zoom_q.masked);
+    let q_ds = zoom_q.results[0].dataset.as_ref().expect("ds");
+    assert_eq!(
+        q_ds.data.rows,
+        vec![
+            vec![json!("2025-Q1"), json!(250.0)],
+            vec![json!("2025-Q2"), json!(80.0)]
+        ]
+    );
+
+    // 2. ViewUnderlyingRecords preserves row sandbox + field whitelist (no 'cost') + PII email_mask!
+    let mut dims = BTreeMap::new();
+    dims.insert("region".into(), json!("EU"));
+    let underlying = metabase_rs_core::execute_dashboard_drill_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        dash.id,
+        &metabase_rs_core::DashboardDrillRequest {
+            dashcard_id: Some(dc_region.id),
+            card_id: None,
+            drill: metabase_rs_core::DashboardDrillAction::ViewUnderlyingRecords {
+                dimensions: dims,
+                filters: vec![],
+                time_bucket: None,
+                limit: Some(50),
+            },
+            parameters: vec![],
+            params: None,
+            cross_filters: vec![],
+            compile_only: false,
+        },
+    )
+    .expect("underlying");
+    let u_ds = underlying.results[0].dataset.as_ref().expect("ds");
+    assert_eq!(u_ds.row_count, 2);
+    let col_names: Vec<&str> = u_ds.data.cols.iter().map(|c| c.name.as_str()).collect();
+    assert!(!col_names.contains(&"cost"));
+    let dumped = serde_json::to_string(&u_ds.data.rows).expect("json");
+    assert!(!dumped.contains("alice@acme.io"));
+    assert!(!dumped.contains("globex"));
+    assert!(dumped.contains("a***@acme.io"));
+
+    // 3. Attempting filter-equals on hidden 'cost' column is DENIED by field-level sandbox
+    let denied = metabase_rs_core::execute_dashboard_drill_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        dash.id,
+        &metabase_rs_core::DashboardDrillRequest {
+            dashcard_id: Some(dc_region.id),
+            card_id: None,
+            drill: metabase_rs_core::DashboardDrillAction::FilterEquals {
+                field: "cost".into(),
+                value: json!(30.0),
+            },
+            parameters: vec![],
+            params: None,
+            cross_filters: vec![],
+            compile_only: false,
+        },
+    )
+    .expect("resp");
+    assert_eq!(denied.results[0].status, "denied");
+    assert!(denied.results[0].dataset.is_none());
+
+    // 4. Cross-filter dashboard clicking region='EU' with exclude_source=true
+    let cf = metabase_rs_core::execute_dashboard_drill_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        dash.id,
+        &metabase_rs_core::DashboardDrillRequest {
+            dashcard_id: Some(dc_region.id),
+            card_id: None,
+            drill: metabase_rs_core::DashboardDrillAction::CrossFilterDashboard {
+                field: "region".into(),
+                value: json!("EU"),
+                parameter_id: Some("p_region".into()),
+                slug: Some("region".into()),
+                exclude_source: true,
+                target_dashcard_ids: vec![],
+            },
+            parameters: vec![],
+            params: None,
+            cross_filters: vec![],
+            compile_only: false,
+        },
+    )
+    .expect("cf");
+    assert_eq!(cf.card_count, 2);
+    assert_eq!(cf.failed_count, 0);
+    // Trend card filtered to EU (250.0); Region source card preserved (EU=250, US=80)
+    assert_eq!(cf.results[0].action_applied, "cross-filter-mapped");
+    assert_eq!(
+        cf.results[0].dataset.as_ref().expect("d0").data.rows,
+        vec![vec![json!("2025-01-01"), json!(250.0)]]
+    );
+    assert_eq!(cf.results[1].action_applied, "source-preserved");
+    assert_eq!(cf.results[1].dataset.as_ref().expect("d1").row_count, 2);
+}
+
+#[test]
+fn pass12_gitops_serialize_export_diff_dryrun_and_rollback() {
+    use metabase_rs_core::{
+        ColumnMaskingPolicy, CreateMetricInput, CreateSegmentInput, MaskingStrategy,
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("mb_p12_ser_{nanos}"));
+    let staging_dir = root.join("staging");
+    let prod_dir = root.join("prod");
+    let bad_dir = root.join("invalid");
+
+    // Build Staging catalog with full entity graph
+    let staging = Catalog::in_memory().expect("staging");
+    let db = staging
+        .register_sqlite_database("Warehouse", ":memory:")
+        .expect("db");
+    let grp = staging.create_group("BI Readers").expect("grp");
+    let col = staging
+        .create_collection("Finance", Some("KPIs"), Some("#112233"), None)
+        .expect("col");
+    let seg = staging
+        .create_segment(
+            &CreateSegmentInput {
+                name: "Paid Orders".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+            },
+            None,
+        )
+        .expect("seg");
+    let met = staging
+        .create_metric(
+            &CreateMetricInput {
+                name: "Net Revenue".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({"aggregation": ["sum", ["field", "revenue"]], "filter": ["segment", seg.id]}),
+            },
+            None,
+        )
+        .expect("met");
+    let model = staging
+        .create_card(
+            &CreateCardInput {
+                name: "Clean Orders Model".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: Some(col.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {"source-table": "orders", "filter": ["segment", seg.id]}
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            None,
+        )
+        .expect("model");
+    let card = staging
+        .create_card(
+            &CreateCardInput {
+                name: "Revenue Card".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: Some(col.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{}", model.id),
+                        "aggregation": [["metric", met.id]]
+                    }
+                }),
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+    let dash = staging
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Finance Exec".into(),
+                description: None,
+                collection_id: Some(col.id),
+                parameters: vec![],
+            },
+            None,
+        )
+        .expect("dash");
+    staging
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: card.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc");
+    staging
+        .create_alert(
+            &CreateAlertInput {
+                name: "Revenue Floor".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(1000.0),
+                goal_comparison: GoalComparison::Below,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "https://hooks.example.org/fin?token=SUPER_SECRET_TOKEN".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("alert");
+    staging
+        .set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("tp");
+    staging
+        .set_collection_permission(grp.id, col.id, PermissionLevel::Read)
+        .expect("cp");
+    staging
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: None,
+        })
+        .expect("sb");
+    staging
+        .set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        })
+        .expect("mask");
+
+    let exp = metabase_rs_core::serialize_export_to_dir(&staging, &staging_dir).expect("export");
+    assert!(exp.total_entities >= 12);
+    // Secret must NEVER appear on disk
+    let alert_yaml =
+        std::fs::read_to_string(staging_dir.join("alerts/revenue_floor.yaml")).expect("alert yaml");
+    assert!(!alert_yaml.contains("SUPER_SECRET_TOKEN"));
+    // Stable slugs, zero numeric card__/segment/metric IDs
+    let card_yaml =
+        std::fs::read_to_string(staging_dir.join("cards/revenue_card.yaml")).expect("card yaml");
+    assert!(card_yaml.contains("card_slug__clean_orders_model"));
+    assert!(card_yaml.contains("metric_slug__net_revenue"));
+    assert!(!card_yaml.contains("card__1"));
+
+    // Dry-run against fresh Prod catalog: succeeds AND leaves Prod untouched!
+    let prod = Catalog::in_memory().expect("prod");
+    let dry = metabase_rs_core::serialize_apply_from_dir(
+        &prod,
+        &staging_dir,
+        metabase_rs_core::SerializeApplyOptions {
+            dry_run: true,
+            prune: false,
+        },
+    )
+    .expect("dry run");
+    assert!(dry.dry_run && dry.rolled_back && !dry.applied);
+    assert!(prod.list_cards(None).expect("cards").is_empty());
+    assert!(prod.list_dashboards().expect("dashes").is_empty());
+
+    // Real apply -> Prod now matches Staging; 2nd apply is 100% idempotent (0 changes!)
+    let applied1 = metabase_rs_core::serialize_apply_from_dir(
+        &prod,
+        &staging_dir,
+        metabase_rs_core::SerializeApplyOptions::default(),
+    )
+    .expect("apply 1");
+    assert!(applied1.applied && !applied1.rolled_back);
+    assert_eq!(prod.list_cards(None).expect("cards").len(), 2);
+    assert_eq!(
+        prod.list_segments(None, None, false).expect("segs").len(),
+        1
+    );
+    assert_eq!(prod.list_metrics(None, None, false).expect("mets").len(), 1);
+
+    let applied2 = metabase_rs_core::serialize_apply_from_dir(
+        &prod,
+        &staging_dir,
+        metabase_rs_core::SerializeApplyOptions::default(),
+    )
+    .expect("apply 2");
+    assert!(applied2.diff.is_clean);
+    assert_eq!(applied2.created, 0);
+    assert_eq!(applied2.updated, 0);
+
+    // Export Prod -> Staging vs Prod diff is 100% clean
+    metabase_rs_core::serialize_export_to_dir(&prod, &prod_dir).expect("exp prod");
+    let diff_clean =
+        metabase_rs_core::serialize_diff_dirs(&staging_dir, &prod_dir).expect("diff clean");
+    assert!(diff_clean.is_clean);
+
+    // Validation error rolls back atomically (corrupted card_slug in dashboard -> 0 partial changes!)
+    std::fs::create_dir_all(bad_dir.join("cards")).expect("mkdir");
+    std::fs::create_dir_all(bad_dir.join("dashboards")).expect("mkdir");
+    std::fs::write(
+        bad_dir.join("cards/extra_card.yaml"),
+        "kind: card\nslug: extra_card\nname: Should Rollback\ndatabase_name: Warehouse\ndisplay: table\nis_model: false\ndataset_query:\n  type: query\n  query:\n    source-table: orders\n",
+    )
+    .expect("w1");
+    std::fs::write(
+        bad_dir.join("dashboards/broken_dash.yaml"),
+        "kind: dashboard\nslug: broken_dash\nname: Broken Dash\ndashcards:\n  - card_slug: nonexistent_card_xyz\n",
+    )
+    .expect("w2");
+    let err = metabase_rs_core::serialize_apply_from_dir(
+        &prod,
+        &bad_dir,
+        metabase_rs_core::SerializeApplyOptions::default(),
+    );
+    assert!(err.is_err());
+    assert_eq!(prod.list_cards(None).expect("cards intact").len(), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

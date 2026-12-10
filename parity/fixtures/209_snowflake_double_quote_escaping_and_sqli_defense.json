@@ -1,0 +1,4 @@
+{
+  "kind": "p12_snowflake_escaping_sqli_and_ddl",
+  "description": "Snowflake double-quote identifier doubling, :pN SQLi defense, NUL-byte rejection & ::cast-safe DDL literal inlining"
+}

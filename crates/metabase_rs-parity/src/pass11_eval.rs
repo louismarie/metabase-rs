@@ -1484,11 +1484,13 @@ fn eval_four_dialect_bundle_semantic() -> Result<(bool, String), Box<dyn std::er
     let expanded = expand_semantic_mbql(&q, &segs, &mets)?;
     let bundle = compile_mbql_all_dialects(&expanded.query)?;
     let keys: Vec<String> = bundle.dialects.keys().cloned().collect();
-    if keys != vec!["clickhouse", "mysql", "postgres", "sqlite"] {
-        return Ok((
-            false,
-            format!("expected 4 dialects in sorted order, got {keys:?}"),
-        ));
+    for expected in ["clickhouse", "mysql", "postgres", "sqlite"] {
+        if !keys.iter().any(|k| k == expected) {
+            return Ok((
+                false,
+                format!("expected dialect '{expected}' in bundle, got {keys:?}"),
+            ));
+        }
     }
     for d in Dialect::all() {
         let single = compile_mbql(&expanded.query, d)?;
@@ -1508,10 +1510,13 @@ fn eval_four_dialect_bundle_semantic() -> Result<(bool, String), Box<dyn std::er
     }
     let bundle_masked =
         compile_mbql_all_dialects_with_ctes_and_masks(&expanded.query, &[], &[], &BTreeMap::new())?;
-    if bundle_masked.dialects.len() != 4 {
+    if bundle_masked.dialects.len() != Dialect::all().len() {
         return Ok((
             false,
-            "masked all-dialects bundle should contain 4 dialects".into(),
+            format!(
+                "masked all-dialects bundle should contain {} dialects",
+                Dialect::all().len()
+            ),
         ));
     }
     Ok((
