@@ -614,6 +614,126 @@
       "category": "E2E Pass 6",
       "description": "End-to-end Pass 6 pipeline: Multi-card dashboard -> Signed JWT embed + sandbox -> YAML GitOps 2x import -> Cron anomaly webhook",
       "fixture": "fixtures/102_e2e_pass6_embed_dashboard_yaml_pulse_pipeline.json"
+    },
+    {
+      "id": "103_explain_pg_json_plan_seq_scan_advisor",
+      "category": "EXPLAIN Advisor",
+      "description": "PostgreSQL EXPLAIN (ANALYZE, FORMAT JSON) plan parser extracting total_cost, actual_time_ms, Seq Scan & CREATE INDEX recommendations",
+      "fixture": "fixtures/103_explain_pg_json_plan_seq_scan_advisor.json"
+    },
+    {
+      "id": "104_explain_pg_indexed_plan_no_spurious_advice",
+      "category": "EXPLAIN Advisor",
+      "description": "PostgreSQL EXPLAIN (ANALYZE, FORMAT JSON) Index Scan plan emitting zero spurious Seq Scan index recommendations",
+      "fixture": "fixtures/104_explain_pg_indexed_plan_no_spurious_advice.json"
+    },
+    {
+      "id": "105_explain_live_sqlite_query_plan_and_advice",
+      "category": "EXPLAIN Advisor",
+      "description": "Live SQLite EXPLAIN QUERY PLAN detecting SCAN -> emitting CREATE INDEX -> confirming Index Scan after index creation",
+      "fixture": "fixtures/105_explain_live_sqlite_query_plan_and_advice.json"
+    },
+    {
+      "id": "106_explain_rbac_sandbox_and_dml_readonly_guard",
+      "category": "Security / EXPLAIN",
+      "description": "EXPLAIN strictly enforces table RBAC, field-level sandboxing & read-only DML rejection with zero row mutation",
+      "fixture": "fixtures/106_explain_rbac_sandbox_and_dml_readonly_guard.json"
+    },
+    {
+      "id": "107_model_persist_ddl_literal_inlining_and_sqli_safety",
+      "category": "Model Persistence",
+      "description": "Model persistence schema validation (blocking pg_catalog/pg_*), 63-char PG view naming & SQLi-safe DDL literal inlining",
+      "fixture": "fixtures/107_model_persist_ddl_literal_inlining_and_sqli_safety.json"
+    },
+    {
+      "id": "108_model_persist_sqlite_routing_and_refresh",
+      "category": "Model Persistence",
+      "description": "Saved Model persistence routing card__<id> to cached snapshot, refreshing after base inserts, and falling back on unpersist",
+      "fixture": "fixtures/108_model_persist_sqlite_routing_and_refresh.json"
+    },
+    {
+      "id": "109_model_persist_row_and_field_sandbox_zero_bypass",
+      "category": "Security / Model Persistence",
+      "description": "Persisted model routing STILL strictly enforces row-level tenant WHERE filters & field-level column restrictions (zero bypass)",
+      "fixture": "fixtures/109_model_persist_row_and_field_sandbox_zero_bypass.json"
+    },
+    {
+      "id": "110_model_persist_aggregated_fallback_sandbox_safety",
+      "category": "Security / Model Persistence",
+      "description": "Pre-aggregated persisted model omitting sandbox column serves admin from view while safely falling back to live sandboxed CTE for tenants",
+      "fixture": "fixtures/110_model_persist_aggregated_fallback_sandbox_safety.json"
+    },
+    {
+      "id": "111_lineage_full_dag_table_model_card_dashboard_alert",
+      "category": "Data Lineage",
+      "description": "Deterministic multi-hop Data Lineage DAG (table -> model -> nested model -> card -> dashboard & alert) with upstream/downstream traversal",
+      "fixture": "fixtures/111_lineage_full_dag_table_model_card_dashboard_alert.json"
+    },
+    {
+      "id": "112_lineage_column_impact_orders_amount_analysis",
+      "category": "Data Lineage",
+      "description": "Instant column-level impact query isolating exactly which models, cards & dashboards break when orders.amount changes",
+      "fixture": "fixtures/112_lineage_column_impact_orders_amount_analysis.json"
+    },
+    {
+      "id": "113_lineage_cycle_detection_models_and_snippets",
+      "category": "Data Lineage",
+      "description": "Deterministic DFS 3-color cycle detection reporting circular card__<id> model and {{snippet: ...}} dependency chains",
+      "fixture": "fixtures/113_lineage_cycle_detection_models_and_snippets.json"
+    },
+    {
+      "id": "114_lineage_snippet_dependencies_and_rbac_filtering",
+      "category": "Data Lineage",
+      "description": "Lineage graph tracking snippet_to_card edges while filtering out private collection assets for unauthorized users",
+      "fixture": "fixtures/114_lineage_snippet_dependencies_and_rbac_filtering.json"
+    },
+    {
+      "id": "115_snippets_expansion_nested_and_live_sqlite",
+      "category": "SQL Snippets",
+      "description": "Reusable {{snippet: Name}} recursive expansion across nested snippets with live SQLite query execution",
+      "fixture": "fixtures/115_snippets_expansion_nested_and_live_sqlite.json"
+    },
+    {
+      "id": "116_snippets_cycle_guard_and_depth_limit",
+      "category": "Security / SQL Snippets",
+      "description": "SQL snippet cycle guard blocking direct/3-hop cycles, archived/missing snippets & unbalanced [[ optional clauses",
+      "fixture": "fixtures/116_snippets_cycle_guard_and_depth_limit.json"
+    },
+    {
+      "id": "117_snippets_parameter_scoping_and_optional_clauses",
+      "category": "SQL Snippets",
+      "description": "SQL snippet parameter scoping ({{snippet: Name | lo=a_lo, hi=a_hi}}) supporting dual invocations & optional clause drops",
+      "fixture": "fixtures/117_snippets_parameter_scoping_and_optional_clauses.json"
+    },
+    {
+      "id": "118_snippets_rbac_sandbox_and_collection_isolation",
+      "category": "Security / SQL Snippets",
+      "description": "SQL snippet-introduced tables enforce table RBAC & tenant sandboxing, and private collection snippets block unauthorized users",
+      "fixture": "fixtures/118_snippets_rbac_sandbox_and_collection_isolation.json"
+    },
+    {
+      "id": "119_permission_graph_hierarchy_inheritance_and_override",
+      "category": "Permission Graph",
+      "description": "3-level hierarchical Collection Permission Graph (Corp -> Finance -> Board) inheritance, child override & additive group resolution",
+      "fixture": "fixtures/119_permission_graph_hierarchy_inheritance_and_override.json"
+    },
+    {
+      "id": "120_permission_graph_revision_conflict_and_admin_guard",
+      "category": "Security / Permission Graph",
+      "description": "Collection Permission Graph optimistic revision locking (409 Conflict), Administrators write protection & level validation",
+      "fixture": "fixtures/120_permission_graph_revision_conflict_and_admin_guard.json"
+    },
+    {
+      "id": "121_permission_graph_enforcement_across_cards_dashboards_models",
+      "category": "Permission Graph",
+      "description": "Collection Permission Graph end-to-end enforcement across model execution, read-only write denial & child override lockout",
+      "fixture": "fixtures/121_permission_graph_enforcement_across_cards_dashboards_models.json"
+    },
+    {
+      "id": "122_e2e_pass7_snippet_model_persist_lineage_explain_graph",
+      "category": "E2E Pass 7",
+      "description": "End-to-end Pass 7 pipeline: Permission Graph -> SQL Snippet -> Persisted Model -> Sandboxed Query -> EXPLAIN Advisor -> Lineage Impact",
+      "fixture": "fixtures/122_e2e_pass7_snippet_model_persist_lineage_explain_graph.json"
     }
   ]
 }

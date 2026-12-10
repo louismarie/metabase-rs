@@ -1,18 +1,21 @@
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, base64url_encode, build_drill_through_query,
-    build_pivot_response, compile_mbql, confine_catalog_path, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, evaluate_alert, evaluate_alert_at, evaluate_due_alerts_with_driver,
-    execute_dashboard_with_driver, execute_embedded_card_with_driver,
-    execute_embedded_dashboard_with_driver, export_catalog_to_yaml_dir,
-    extract_pivot_axes_from_request, generate_xray_dashboard, import_catalog_from_yaml_dir,
-    ingest_csv_postgres, parse_and_infer_csv, sign_embed_token, validate_webhook_url,
+    build_lineage_graph, build_pivot_response, compile_mbql, confine_catalog_path, dataset_to_csv,
+    dataset_to_json, dataset_to_xlsx, evaluate_alert, evaluate_alert_at,
+    evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
+    execute_embedded_card_with_driver, execute_embedded_dashboard_with_driver,
+    export_catalog_to_yaml_dir, extract_pivot_axes_from_request, generate_xray_dashboard,
+    get_collection_permission_graph, import_catalog_from_yaml_dir, ingest_csv_postgres,
+    parse_and_infer_csv, persist_model_postgres, refresh_model_postgres, sign_embed_token,
+    unpersist_model_postgres, update_collection_permission_graph, validate_webhook_url,
     verify_embed_token, verify_embed_token_for_card, AddDashcardInput, AlertAttachmentFormat,
-    AlertChannelType, AlertConditionType, CacheStats, Catalog, CreateAlertInput, CreateCardInput,
-    CreateDashboardInput, CrossFilterSelection, CsvUploadLimits, Dialect, DrillThroughAction,
-    EmbedResource, EmbedTokenClaims, FieldMetadata, GoalComparison, HttpWebhookSink,
-    MetricsRegistry, NativeParamType, ParameterMapping, PermissionLevel, PostgresConfig,
-    PostgresDriver, QueryCache, QueryError, RecordingSink, TableMetadata, TableSandboxPolicy,
-    TemplateTag, TemporalUnit, WebhookSsrfPolicy,
+    AlertChannelType, AlertConditionType, CacheStats, Catalog, CompiledSql, CreateAlertInput,
+    CreateCardInput, CreateDashboardInput, CreateSnippetInput, CrossFilterSelection,
+    CsvUploadLimits, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims, FieldMetadata,
+    GoalComparison, HttpWebhookSink, MetricsRegistry, NativeParamType, ParameterMapping,
+    PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError, RecordingSink,
+    SqlValue, TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
+    UpdatePermissionGraphInput, WebhookSsrfPolicy, DEFAULT_PERSIST_SCHEMA,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -3639,6 +3642,834 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                 return Err("PG52 HttpWebhookSink::strict() did not block 169.254.169.254!".into());
             }
             Ok("PG16 Pass 6 E2E verified: strict SSRF guard blocked IMDS/RFC1918/loopback/CRLF across live PG16 alert pipeline".into())
+        },
+    ));
+
+    // PG-53: Live PG16 EXPLAIN (ANALYZE, FORMAT JSON) Seq Scan Detection & Index Advisor -> Apply Index -> Index Scan
+    results.push(run_oracle_case(
+        "pg_53_explain_analyze_live_pg16_seq_scan_and_index_advisor",
+        "Live PG16 Oracle",
+        "Live PG16 EXPLAIN (ANALYZE, FORMAT JSON) detecting Seq Scan on 3,000-row table, emitting CREATE INDEX, then confirming Index Scan & cost drop",
+        || {
+            driver
+                .execute_batch(
+                    "DROP TABLE IF EXISTS pg53_events;
+                     CREATE TABLE pg53_events (
+                         id SERIAL PRIMARY KEY,
+                         tenant_id TEXT NOT NULL,
+                         event_code TEXT NOT NULL,
+                         payload TEXT NOT NULL
+                     );
+                     INSERT INTO pg53_events (tenant_id, event_code, payload)
+                     SELECT
+                         CASE WHEN g % 50 = 0 THEN 'vip_tenant' ELSE 'std_' || (g % 40) END,
+                         'evt_' || (g % 200),
+                         repeat('x', 80)
+                     FROM generate_series(1, 3000) AS g;
+                     ANALYZE pg53_events;",
+                )
+                .map_err(|e| e.to_string())?;
+
+            let q = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "query": {
+                    "source-table": "pg53_events",
+                    "filter": ["and", ["=", ["field", "tenant_id"], "vip_tenant"], ["=", ["field", "event_code"], "evt_50"]],
+                    "fields": [["field", "id"], ["field", "tenant_id"], ["field", "event_code"]]
+                }
+            });
+            let compiled = compile_mbql(&q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let before = driver.explain_compiled(&compiled, true).map_err(|e| e.to_string())?;
+            if !before.read_only_rolled_back
+                || before.total_cost <= 0.0
+                || before.actual_time_ms.is_none()
+                || before.seq_scans.is_empty()
+                || before.index_recommendations.is_empty()
+            {
+                return Err(format!("PG53 expected Seq Scan + recommendation before index, got {before:?}"));
+            }
+            let rec_sql = before.index_recommendations[0].create_index_sql.clone();
+            driver
+                .execute_batch(&format!("{rec_sql}\nANALYZE pg53_events;"))
+                .map_err(|e| e.to_string())?;
+
+            let after = driver.explain_compiled(&compiled, true).map_err(|e| e.to_string())?;
+            if !after.seq_scans.is_empty()
+                || !after.index_recommendations.is_empty()
+                || after.total_cost >= before.total_cost
+            {
+                return Err(format!(
+                    "PG53 expected Index Scan & lower cost after `{rec_sql}`, before={:.2}, after={:.2}, scans={:?}",
+                    before.total_cost, after.total_cost, after.seq_scans
+                ));
+            }
+            Ok(format!(
+                "PG16 EXPLAIN ANALYZE: Seq Scan (cost={:.2}) -> applied `{rec_sql}` -> {:?} (cost={:.2}, 0 recs)",
+                before.total_cost, after.node_types, after.total_cost
+            ))
+        },
+    ));
+
+    // PG-54: Live PG16 EXPLAIN ANALYZE Strict Read-Only Transaction + Rollback Zero Mutation Guarantee
+    results.push(run_oracle_case(
+        "pg_54_explain_analyze_readonly_rollback_zero_mutation_live_pg16",
+        "Live PG16 Oracle",
+        "Live PG16 EXPLAIN (ANALYZE, FORMAT JSON) inside BEGIN READ ONLY ... ROLLBACK blocking DML & guaranteeing zero data mutation",
+        || {
+            let count_before = driver
+                .count_relation_rows("public", "orders")
+                .map_err(|e| e.to_string())?;
+
+            // Parameterized native SELECT succeeds inside read-only rolled-back tx
+            let sel = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: r#"SELECT "id", "revenue" FROM "orders" WHERE "status" = $1 AND "revenue" >= $2"#.into(),
+                params: vec![SqlValue::Text("paid".into()), SqlValue::Float(250.0)],
+            };
+            let ok_plan = driver.explain_compiled(&sel, true).map_err(|e| e.to_string())?;
+            if !ok_plan.read_only_rolled_back || ok_plan.actual_time_ms.is_none() || ok_plan.actual_rows != Some(4.0) {
+                return Err(format!("PG54 parameterized EXPLAIN ANALYZE mismatch: {ok_plan:?}"));
+            }
+
+            // Attempting DML DELETE via EXPLAIN ANALYZE MUST fail in read-only tx AND mutate ZERO rows!
+            let del = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: "DELETE FROM orders WHERE id = 101".into(),
+                params: vec![],
+            };
+            if driver.explain_compiled(&del, true).is_ok() {
+                return Err("PG54 EXPLAIN ANALYZE allowed DELETE inside read-only transaction!".into());
+            }
+            let upd = CompiledSql {
+                dialect: Dialect::Postgres,
+                sql: "UPDATE orders SET revenue = 0 WHERE id = 101".into(),
+                params: vec![],
+            };
+            if driver.explain_compiled(&upd, true).is_ok() {
+                return Err("PG54 EXPLAIN ANALYZE allowed UPDATE inside read-only transaction!".into());
+            }
+
+            let count_after = driver
+                .count_relation_rows("public", "orders")
+                .map_err(|e| e.to_string())?;
+            if count_before != count_after {
+                return Err(format!("PG54 row count mutated: {count_before} -> {count_after}"));
+            }
+            Ok(format!(
+                "PG16 EXPLAIN ANALYZE read-only rollback verified: parameterized SELECT (actual_rows=4), DELETE & UPDATE blocked, orders={count_after} intact"
+            ))
+        },
+    ));
+
+    // PG-55: Live PG16 Model Persistence / Materialization (`CREATE MATERIALIZED VIEW` + Route + `REFRESH MATERIALIZED VIEW`)
+    results.push(run_oracle_case(
+        "pg_55_model_materialization_pg16_create_route_and_refresh",
+        "Live PG16 Oracle",
+        "Live PG16 CREATE MATERIALIZED VIEW in isolated metabase_cache schema, auto-routing card__<id>, snapshot isolation & REFRESH MATERIALIZED VIEW",
+        || {
+            driver
+                .execute_batch(
+                    "DROP TABLE IF EXISTS pg55_sales CASCADE;
+                     CREATE TABLE pg55_sales (
+                         id SERIAL PRIMARY KEY,
+                         tenant_id TEXT NOT NULL,
+                         status TEXT NOT NULL,
+                         revenue NUMERIC(12, 2) NOT NULL,
+                         secret_margin NUMERIC(12, 2) NOT NULL
+                     );
+                     INSERT INTO pg55_sales (tenant_id, status, revenue, secret_margin) VALUES
+                         ('acme',   'paid', 400.00, 120.00),
+                         ('acme',   'paid', 250.00,  70.00),
+                         ('globex', 'paid', 800.00, 240.00),
+                         ('acme',   'refunded', 90.00, 20.00);",
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = catalog.sync_postgres_driver(pg_db.id, &driver).map_err(|e| e.to_string())?;
+
+            let model = catalog
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG55 Paid Sales Model".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(pg_db.id),
+                        dataset_query: json!({
+                            "database": pg_db.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "pg55_sales",
+                                "filter": ["=", ["field", "status"], "paid"]
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let persisted = persist_model_postgres(&catalog, &driver, model.id, Some(DEFAULT_PERSIST_SCHEMA))
+                .map_err(|e| e.to_string())?;
+            if persisted.schema_name != "metabase_cache" || persisted.row_count != 3 {
+                return Err(format!("PG55 unexpected persisted model: {persisted:?}"));
+            }
+
+            let downstream = json!({
+                "database": pg_db.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", model.id),
+                    "aggregation": [["sum", ["field", "revenue"]]]
+                }
+            });
+            let prep = catalog
+                .authorize_and_prepare_query(Some(&admin), pg_db.id, &downstream, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            if prep.used_persisted_models != vec![model.id]
+                || !prep.compiled.sql.contains(r#""metabase_cache"."#)
+                || !prep.compiled.sql.contains(&persisted.view_name)
+            {
+                return Err(format!("PG55 did not route to persisted materialized view: {}", prep.compiled.sql));
+            }
+            let ds1 = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if ds1.data.rows != vec![vec![json!(1450.0)]] {
+                return Err(format!("PG55 expected 1450.0 before insert, got {:?}", ds1.data.rows));
+            }
+
+            // Insert fresh row into base table -> materialized view stays at snapshot 1450.0 until refresh
+            driver
+                .execute_batch("INSERT INTO pg55_sales (tenant_id, status, revenue, secret_margin) VALUES ('acme', 'paid', 350.00, 100.00);")
+                .map_err(|e| e.to_string())?;
+            let ds_snap = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if ds_snap.data.rows != vec![vec![json!(1450.0)]] {
+                return Err("PG55 query did not read from materialized view snapshot!".into());
+            }
+
+            // REFRESH MATERIALIZED VIEW -> immediately returns 1800.0 (4 rows)
+            let refreshed = refresh_model_postgres(&catalog, &driver, model.id).map_err(|e| e.to_string())?;
+            let ds_after = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if refreshed.row_count != 4 || ds_after.data.rows != vec![vec![json!(1800.0)]] {
+                return Err(format!("PG55 refresh mismatch: count={}, rows={:?}", refreshed.row_count, ds_after.data.rows));
+            }
+            Ok(format!(
+                "PG16 MATERIALIZED VIEW \"{}\".\"{}\" routed card__{}, snapshot 1450 -> REFRESH -> 1800 (4 rows)",
+                refreshed.schema_name, refreshed.view_name, model.id
+            ))
+        },
+    ));
+
+    // PG-56: Live PG16 Persisted Materialized Model STRICT Row & Field Sandboxing (ZERO Sandbox Bypass!)
+    results.push(run_oracle_case(
+        "pg_56_model_materialization_pg16_sandbox_zero_bypass",
+        "Live PG16 Oracle",
+        "Live PG16 persisted materialized view routing STILL strictly applying tenant row WHERE & field-level column sandboxing (zero bypass)",
+        || {
+            let sb_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = sb_cat.register_postgres_database("PG56 DB", &guard.config).map_err(|e| e.to_string())?;
+            let _ = sb_cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let p_admin = sb_cat.ensure_admin_user("admin@pg56.local", "pw").map_err(|e| e.to_string())?;
+
+            let grp = sb_cat.create_group("PG56 Tenants").map_err(|e| e.to_string())?;
+            let u_acme = sb_cat.create_user("acme@pg56.local", "A", "U", "pw", false).map_err(|e| e.to_string())?;
+            let u_globex = sb_cat.create_user("globex@pg56.local", "G", "U", "pw", false).map_err(|e| e.to_string())?;
+            sb_cat.add_user_to_group(u_acme.id, grp.id).map_err(|e| e.to_string())?;
+            sb_cat.add_user_to_group(u_globex.id, grp.id).map_err(|e| e.to_string())?;
+            let u_acme = sb_cat.get_user(u_acme.id).map_err(|e| e.to_string())?;
+            let u_globex = sb_cat.get_user(u_globex.id).map_err(|e| e.to_string())?;
+            sb_cat.set_user_attribute(u_acme.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            sb_cat.set_user_attribute(u_globex.id, "tenant_id", "globex").map_err(|e| e.to_string())?;
+            sb_cat.set_table_permission(grp.id, db_p.id, "pg55_sales", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            sb_cat.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "pg55_sales".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            let model = sb_cat.create_card(
+                &CreateCardInput {
+                    name: "PG56 Sandboxed Persisted".into(),
+                    description: None,
+                    collection_id: None,
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({"database": db_p.id, "type": "query", "query": {"source-table": "pg55_sales", "filter": ["=", ["field", "status"], "paid"]}}),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(p_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let persisted = persist_model_postgres(&sb_cat, &driver, model.id, Some("metabase_cache"))
+                .map_err(|e| e.to_string())?;
+
+            let q_sum = json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", model.id), "aggregation": [["sum", ["field", "revenue"]]]}});
+            let prep_a = sb_cat.authorize_and_prepare_query(Some(&u_acme), db_p.id, &q_sum, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let prep_g = sb_cat.authorize_and_prepare_query(Some(&u_globex), db_p.id, &q_sum, Dialect::Postgres).map_err(|e| e.to_string())?;
+
+            if prep_a.used_persisted_models != vec![model.id]
+                || !prep_a.compiled.sql.contains(&persisted.view_name)
+                || !prep_a.compiled.sql.contains(r#"WHERE "tenant_id" = $1"#)
+            {
+                return Err(format!("PG56 persisted view missing sandbox WHERE: {}", prep_a.compiled.sql));
+            }
+            let ds_a = driver.execute_compiled(&prep_a.compiled).map_err(|e| e.to_string())?;
+            let ds_g = driver.execute_compiled(&prep_g.compiled).map_err(|e| e.to_string())?;
+            if ds_a.data.rows != vec![vec![json!(1000.0)]] || ds_g.data.rows != vec![vec![json!(800.0)]] {
+                return Err(format!("PG56 live PG16 tenant isolation mismatch: acme={:?}, globex={:?}", ds_a.data.rows, ds_g.data.rows));
+            }
+
+            // Explicit disallowed field `secret_margin` MUST return 403 Forbidden
+            let q_evil = json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", model.id), "fields": [["field", "secret_margin"]]}});
+            if !matches!(
+                sb_cat.authorize_and_prepare_query(Some(&u_acme), db_p.id, &q_evil, Dialect::Postgres),
+                Err(QueryError::Forbidden(_))
+            ) {
+                return Err("PG56 field-level sandbox bypassed on persisted materialized view!".into());
+            }
+
+            // Implicit SELECT * MUST NOT return `secret_margin`
+            let q_star = json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", model.id)}});
+            let prep_star = sb_cat.authorize_and_prepare_query(Some(&u_acme), db_p.id, &q_star, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let ds_star = driver.execute_compiled(&prep_star.compiled).map_err(|e| e.to_string())?;
+            if ds_star.data.cols.iter().any(|c| c.name == "secret_margin") || ds_star.row_count != 3 {
+                return Err(format!("PG56 SELECT * leaked secret_margin or wrong row count: {}", ds_star.row_count));
+            }
+
+            let _ = unpersist_model_postgres(&sb_cat, &driver, model.id);
+            Ok("PG16 persisted view enforced row sandbox (acme=1000.0, globex=800.0) & blocked secret_margin (zero bypass)".into())
+        },
+    ));
+
+    // PG-57: Live PG16 Pre-Aggregated Persisted Model Automatic Sandbox Fallback
+    results.push(run_oracle_case(
+        "pg_57_model_materialization_pg16_aggregated_sandbox_fallback",
+        "Live PG16 Oracle",
+        "Live PG16 pre-aggregated persisted model (omitting tenant_id) serving admin from MV while safely falling back to live sandboxed CTE for tenants",
+        || {
+            let fb_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = fb_cat.register_postgres_database("PG57 DB", &guard.config).map_err(|e| e.to_string())?;
+            let _ = fb_cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let p_admin = fb_cat.ensure_admin_user("admin@pg57.local", "pw").map_err(|e| e.to_string())?;
+
+            let grp = fb_cat.create_group("PG57 Tenants").map_err(|e| e.to_string())?;
+            let u_acme = fb_cat.create_user("acme@pg57.local", "A", "U", "pw", false).map_err(|e| e.to_string())?;
+            fb_cat.add_user_to_group(u_acme.id, grp.id).map_err(|e| e.to_string())?;
+            let u_acme = fb_cat.get_user(u_acme.id).map_err(|e| e.to_string())?;
+            fb_cat.set_user_attribute(u_acme.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            fb_cat.set_table_permission(grp.id, db_p.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            fb_cat.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            }).map_err(|e| e.to_string())?;
+
+            let agg_model = fb_cat.create_card(
+                &CreateCardInput {
+                    name: "PG57 Agg Rollup".into(),
+                    description: None,
+                    collection_id: None,
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({
+                        "database": db_p.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": "orders",
+                            "breakout": [["field", "status"]],
+                            "aggregation": [["sum", ["field", "revenue"]]]
+                        }
+                    }),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(p_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let persisted = persist_model_postgres(&fb_cat, &driver, agg_model.id, Some("metabase_cache"))
+                .map_err(|e| e.to_string())?;
+
+            let q = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", agg_model.id),
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "fields": [["field", "sum"]]
+                }
+            });
+            let prep_admin = fb_cat.authorize_and_prepare_query(Some(&p_admin), db_p.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let ds_admin = driver.execute_compiled(&prep_admin.compiled).map_err(|e| e.to_string())?;
+            if prep_admin.used_persisted_models != vec![agg_model.id] || ds_admin.data.rows != vec![vec![json!(1900.0)]] {
+                return Err(format!("PG57 admin expected persisted MV 1900.0, got {:?}", ds_admin.data.rows));
+            }
+            let prep_acme = fb_cat.authorize_and_prepare_query(Some(&u_acme), db_p.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let ds_acme = driver.execute_compiled(&prep_acme.compiled).map_err(|e| e.to_string())?;
+            if !prep_acme.used_persisted_models.is_empty() || ds_acme.data.rows != vec![vec![json!(950.0)]] {
+                return Err(format!("PG57 tenant fallback expected live CTE 950.0, got {:?}", ds_acme.data.rows));
+            }
+            let _ = unpersist_model_postgres(&fb_cat, &driver, agg_model.id);
+            Ok(format!(
+                "PG16 aggregated MV '{}' served admin (1900.0) & auto-fell back to sandboxed CTE for Acme (950.0)",
+                persisted.view_name
+            ))
+        },
+    ));
+
+    // PG-58: Live PG16 Reusable SQL Snippets (`{{snippet: ...}}`) with Nesting, Parameter Scoping & Cycle Guard
+    results.push(run_oracle_case(
+        "pg_58_sql_snippets_live_pg16_nested_params_and_cycle_guard",
+        "Live PG16 Oracle",
+        "Live PG16 nested SQL snippets with dual scoped parameter bindings ($1..$N) & cyclic reference blocking",
+        || {
+            catalog
+                .create_snippet(
+                    &CreateSnippetInput {
+                        name: "PG58 Paid Filter".into(),
+                        description: None,
+                        content: "status = 'paid'".into(),
+                        collection_id: None,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .create_snippet(
+                    &CreateSnippetInput {
+                        name: "PG58 Revenue Band".into(),
+                        description: None,
+                        content: "{{snippet: PG58 Paid Filter}} AND revenue >= {{lo}} [[AND revenue <= {{hi}}]]".into(),
+                        collection_id: None,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .create_snippet(
+                    &CreateSnippetInput {
+                        name: "PG58 CycA".into(),
+                        description: None,
+                        content: "{{snippet: PG58 CycB}}".into(),
+                        collection_id: None,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            catalog
+                .create_snippet(
+                    &CreateSnippetInput {
+                        name: "PG58 CycB".into(),
+                        description: None,
+                        content: "{{snippet: PG58 CycA}}".into(),
+                        collection_id: None,
+                    },
+                    Some(admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            let req = json!({
+                "database": pg_db.id,
+                "type": "native",
+                "native": {
+                    "query": "SELECT id, revenue FROM orders WHERE (({{snippet: PG58 Revenue Band | lo=low_a, hi=high_a}}) OR ({{snippet: PG58 Revenue Band | lo=low_b, hi=high_b}})) ORDER BY id ASC",
+                    "template-tags": {
+                        "low_a": {"name": "low_a", "type": "number"},
+                        "high_a": {"name": "high_a", "type": "number"},
+                        "low_b": {"name": "low_b", "type": "number"},
+                        "high_b": {"name": "high_b", "type": "number"}
+                    },
+                    "params": {"low_a": 200, "high_a": 320, "low_b": 700}
+                }
+            });
+            let prep = catalog
+                .authorize_and_prepare_query(Some(&admin), pg_db.id, &req, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if ds.data.rows != vec![
+                vec![json!(102), json!(250.0)],
+                vec![json!(103), json!(300.0)],
+                vec![json!(105), json!(800.0)],
+            ] {
+                return Err(format!("PG58 live PG16 snippet rows mismatch: {:?}", ds.data.rows));
+            }
+            let cyc_req = json!({"database": pg_db.id, "type": "native", "native": {"query": "SELECT 1 WHERE {{snippet: PG58 CycA}}"}});
+            if !matches!(
+                catalog.authorize_and_prepare_query(Some(&admin), pg_db.id, &cyc_req, Dialect::Postgres),
+                Err(QueryError::InvalidNativeTemplate(_))
+            ) {
+                return Err("PG58 cyclic snippet was not blocked!".into());
+            }
+            Ok("PG16 nested + dual-scoped SQL snippets bound $1..$3 (3 exact rows) & cyclic snippets blocked".into())
+        },
+    ));
+
+    // PG-59: Live PG16 SQL Snippets Table RBAC, Row/Field Sandboxing & Private Collection Isolation
+    results.push(run_oracle_case(
+        "pg_59_sql_snippets_live_pg16_rbac_and_sandbox_enforcement",
+        "Live PG16 Oracle",
+        "Live PG16 SQL snippet-introduced tables enforcing tenant row/field sandboxing & private snippet collection isolation",
+        || {
+            let s_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = s_cat.register_postgres_database("PG59 DB", &guard.config).map_err(|e| e.to_string())?;
+            let _ = s_cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let s_admin = s_cat.ensure_admin_user("admin@pg59.local", "pw").map_err(|e| e.to_string())?;
+
+            let grp_a = s_cat.create_group("PG59 Acme").map_err(|e| e.to_string())?;
+            let grp_b = s_cat.create_group("PG59 Globex").map_err(|e| e.to_string())?;
+            let ua = s_cat.create_user("a@pg59.local", "A", "U", "pw", false).map_err(|e| e.to_string())?;
+            s_cat.add_user_to_group(ua.id, grp_a.id).map_err(|e| e.to_string())?;
+            let ua = s_cat.get_user(ua.id).map_err(|e| e.to_string())?;
+            s_cat.set_user_attribute(ua.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            s_cat.set_native_permission(grp_a.id, db_p.id, PermissionLevel::Read).map_err(|e| e.to_string())?;
+            s_cat.set_table_permission(grp_a.id, db_p.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            s_cat.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp_a.id,
+                database_id: db_p.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            s_cat.create_snippet(
+                &CreateSnippetInput { name: "PG59 Paid Source".into(), description: None, content: "FROM orders WHERE status = 'paid'".into(), collection_id: None },
+                Some(s_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let col_b = s_cat.create_collection("PG59 Globex Private", None, None, None).map_err(|e| e.to_string())?;
+            s_cat.set_collection_permission(grp_b.id, col_b.id, PermissionLevel::Write).map_err(|e| e.to_string())?;
+            s_cat.create_snippet(
+                &CreateSnippetInput { name: "PG59 Secret Snippet".into(), description: None, content: "status = 'paid'".into(), collection_id: Some(col_b.id) },
+                Some(s_admin.id),
+            ).map_err(|e| e.to_string())?;
+
+            // Snippet introduces `orders` -> live PG16 sandbox filters to Acme (3 paid rows: 400+250+300=950)
+            let q = json!({"database": db_p.id, "type": "native", "native": {"query": "SELECT id, tenant_id, revenue {{snippet: PG59 Paid Source}} ORDER BY id"}});
+            let prep = s_cat.authorize_and_prepare_query(Some(&ua), db_p.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if ds.row_count != 3 || ds.data.rows.iter().any(|r| r[1] != json!("acme")) {
+                return Err(format!("PG59 snippet sandbox failed on PG16: {:?}", ds.data.rows));
+            }
+            // Private snippet in Globex collection -> 403 Forbidden
+            let q_priv = json!({"database": db_p.id, "type": "native", "native": {"query": "SELECT id, tenant_id FROM orders WHERE {{snippet: PG59 Secret Snippet}}"}});
+            if !matches!(
+                s_cat.authorize_and_prepare_query(Some(&ua), db_p.id, &q_priv, Dialect::Postgres),
+                Err(QueryError::Forbidden(_))
+            ) {
+                return Err("PG59 private collection snippet was not blocked!".into());
+            }
+            Ok("PG16 snippet-introduced table enforced tenant sandbox (3 Acme rows) & blocked private collection snippet".into())
+        },
+    ));
+
+    // PG-60: Live PG16 Data Lineage & Column Impact Graph (`orders.revenue` vs `products.sku`)
+    results.push(run_oracle_case(
+        "pg_60_lineage_graph_and_column_impact_live_pg16",
+        "Live PG16 Oracle",
+        "Live PG16 catalog Data Lineage DAG (table -> model -> card -> dashboard/alert + snippet) with instant column impact analysis",
+        || {
+            let l_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = l_cat.register_postgres_database("PG60 Lineage DB", &guard.config).map_err(|e| e.to_string())?;
+            let _ = l_cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let l_admin = l_cat.ensure_admin_user("admin@pg60.local", "pw").map_err(|e| e.to_string())?;
+
+            l_cat.create_snippet(
+                &CreateSnippetInput { name: "PG60 Paid".into(), description: None, content: "status = 'paid'".into(), collection_id: None },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+
+            let m_rev = l_cat.create_card(
+                &CreateCardInput {
+                    name: "PG60 Revenue Model".into(),
+                    description: None,
+                    collection_id: None,
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({
+                        "database": db_p.id,
+                        "type": "native",
+                        "native": {"query": "SELECT id, revenue, status FROM orders WHERE {{snippet: PG60 Paid}}"}
+                    }),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let c_rev = l_cat.create_card(
+                &CreateCardInput {
+                    name: "PG60 Total Rev KPI".into(),
+                    description: None,
+                    collection_id: None,
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", m_rev.id), "aggregation": [["sum", ["field", "revenue"]]]}}),
+                    display: "scalar".into(),
+                    visualization_settings: json!({}),
+                    is_model: false,
+                },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let c_prod = l_cat.create_card(
+                &CreateCardInput {
+                    name: "PG60 Product SKUs".into(),
+                    description: None,
+                    collection_id: None,
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({"database": db_p.id, "type": "query", "query": {"source-table": "products", "fields": [["field", "sku"], ["field", "name"]]}}),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: false,
+                },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let dash = l_cat.create_dashboard(
+                &CreateDashboardInput { name: "PG60 Exec Revenue".into(), description: None, collection_id: None, parameters: vec![] },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+            l_cat.add_card_to_dashboard(dash.id, &AddDashcardInput { card_id: c_rev.id, row: 0, col: 0, size_x: 6, size_y: 4, parameter_mappings: vec![], visualization_settings: json!({}) }).map_err(|e| e.to_string())?;
+            let _alert = l_cat.create_alert(
+                &CreateAlertInput {
+                    name: "PG60 Rev Alert".into(),
+                    card_id: c_rev.id,
+                    condition: AlertConditionType::Rows,
+                    goal_value: None,
+                    goal_comparison: GoalComparison::AboveOrEqual,
+                    channel_type: AlertChannelType::Webhook,
+                    channel_target: "https://hooks.example.org/pg60".into(),
+                    enabled: true,
+                    cron_schedule: None,
+                    attachment_format: None,
+                },
+                Some(l_admin.id),
+            ).map_err(|e| e.to_string())?;
+
+            let g = build_lineage_graph(&l_cat, Some(&l_admin)).map_err(|e| e.to_string())?;
+            let imp_rev = g.query_impact("orders", Some("revenue"), Some(db_p.id));
+            let imp_sku = g.query_impact("products", Some("sku"), Some(db_p.id));
+            if g.has_cycles
+                || imp_rev.impacted_models.len() != 1
+                || imp_rev.impacted_cards.len() != 1
+                || imp_rev.impacted_dashboards.len() != 1
+                || imp_rev.impacted_alerts.len() != 1
+                || imp_sku.impacted_cards.len() != 1
+                || imp_sku.impacted_cards[0].entity_id != Some(c_prod.id)
+            {
+                return Err(format!("PG60 lineage impact mismatch: rev={imp_rev:?}, sku={imp_sku:?}"));
+            }
+            Ok(format!(
+                "PG16 lineage graph ({} nodes, {} edges): orders.revenue impacts 4 assets; products.sku impacts 1 isolated card",
+                g.nodes.len(), g.edges.len()
+            ))
+        },
+    ));
+
+    // PG-61: Live PG16 Hierarchical Collection Permission Graph (`GET`/`PUT /api/permissions/graph`)
+    results.push(run_oracle_case(
+        "pg_61_collection_permission_graph_hierarchy_live_pg16",
+        "Live PG16 Oracle",
+        "Live PG16 3-level Collection Permission Graph inheritance, child override, 409 revision conflict & model execution enforcement",
+        || {
+            let p_cat = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p_cat.register_postgres_database("PG61 DB", &guard.config).map_err(|e| e.to_string())?;
+            let _ = p_cat.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let p_admin = p_cat.ensure_admin_user("admin@pg61.local", "pw").map_err(|e| e.to_string())?;
+
+            let grp_fin = p_cat.create_group("PG61 Finance").map_err(|e| e.to_string())?;
+            let u_fin = p_cat.create_user("fin@pg61.local", "F", "U", "pw", false).map_err(|e| e.to_string())?;
+            p_cat.add_user_to_group(u_fin.id, grp_fin.id).map_err(|e| e.to_string())?;
+            let u_fin = p_cat.get_user(u_fin.id).map_err(|e| e.to_string())?;
+            p_cat.set_table_permission(grp_fin.id, db_p.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+
+            let c_corp = p_cat.create_collection("PG61 Corp", None, None, None).map_err(|e| e.to_string())?;
+            let c_fin = p_cat.create_collection("PG61 Finance", None, None, Some(c_corp.id)).map_err(|e| e.to_string())?;
+            let c_secret = p_cat.create_collection("PG61 M&A", None, None, Some(c_fin.id)).map_err(|e| e.to_string())?;
+
+            let g0 = get_collection_permission_graph(&p_cat).map_err(|e| e.to_string())?;
+            let upd = UpdatePermissionGraphInput {
+                revision: g0.revision,
+                groups: BTreeMap::from([
+                    ("1".into(), BTreeMap::from([(c_corp.id.to_string(), "none".into())])),
+                    (
+                        grp_fin.id.to_string(),
+                        BTreeMap::from([
+                            (c_corp.id.to_string(), "read".into()),
+                            (c_secret.id.to_string(), "none".into()),
+                        ]),
+                    ),
+                ]),
+            };
+            let g1 = update_collection_permission_graph(&p_cat, &upd).map_err(|e| e.to_string())?;
+            if g1.revision != g0.revision + 1
+                || !matches!(update_collection_permission_graph(&p_cat, &upd), Err(QueryError::Conflict(_)))
+            {
+                return Err("PG61 revision lock failed".into());
+            }
+
+            let m_ok = p_cat.create_card(
+                &CreateCardInput {
+                    name: "PG61 Fin Orders".into(),
+                    description: None,
+                    collection_id: Some(c_fin.id),
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({"database": db_p.id, "type": "query", "query": {"source-table": "orders"}}),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(p_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let m_locked = p_cat.create_card(
+                &CreateCardInput {
+                    name: "PG61 M&A Deals".into(),
+                    description: None,
+                    collection_id: Some(c_secret.id),
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({"database": db_p.id, "type": "query", "query": {"source-table": "orders"}}),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(p_admin.id),
+            ).map_err(|e| e.to_string())?;
+
+            let prep_ok = p_cat.authorize_and_prepare_query(
+                Some(&u_fin),
+                db_p.id,
+                &json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", m_ok.id), "aggregation": [["count"]]}}),
+                Dialect::Postgres,
+            ).map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prep_ok.compiled).map_err(|e| e.to_string())?;
+            if ds.data.rows != vec![vec![json!(6)]] {
+                return Err(format!("PG61 expected 6 rows on inherited-read model, got {:?}", ds.data.rows));
+            }
+            if !matches!(
+                p_cat.authorize_and_prepare_query(
+                    Some(&u_fin),
+                    db_p.id,
+                    &json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", m_locked.id)}}),
+                    Dialect::Postgres,
+                ),
+                Err(QueryError::Forbidden(_))
+            ) {
+                return Err("PG61 child-overridden M&A model was accessible!".into());
+            }
+            Ok("PG16 3-level Permission Graph enforced live: inherited Read (6 rows), M&A override blocked (403) & stale revision blocked (409)".into())
+        },
+    ));
+
+    // PG-62: Full Pass 7 End-to-End Live PostgreSQL 16 Verification
+    results.push(run_oracle_case(
+        "pg_62_e2e_pass7_live_pg16_full_pipeline",
+        "Live PG16 Oracle",
+        "End-to-end Pass 7 live PG16 pipeline: Permission Graph -> SQL Snippet -> Persisted Materialized Model + Refresh -> Sandboxed Query -> EXPLAIN ANALYZE -> Lineage Impact",
+        || {
+            let e2e = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = e2e.register_postgres_database("PG62 E2E", &guard.config).map_err(|e| e.to_string())?;
+            let _ = e2e.sync_postgres_driver(db_p.id, &driver).map_err(|e| e.to_string())?;
+            let e_admin = e2e.ensure_admin_user("admin@pg62.local", "pw").map_err(|e| e.to_string())?;
+
+            let grp = e2e.create_group("PG62 Acme Analysts").map_err(|e| e.to_string())?;
+            let ua = e2e.create_user("analyst@pg62.local", "A", "N", "pw", false).map_err(|e| e.to_string())?;
+            e2e.add_user_to_group(ua.id, grp.id).map_err(|e| e.to_string())?;
+            let ua = e2e.get_user(ua.id).map_err(|e| e.to_string())?;
+            e2e.set_user_attribute(ua.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            e2e.set_table_permission(grp.id, db_p.id, "orders", PermissionLevel::Read).map_err(|e| e.to_string())?;
+            e2e.set_native_permission(grp.id, db_p.id, PermissionLevel::Read).map_err(|e| e.to_string())?;
+            e2e.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "status".into(), "revenue".into()]),
+            }).map_err(|e| e.to_string())?;
+
+            // 1. Permission Graph
+            let c_root = e2e.create_collection("PG62 Root", None, None, None).map_err(|e| e.to_string())?;
+            let c_sub = e2e.create_collection("PG62 Sub", None, None, Some(c_root.id)).map_err(|e| e.to_string())?;
+            let g0 = get_collection_permission_graph(&e2e).map_err(|e| e.to_string())?;
+            update_collection_permission_graph(
+                &e2e,
+                &UpdatePermissionGraphInput {
+                    revision: g0.revision,
+                    groups: BTreeMap::from([
+                        ("1".into(), BTreeMap::from([(c_root.id.to_string(), "none".into())])),
+                        (grp.id.to_string(), BTreeMap::from([(c_root.id.to_string(), "read".into())])),
+                    ]),
+                },
+            ).map_err(|e| e.to_string())?;
+
+            // 2. SQL Snippet + Saved Model -> Persisted MV on PG16
+            e2e.create_snippet(
+                &CreateSnippetInput { name: "PG62 Paid".into(), description: None, content: "status = 'paid' AND revenue >= {{floor}}".into(), collection_id: Some(c_sub.id) },
+                Some(e_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let model = e2e.create_card(
+                &CreateCardInput {
+                    name: "PG62 Snippet MV".into(),
+                    description: None,
+                    collection_id: Some(c_sub.id),
+                    database_id: Some(db_p.id),
+                    dataset_query: json!({
+                        "database": db_p.id,
+                        "type": "native",
+                        "native": {
+                            "query": "SELECT id, tenant_id, status, revenue FROM orders WHERE {{snippet: PG62 Paid}}",
+                            "template-tags": {"floor": {"name": "floor", "type": "number", "default": 100}}
+                        }
+                    }),
+                    display: "table".into(),
+                    visualization_settings: json!({}),
+                    is_model: true,
+                },
+                Some(e_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let persisted = persist_model_postgres(&e2e, &driver, model.id, Some("metabase_cache"))
+                .map_err(|e| e.to_string())?;
+            let _ = refresh_model_postgres(&e2e, &driver, model.id).map_err(|e| e.to_string())?;
+
+            // 3. Downstream Card + Dashboard
+            let q = json!({"database": db_p.id, "type": "query", "query": {"source-table": format!("card__{}", model.id), "aggregation": [["sum", ["field", "revenue"]]]}});
+            let card = e2e.create_card(
+                &CreateCardInput { name: "PG62 Rev KPI".into(), description: None, collection_id: Some(c_sub.id), database_id: Some(db_p.id), dataset_query: q.clone(), display: "scalar".into(), visualization_settings: json!({}), is_model: false },
+                Some(e_admin.id),
+            ).map_err(|e| e.to_string())?;
+            let dash = e2e.create_dashboard(
+                &CreateDashboardInput { name: "PG62 Exec".into(), description: None, collection_id: Some(c_sub.id), parameters: vec![] },
+                Some(e_admin.id),
+            ).map_err(|e| e.to_string())?;
+            e2e.add_card_to_dashboard(dash.id, &AddDashcardInput { card_id: card.id, row: 0, col: 0, size_x: 6, size_y: 4, parameter_mappings: vec![], visualization_settings: json!({}) }).map_err(|e| e.to_string())?;
+
+            // 4. Sandboxed execution hits PG16 MV AND enforces tenant_id='acme' (950.0)
+            let prep = e2e.authorize_and_prepare_query(Some(&ua), db_p.id, &q, Dialect::Postgres).map_err(|e| e.to_string())?;
+            let ds = driver.execute_compiled(&prep.compiled).map_err(|e| e.to_string())?;
+            if prep.used_persisted_models != vec![model.id] || ds.data.rows != vec![vec![json!(950.0)]] {
+                return Err(format!("PG62 sandboxed MV exec mismatch: {:?}", ds.data.rows));
+            }
+
+            // 5. Live EXPLAIN ANALYZE on the sandboxed persisted MV query
+            let exp = driver.explain_compiled(&prep.compiled, true).map_err(|e| e.to_string())?;
+            if !exp.read_only_rolled_back || exp.actual_time_ms.is_none() || exp.total_cost <= 0.0 {
+                return Err(format!("PG62 live EXPLAIN ANALYZE mismatch: {exp:?}"));
+            }
+
+            // 6. Data Lineage Impact Analysis for `orders.revenue`
+            let lin = build_lineage_graph(&e2e, Some(&ua)).map_err(|e| e.to_string())?;
+            let imp = lin.query_impact("orders", Some("revenue"), Some(db_p.id));
+            if imp.impacted_models.len() != 1 || imp.impacted_cards.len() != 1 || imp.impacted_dashboards.len() != 1 {
+                return Err(format!("PG62 lineage impact mismatch: {imp:?}"));
+            }
+
+            let _ = unpersist_model_postgres(&e2e, &driver, model.id);
+            Ok(format!(
+                "PG16 Pass 7 E2E verified: PermGraph -> Snippet -> MV({}) -> Sandboxed(950.0) -> EXPLAIN(cost={:.2}, time={:.2}ms) -> Lineage(3 impacted)",
+                persisted.view_name,
+                exp.total_cost,
+                exp.actual_time_ms.unwrap_or(0.0)
+            ))
         },
     ));
 

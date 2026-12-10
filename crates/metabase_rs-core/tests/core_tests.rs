@@ -4345,4 +4345,406 @@ proptest! {
             Err(QueryError::Forbidden(_))
         ));
     }
+
+    #[test]
+    fn prop_explain_filter_parser_and_snippet_parser_never_panic(
+        raw_filter in ".{0,80}",
+        raw_tpl in ".{0,80}",
+        col_ident in "[a-z][a-z0-9_]{1,14}",
+        literal_val in "[a-zA-Z0-9_ '-]{0,20}",
+    ) {
+        use metabase_rs_core::{
+            extract_filter_columns, format_sql_literal, parse_snippet_invocation,
+            validate_persist_schema, SqlValue,
+        };
+        let _ = extract_filter_columns(&raw_filter, "orders", Some("o"));
+        let _ = parse_snippet_invocation(&raw_tpl);
+        let _ = validate_persist_schema(&raw_tpl);
+
+        // Structured filter expression must deterministically extract the filtered column.
+        let escaped = literal_val.replace('\'', "''");
+        let pg_filter = format!("({col_ident} = '{escaped}'::text)");
+        let cols = extract_filter_columns(&pg_filter, "orders", None);
+        if !matches!(
+            col_ident.as_str(),
+            "and" | "or" | "not" | "is" | "in" | "as" | "to" | "on" | "by" | "all" | "any"
+                | "null" | "true" | "false" | "text" | "date" | "int" | "real" | "bool" | "uuid"
+                | "case" | "when" | "then" | "else" | "end" | "like" | "from" | "cast" | "some"
+                | "int4" | "int8" | "json" | "jsonb" | "float" | "ilike" | "where" | "bigint"
+                | "select" | "exists" | "bpchar" | "double" | "varchar" | "numeric"
+                | "decimal" | "boolean" | "similar" | "between" | "integer" | "varying"
+                | "interval" | "character" | "precision" | "timestamp" | "timestamptz"
+        ) {
+            prop_assert!(cols.contains(&col_ident));
+        }
+
+        // DDL literal formatting always escapes single quotes cleanly and never panics.
+        let lit = format_sql_literal(&SqlValue::Text(literal_val.clone()), Dialect::Postgres)
+            .expect("format text literal");
+        prop_assert!(lit.starts_with('\'') && lit.ends_with('\''));
+        let inner = &lit[1..lit.len() - 1];
+        prop_assert_eq!(inner.replace("''", "'"), literal_val);
+    }
+}
+
+#[test]
+fn test_pass7_explain_advisor_model_persistence_snippets_lineage_and_perm_graph() {
+    use metabase_rs_core::{
+        build_lineage_graph, expand_sql_snippets_map, get_collection_permission_graph,
+        inline_sql_literals_for_ddl, parse_postgres_explain_json, persist_model_sqlite,
+        refresh_model_sqlite, update_collection_permission_graph, AddDashcardInput,
+        AlertChannelType, AlertConditionType, CompiledSql, CreateAlertInput, CreateCardInput,
+        CreateDashboardInput, CreateSnippetInput, GoalComparison, SqlValue, TableSandboxPolicy,
+        UpdatePermissionGraphInput,
+    };
+
+    // 1. PostgreSQL JSON plan parsing + Seq Scan index advisor
+    let pg_plan = json!([{
+        "Plan": {
+            "Node Type": "Hash Join",
+            "Startup Cost": 12.5,
+            "Total Cost": 485.25,
+            "Plan Rows": 120,
+            "Actual Rows": 118,
+            "Actual Total Time": 4.21,
+            "Plans": [
+                {
+                    "Node Type": "Seq Scan",
+                    "Relation Name": "orders",
+                    "Alias": "o",
+                    "Startup Cost": 0.0,
+                    "Total Cost": 420.0,
+                    "Plan Rows": 120,
+                    "Actual Rows": 118,
+                    "Filter": "((o.status = 'paid'::text) AND (o.tenant_id = $1))",
+                    "Rows Removed by Filter": 9882
+                }
+            ]
+        },
+        "Planning Time": 0.18,
+        "Execution Time": 4.45
+    }]);
+    let summary = parse_postgres_explain_json(
+        &pg_plan,
+        "SELECT * FROM orders o WHERE o.status = 'paid'",
+        true,
+        true,
+    )
+    .expect("parse pg explain");
+    assert!((summary.total_cost - 485.25).abs() < 1e-6);
+    assert_eq!(summary.actual_time_ms, Some(4.45));
+    assert_eq!(summary.seq_scans.len(), 1);
+    assert_eq!(summary.index_recommendations.len(), 1);
+    assert_eq!(summary.index_recommendations[0].table, "orders");
+    assert_eq!(
+        summary.index_recommendations[0].columns,
+        vec!["status", "tenant_id"]
+    );
+    assert!(summary.index_recommendations[0]
+        .create_index_sql
+        .contains("CREATE INDEX"));
+
+    // 2. DDL literal inlining SQLi safety
+    let ddl_sql = inline_sql_literals_for_ddl(&CompiledSql {
+        dialect: Dialect::Postgres,
+        sql: r#"SELECT * FROM "orders" WHERE "note" = $1 AND "revenue" >= $2"#.into(),
+        params: vec![
+            SqlValue::Text("O'Reilly'; DROP TABLE orders; --".into()),
+            SqlValue::Float(100.5),
+        ],
+    })
+    .expect("inline ddl");
+    assert!(ddl_sql.contains("'O''Reilly''; DROP TABLE orders; --'"));
+    assert!(ddl_sql.contains("100.5"));
+
+    // 3. SQL Snippets cycle guard + parameter scoping
+    let mut snips = BTreeMap::new();
+    snips.insert("Base".into(), "revenue >= {{min_amt}}".into());
+    snips.insert("CycleA".into(), "{{snippet: CycleB}}".into());
+    snips.insert("CycleB".into(), "{{snippet: CycleA}}".into());
+    let scoped = expand_sql_snippets_map(
+        "SELECT * FROM orders WHERE ({{snippet: Base | min_amt=q1_min}}) OR ({{snippet: Base | min_amt=q2_min}})",
+        &snips,
+    )
+    .expect("scoped expand");
+    assert_eq!(
+        scoped,
+        "SELECT * FROM orders WHERE (revenue >= {{q1_min}}) OR (revenue >= {{q2_min}})"
+    );
+    assert!(matches!(
+        expand_sql_snippets_map("SELECT * FROM orders WHERE {{snippet: CycleA}}", &snips),
+        Err(QueryError::InvalidNativeTemplate(_))
+    ));
+
+    // 4. Live SQLite model materialization + refresh + strict row/field sandboxing + lineage + permission graph
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT, status TEXT, amount REAL, secret_cost REAL);
+             INSERT INTO orders VALUES
+               (1, 'acme', 'paid', 200.0, 50.0),
+               (2, 'acme', 'paid', 300.0, 70.0),
+               (3, 'globex', 'paid', 800.0, 200.0);",
+        )
+        .expect("seed");
+
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("Pass7 DB", ":memory:")
+        .expect("db");
+    let _ = catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let admin = catalog
+        .ensure_admin_user("admin@p7.local", "pw")
+        .expect("admin");
+    let grp_acme = catalog.create_group("Acme Team").expect("grp");
+    let grp_other = catalog.create_group("Other Team").expect("grp2");
+    let u_acme = catalog
+        .create_user("acme@p7.local", "A", "U", "pw", false)
+        .expect("ua");
+    let u_other = catalog
+        .create_user("other@p7.local", "O", "U", "pw", false)
+        .expect("uo");
+    catalog
+        .add_user_to_group(u_acme.id, grp_acme.id)
+        .expect("mem");
+    catalog
+        .add_user_to_group(u_other.id, grp_other.id)
+        .expect("mem2");
+    let u_acme = catalog.get_user(u_acme.id).expect("ua2");
+    let u_other = catalog.get_user(u_other.id).expect("uo2");
+    catalog
+        .set_user_attribute(u_acme.id, "tenant_id", "acme")
+        .expect("attr");
+    catalog
+        .set_table_permission(grp_acme.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp_acme.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "id".into(),
+                "tenant_id".into(),
+                "status".into(),
+                "amount".into(),
+            ]),
+        })
+        .expect("sb");
+
+    // Hierarchical Collection Permission Graph
+    let root_fin = catalog
+        .create_collection("Finance", None, None, None)
+        .expect("c1");
+    let child_q4 = catalog
+        .create_collection("Finance Q4", None, None, Some(root_fin.id))
+        .expect("c2");
+    let g0 = get_collection_permission_graph(&catalog).expect("graph0");
+    let mut upd_groups = BTreeMap::new();
+    let mut all_users_m = BTreeMap::new();
+    all_users_m.insert(root_fin.id.to_string(), "none".into());
+    let mut acme_m = BTreeMap::new();
+    acme_m.insert(root_fin.id.to_string(), "read".into());
+    upd_groups.insert("1".into(), all_users_m);
+    upd_groups.insert(grp_acme.id.to_string(), acme_m);
+    let g1 = update_collection_permission_graph(
+        &catalog,
+        &UpdatePermissionGraphInput {
+            revision: g0.revision,
+            groups: upd_groups.clone(),
+        },
+    )
+    .expect("graph1");
+    assert_eq!(g1.revision, g0.revision + 1);
+    assert_eq!(
+        g1.groups[&grp_acme.id.to_string()][&child_q4.id.to_string()],
+        "read"
+    );
+    assert_eq!(
+        g1.groups[&grp_other.id.to_string()][&child_q4.id.to_string()],
+        "none"
+    );
+    // Stale revision must fail with Conflict
+    assert!(matches!(
+        update_collection_permission_graph(
+            &catalog,
+            &UpdatePermissionGraphInput {
+                revision: g0.revision,
+                groups: upd_groups,
+            },
+        ),
+        Err(QueryError::Conflict(_))
+    ));
+    assert!(catalog
+        .authorize_collection_access(Some(&u_acme), Some(child_q4.id), PermissionLevel::Read)
+        .is_ok());
+    assert!(matches!(
+        catalog.authorize_collection_access(
+            Some(&u_acme),
+            Some(child_q4.id),
+            PermissionLevel::Write
+        ),
+        Err(QueryError::Forbidden(_))
+    ));
+    assert!(matches!(
+        catalog.authorize_collection_access(
+            Some(&u_other),
+            Some(child_q4.id),
+            PermissionLevel::Read
+        ),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Create Saved Model in Finance Q4 + Persist + Refresh + Verify Zero Sandbox Bypass
+    let model = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Paid Orders Model".into(),
+                description: None,
+                collection_id: Some(child_q4.id),
+                database_id: Some(db.id),
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "filter": ["=", ["field", "status"], "paid"]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            Some(admin.id),
+        )
+        .expect("model");
+    let persisted = persist_model_sqlite(&catalog, &engine, model.id).expect("persist");
+    assert_eq!(persisted.row_count, 3);
+
+    // Downstream query routes to persisted table AND enforces tenant sandbox!
+    let q_model = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", model.id),
+            "aggregation": [["sum", ["field", "amount"]]]
+        }
+    });
+    let prep_acme = catalog
+        .authorize_and_prepare_query(Some(&u_acme), db.id, &q_model, Dialect::Sqlite)
+        .expect("prep acme");
+    assert_eq!(prep_acme.used_persisted_models, vec![model.id]);
+    assert!(prep_acme.compiled.sql.contains(&persisted.view_name));
+    let ds_acme = engine
+        .execute_compiled(&prep_acme.compiled)
+        .expect("exec acme");
+    assert_eq!(ds_acme.data.rows, vec![vec![json!(500.0)]]);
+
+    // Disallowed field `secret_cost` blocked even on persisted model!
+    let evil_q = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {
+            "source-table": format!("card__{}", model.id),
+            "fields": [["field", "secret_cost"]]
+        }
+    });
+    assert!(matches!(
+        catalog.authorize_and_prepare_query(Some(&u_acme), db.id, &evil_q, Dialect::Sqlite),
+        Err(QueryError::Forbidden(_))
+    ));
+
+    // Insert new row + refresh persisted model -> picks up fresh row!
+    engine
+        .execute_batch("INSERT INTO orders VALUES (4, 'acme', 'paid', 150.0, 30.0);")
+        .expect("insert");
+    let refreshed = refresh_model_sqlite(&catalog, &engine, model.id).expect("refresh");
+    assert_eq!(refreshed.row_count, 4);
+    let ds_acme2 = engine
+        .execute_compiled(&prep_acme.compiled)
+        .expect("exec acme 2");
+    assert_eq!(ds_acme2.data.rows, vec![vec![json!(650.0)]]);
+
+    // Data Lineage & Column Impact Analysis
+    let card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Revenue Card".into(),
+                description: None,
+                collection_id: Some(child_q4.id),
+                database_id: Some(db.id),
+                dataset_query: q_model,
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )
+        .expect("card");
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Exec Board".into(),
+                description: None,
+                collection_id: Some(child_q4.id),
+                parameters: vec![],
+            },
+            Some(admin.id),
+        )
+        .expect("dash");
+    catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: card.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc");
+    let _alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Revenue Alert".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Rows,
+                goal_value: None,
+                goal_comparison: GoalComparison::AboveOrEqual,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "https://hooks.example.org/ops".into(),
+                enabled: true,
+                cron_schedule: None,
+                attachment_format: None,
+            },
+            Some(admin.id),
+        )
+        .expect("alert");
+    let _snip = catalog
+        .create_snippet(
+            &CreateSnippetInput {
+                name: "Paid Orders".into(),
+                description: None,
+                content: "status = 'paid'".into(),
+                collection_id: Some(child_q4.id),
+            },
+            Some(admin.id),
+        )
+        .expect("snip");
+
+    let lineage = build_lineage_graph(&catalog, Some(&admin)).expect("lineage");
+    assert!(!lineage.has_cycles);
+    let impact = lineage.query_impact("orders", Some("amount"), Some(db.id));
+    assert_eq!(impact.impacted_models.len(), 1);
+    assert_eq!(impact.impacted_cards.len(), 1);
+    assert_eq!(impact.impacted_dashboards.len(), 1);
+    assert_eq!(impact.impacted_alerts.len(), 1);
+    assert_eq!(impact.total_impacted, 4);
 }

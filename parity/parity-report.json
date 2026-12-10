@@ -1,18 +1,18 @@
 {
   "repo": "metabase-rs",
   "upstream": "metabase/metabase (Clojure/JVM)",
-  "passed": 154,
-  "total": 154,
+  "passed": 184,
+  "total": 184,
   "pass_rate_pct": 100.0,
   "live_oracle": true,
-  "total_elapsed_us": 12705845,
+  "total_elapsed_us": 14626821,
   "cases": [
     {
       "id": "01_mbql_aggregation",
       "category": "MBQL Compile",
       "description": "MBQL parameterized filter + group-by + count/sum + order-by + limit -> PostgreSQL",
       "passed": true,
-      "elapsed_us": 335,
+      "elapsed_us": 384,
       "detail": "SELECT \"country\", COUNT(*) AS \"count\", SUM(\"total\") AS \"sum\" FROM \"orders\" WHERE \"status\" = $... [params: 1]"
     },
     {
@@ -20,7 +20,7 @@
       "category": "Native SQL",
       "description": "Native SQL optional clauses [[...]] with bound vs unbound variables",
       "passed": true,
-      "elapsed_us": 63,
+      "elapsed_us": 70,
       "detail": "SELECT id, amount FROM invoices WHERE 1=1 AND status = $1 [params: 1]"
     },
     {
@@ -28,7 +28,7 @@
       "category": "Multi-Dialect",
       "description": "Multi-dialect MBQL compilation (PostgreSQL $1, SQLite ?, MySQL backticks + ?)",
       "passed": true,
-      "elapsed_us": 106,
+      "elapsed_us": 112,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -36,7 +36,7 @@
       "category": "MBQL Joins",
       "description": "All join strategies (left/inner/right/full), join aliases, and compound conditions",
       "passed": true,
-      "elapsed_us": 4237,
+      "elapsed_us": 137,
       "detail": "SELECT \"orders\".\"id\", \"u\".\"email\", \"sub\".\"plan\", \"cpn\".\"code\", \"reg\".\"region_name\" FROM \"orde... [params: 2]"
     },
     {
@@ -44,7 +44,7 @@
       "category": "MBQL Subqueries",
       "description": "Multi-level nested source-query pipeline with left-to-right parameter ordering",
       "passed": true,
-      "elapsed_us": 200,
+      "elapsed_us": 184,
       "detail": "dialects OK: postgres(3 params), sqlite(3 params)"
     },
     {
@@ -52,7 +52,7 @@
       "category": "MBQL Filters",
       "description": "All filter operators (=, IN, !=, <, <=, >, >=, between, is-null, not-null, contains/starts/ends, and/or/not)",
       "passed": true,
-      "elapsed_us": 123,
+      "elapsed_us": 132,
       "detail": "SELECT \"id\", \"email\" FROM \"customers\" WHERE (\"tier\" IN ($1, $2) AND \"region\" != $3 AND \"churn... [params: 14]"
     },
     {
@@ -60,7 +60,7 @@
       "category": "Security / SQLi",
       "description": "Adversarial SQL-injection payloads safely bound as parameters across all 3 dialects",
       "passed": true,
-      "elapsed_us": 65,
+      "elapsed_us": 68,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -68,7 +68,7 @@
       "category": "Temporal Bucketing",
       "description": "Temporal breakouts (day, week, month, quarter, year) across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 273,
+      "elapsed_us": 306,
       "detail": "15 dialect compilations verified"
     },
     {
@@ -76,7 +76,7 @@
       "category": "Aggregations",
       "description": "count, sum, avg, min, max, distinct, cum-sum, cum-count, and aggregation-options display names",
       "passed": true,
-      "elapsed_us": 93,
+      "elapsed_us": 97,
       "detail": "SELECT \"country\", COUNT(*) AS \"Orders\", SUM(\"revenue\") AS \"Total Revenue\", AVG(\"revenue\") AS ... [params: 0]"
     },
     {
@@ -84,7 +84,7 @@
       "category": "Expressions",
       "description": "Custom calculated expressions (+, -, *, /) in fields, filters, and order-by across 3 dialects",
       "passed": true,
-      "elapsed_us": 287,
+      "elapsed_us": 309,
       "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
     },
     {
@@ -92,7 +92,7 @@
       "category": "Native SQL",
       "description": "Multi-variable optional clauses (drop if any var missing), type coercion (number/text/date), SQLi safety",
       "passed": true,
-      "elapsed_us": 204,
+      "elapsed_us": 220,
       "detail": "4 native template scenarios verified"
     },
     {
@@ -100,7 +100,7 @@
       "category": "Live Execution",
       "description": "Live SQLite MBQL rollup verifying exact /api/dataset rows, cols, types, row_count, status",
       "passed": true,
-      "elapsed_us": 1993,
+      "elapsed_us": 820,
       "detail": "status=completed, rows=2, cols=4"
     },
     {
@@ -108,7 +108,7 @@
       "category": "Live Execution",
       "description": "Live SQLite join + calculated profit expression + custom display name totals",
       "passed": true,
-      "elapsed_us": 2680,
+      "elapsed_us": 591,
       "detail": "status=completed, rows=2, cols=3"
     },
     {
@@ -116,7 +116,7 @@
       "category": "Live Execution",
       "description": "Live SQLite nested source-query + month breakout + cum-sum & cum-count running totals",
       "passed": true,
-      "elapsed_us": 597,
+      "elapsed_us": 568,
       "detail": "status=completed, rows=3, cols=4"
     },
     {
@@ -124,7 +124,7 @@
       "category": "Live Execution",
       "description": "Live SQLite native SQL optional multi-var clauses, type coercion, and SQLi defense",
       "passed": true,
-      "elapsed_us": 454,
+      "elapsed_us": 489,
       "detail": "2 live SQLite checks verified (2 rows)"
     },
     {
@@ -132,7 +132,7 @@
       "category": "Export Parity",
       "description": "Live SQLite RFC 4180 CSV (/api/dataset/csv) and row-object JSON (/api/dataset/json) export parity",
       "passed": true,
-      "elapsed_us": 426,
+      "elapsed_us": 472,
       "detail": "status=completed, rows=2, cols=4"
     },
     {
@@ -140,7 +140,7 @@
       "category": "Expressions",
       "description": "MBQL case (multi-branch + default) and coalesce expressions across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 196,
+      "elapsed_us": 171,
       "detail": "dialects OK: mysql(6 params), postgres(6 params), sqlite(6 params)"
     },
     {
@@ -148,7 +148,7 @@
       "category": "Expressions",
       "description": "MBQL concat, substring, upper, lower, trim expressions across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 100,
+      "elapsed_us": 109,
       "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
     },
     {
@@ -156,7 +156,7 @@
       "category": "Temporal Math",
       "description": "MBQL datetime-diff (day, month) across PostgreSQL, SQLite, and MySQL TIMESTAMPDIFF",
       "passed": true,
-      "elapsed_us": 112,
+      "elapsed_us": 126,
       "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
     },
     {
@@ -164,7 +164,7 @@
       "category": "Relative Dates",
       "description": "MBQL time-interval relative date filters (-30 day, current month) across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 104,
+      "elapsed_us": 116,
       "detail": "6 dialect compilations verified"
     },
     {
@@ -172,7 +172,7 @@
       "category": "Multi-Stage CTE",
       "description": "3-stage MBQL pipeline compiling to SQL WITH stage_0, stage_1 CTEs across all 3 dialects",
       "passed": true,
-      "elapsed_us": 225,
+      "elapsed_us": 236,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -180,7 +180,7 @@
       "category": "Window Functions",
       "description": "Window functions (cum-sum, cum-count) with monthly temporal breakouts across PostgreSQL, SQLite, MySQL",
       "passed": true,
-      "elapsed_us": 123,
+      "elapsed_us": 138,
       "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
     },
     {
@@ -188,7 +188,7 @@
       "category": "Drill-Through",
       "description": "Drill-through filter composition + does-not-contain and not-empty operators",
       "passed": true,
-      "elapsed_us": 81,
+      "elapsed_us": 89,
       "detail": "SELECT \"plan\", COUNT(*) AS \"count\" FROM \"customers\" WHERE ((\"email\" IS NOT NULL AND \"email\" !... [params: 2]"
     },
     {
@@ -196,7 +196,7 @@
       "category": "Live Execution",
       "description": "Live SQLite execution of case, coalesce, concat, substring, and datetime-diff expressions",
       "passed": true,
-      "elapsed_us": 573,
+      "elapsed_us": 619,
       "detail": "status=completed, rows=3, cols=5"
     },
     {
@@ -204,7 +204,7 @@
       "category": "Live Execution",
       "description": "Live SQLite execution of time-interval (current month, last 30 days) relative date filters",
       "passed": true,
-      "elapsed_us": 443,
+      "elapsed_us": 498,
       "detail": "2 live SQLite checks verified (4 rows)"
     },
     {
@@ -212,7 +212,7 @@
       "category": "Live Execution",
       "description": "Live SQLite 2-stage MBQL CTE pipeline combining aggregation, filtering, and cum-sum windowing",
       "passed": true,
-      "elapsed_us": 2356,
+      "elapsed_us": 577,
       "detail": "status=completed, rows=2, cols=3"
     },
     {
@@ -220,7 +220,7 @@
       "category": "Export Parity",
       "description": "Live SQLite deterministic OpenXML .xlsx ZIP export with XML escaping and typed cells",
       "passed": true,
-      "elapsed_us": 1400,
+      "elapsed_us": 1392,
       "detail": "status=completed, rows=2, cols=3"
     },
     {
@@ -228,7 +228,7 @@
       "category": "Catalog & Schema",
       "description": "Auto-introspection of SQLite schema verifying PK, FK target, Currency, CreationTimestamp, Category, Email",
       "passed": true,
-      "elapsed_us": 7032,
+      "elapsed_us": 5557,
       "detail": "2 tables introspected, 9 semantic types verified"
     },
     {
@@ -236,7 +236,7 @@
       "category": "Auth & Sessions",
       "description": "Salted PBKDF2-HMAC-SHA256 password hashing, login auth, X-Metabase-Session lookup, and revocation",
       "passed": true,
-      "elapsed_us": 1192430,
+      "elapsed_us": 747349,
       "detail": "salted PBKDF2-HMAC-SHA256 + session lifecycle verified"
     },
     {
@@ -244,7 +244,7 @@
       "category": "RBAC Security",
       "description": "Table-level read/write/deny RBAC enforcement on MBQL, JOINs, native SQL, DDL, and stacked queries",
       "passed": true,
-      "elapsed_us": 183030,
+      "elapsed_us": 114074,
       "detail": "7 RBAC policy checks verified"
     },
     {
@@ -252,7 +252,7 @@
       "category": "Cards & Dashboards",
       "description": "Collections, Cards, Dashboards, layout grid, and dashboard parameter mappings on live SQLite queries",
       "passed": true,
-      "elapsed_us": 175393,
+      "elapsed_us": 132339,
       "detail": "collection+card+dashboard persisted, parameterized exec returned 2 rows"
     },
     {
@@ -260,7 +260,7 @@
       "category": "Cache & ID Resolution",
       "description": "Catalog numeric table/field ID resolution and in-memory LRU TTL query cache hit/eviction parity",
       "passed": true,
-      "elapsed_us": 5165,
+      "elapsed_us": 3277,
       "detail": "numeric IDs resolved (3 rows), LRU cache hits=2 evictions=1"
     },
     {
@@ -268,7 +268,7 @@
       "category": "PostgreSQL Driver",
       "description": "PostgreSQL type-to-Metabase mapping and binary NUMERIC/DATE/TIMESTAMP/UUID wire codec roundtrips",
       "passed": true,
-      "elapsed_us": 188,
+      "elapsed_us": 111,
       "detail": "30 PostgreSQL type mappings & binary wire codecs verified"
     },
     {
@@ -276,7 +276,7 @@
       "category": "Multi-DB Catalog",
       "description": "PostgreSQL URI/details parsing, safe libpq connstr building, and SQLite + PostgreSQL multi-DB catalog",
       "passed": true,
-      "elapsed_us": 4835,
+      "elapsed_us": 3370,
       "detail": "PostgresConfig URI/details + SQLite/Postgres multi-DB catalog verified"
     },
     {
@@ -284,7 +284,7 @@
       "category": "Row-Level Sandbox",
       "description": "Automatic tenant_id row-level filter injection into MBQL queries, joins, CTEs, and cache-key isolation",
       "passed": true,
-      "elapsed_us": 723822,
+      "elapsed_us": 465519,
       "detail": "MBQL row-level sandboxing isolated acme/globex/admin + fail-closed missing attribute"
     },
     {
@@ -292,7 +292,7 @@
       "category": "Row-Level Sandbox",
       "description": "Parameterized subquery wrapping of Native SQL (WHERE tenant_id = $N / ?) resisting OR 1=1 escapes",
       "passed": true,
-      "elapsed_us": 322081,
+      "elapsed_us": 206637,
       "detail": "Wrapped Native SQL ($N & ?) blocked OR 1=1 bypass across tenants"
     },
     {
@@ -300,7 +300,7 @@
       "category": "Field-Level Sandbox",
       "description": "Column-level visibility whitelist blocking restricted fields and narrowing implicit SELECT *",
       "passed": true,
-      "elapsed_us": 155116,
+      "elapsed_us": 98404,
       "detail": "Field-level sandbox blocked salary/ssn and narrowed SELECT * to 3 allowed columns"
     },
     {
@@ -308,7 +308,7 @@
       "category": "Alerts & Pulses",
       "description": "Saved Card rows > 0 alert threshold evaluator delivering JSON notifications to a recording sink",
       "passed": true,
-      "elapsed_us": 148002,
+      "elapsed_us": 119133,
       "detail": "rows > 0 alert triggered & delivered (1 notification), 0-row alert suppressed"
     },
     {
@@ -316,7 +316,7 @@
       "category": "Alerts & Pulses",
       "description": "Saved Card goal_value alert comparisons (above, above_or_equal, below, equal) and suppression",
       "passed": true,
-      "elapsed_us": 151694,
+      "elapsed_us": 90924,
       "detail": "goal_value alert verified (observed=Some(11000.0), above=triggered, below=suppressed)"
     },
     {
@@ -324,7 +324,7 @@
       "category": "Saved Models",
       "description": "Saved Model (is_model=true) referenced via source-table card__<id> expanded into nested source-query",
       "passed": true,
-      "elapsed_us": 186676,
+      "elapsed_us": 97149,
       "detail": "Saved Model card__1 expanded to nested source-query (3 rows exact)"
     },
     {
@@ -332,7 +332,7 @@
       "category": "Audit Log",
       "description": "Persistent audit_log tracking logins, allowed queries, RBAC denials, DB registration, and alerts",
       "passed": true,
-      "elapsed_us": 181035,
+      "elapsed_us": 111572,
       "detail": "3 persistent audit events recorded & retrieved in reverse-chronological order"
     },
     {
@@ -340,7 +340,7 @@
       "category": "PostgreSQL Dialect",
       "description": "PostgreSQL MBQL compilation of ILIKE, DATE_TRUNC('month', ...), INTERVAL, and CAST($N AS DATE)",
       "passed": true,
-      "elapsed_us": 143,
+      "elapsed_us": 130,
       "detail": "SELECT DATE_TRUNC('month', \"created_at\") AS \"created_at\", COUNT(*) AS \"count\", SUM(\"revenue\")... [params: 3]"
     },
     {
@@ -348,7 +348,7 @@
       "category": "PostgreSQL Dialect",
       "description": "PostgreSQL multi-stage CTE + INNER JOIN + CASE/COALESCE + SUM() OVER() window compilation",
       "passed": true,
-      "elapsed_us": 185,
+      "elapsed_us": 114,
       "detail": "WITH \"stage_0\" AS (SELECT DATE_TRUNC('month', \"orders\".\"created_at\") AS \"created_at\", CASE WH... [params: 5]"
     },
     {
@@ -356,7 +356,7 @@
       "category": "PostgreSQL Dialect",
       "description": "PostgreSQL native SQL $1..$N parameter binding, multi-var optional blocks, coercion & SQLi safety",
       "passed": true,
-      "elapsed_us": 227,
+      "elapsed_us": 103,
       "detail": "3 native template scenarios verified"
     },
     {
@@ -364,7 +364,7 @@
       "category": "Sandboxed Exports",
       "description": "Tenant-sandboxed CSV, JSON, and OpenXML XLSX exports never leaking restricted columns or foreign rows",
       "passed": true,
-      "elapsed_us": 157989,
+      "elapsed_us": 111073,
       "detail": "Sandboxed CSV, JSON, and XLSX exports strictly isolated to acme allowed fields"
     },
     {
@@ -372,7 +372,7 @@
       "category": "End-to-End BI",
       "description": "Full BI pipeline: multi-DB catalog, saved model, derived card, dashboard params, alert & audit trail",
       "passed": true,
-      "elapsed_us": 170407,
+      "elapsed_us": 119204,
       "detail": "Model -> Card -> Dashboard param (US=2200.0) -> Goal Alert -> Audit Log verified"
     },
     {
@@ -380,7 +380,7 @@
       "category": "Expressions",
       "description": "MBQL regex-match-first parameterized extraction across PostgreSQL, SQLite, and MySQL",
       "passed": true,
-      "elapsed_us": 111,
+      "elapsed_us": 115,
       "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
     },
     {
@@ -388,7 +388,7 @@
       "category": "Temporal Math",
       "description": "MBQL datetime-add, datetime-subtract, and datediff alias across PostgreSQL, SQLite, and MySQL",
       "passed": true,
-      "elapsed_us": 196,
+      "elapsed_us": 181,
       "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
     },
     {
@@ -396,7 +396,7 @@
       "category": "Window Functions",
       "description": "MBQL offset window function (LAG/LEAD) combined with cum-sum across PostgreSQL, SQLite, and MySQL",
       "passed": true,
-      "elapsed_us": 273,
+      "elapsed_us": 315,
       "detail": "dialects OK: mysql(1 params), postgres(1 params), sqlite(1 params)"
     },
     {
@@ -404,7 +404,7 @@
       "category": "Live Execution",
       "description": "Live SQLite execution of offset (LAG/LEAD), datetime-add, and datediff expressions",
       "passed": true,
-      "elapsed_us": 814,
+      "elapsed_us": 862,
       "detail": "2 live SQLite checks verified (4 rows)"
     },
     {
@@ -412,7 +412,7 @@
       "category": "Native SQL",
       "description": "Native SQL Field Filters (type=dimension: IN, between, contains/ILIKE, unbound 1=1) with SQLi safety",
       "passed": true,
-      "elapsed_us": 259,
+      "elapsed_us": 393,
       "detail": "3 native template scenarios verified"
     },
     {
@@ -420,7 +420,7 @@
       "category": "Live Execution",
       "description": "Live SQLite execution of Native SQL Field Filters with parameter targets & optional clauses",
       "passed": true,
-      "elapsed_us": 609,
+      "elapsed_us": 561,
       "detail": "2 live SQLite checks verified (3 rows)"
     },
     {
@@ -428,7 +428,7 @@
       "category": "Transitive Sandbox",
       "description": "Multi-level nested card__<id> SQL CTE models inheriting transitive row-level & field-level sandboxing",
       "passed": true,
-      "elapsed_us": 603335,
+      "elapsed_us": 289126,
       "detail": "2-level CTE models (WITH card__1, card__2) enforced transitive row+field sandboxes"
     },
     {
@@ -436,7 +436,7 @@
       "category": "Transitive Sandbox",
       "description": "Native SQL Saved Model compiled as CTE with transitive row-level & field-level sandbox enforcement",
       "passed": true,
-      "elapsed_us": 426704,
+      "elapsed_us": 365977,
       "detail": "Native SQL model CTE card__1 inherited transitive row+field sandbox"
     },
     {
@@ -444,7 +444,7 @@
       "category": "Drill-Through",
       "description": "Interactive drill-through API: zoom-time-bucket, cell-filter, and view-underlying live execution",
       "passed": true,
-      "elapsed_us": 819,
+      "elapsed_us": 918,
       "detail": "ZoomTimeBucket (2 days) + CellFilter (2 months) + ViewUnderlying (1 row) verified"
     },
     {
@@ -452,7 +452,7 @@
       "category": "Cache Security",
       "description": "Deterministic SHA-256 tenant/sandbox cache key isolation, TTL expiry, and explicit DB invalidation",
       "passed": true,
-      "elapsed_us": 350112,
+      "elapsed_us": 281008,
       "detail": "SHA-256 tenant cache keys isolated Group A/B + explicit DB invalidation removed 2 entries"
     },
     {
@@ -460,7 +460,7 @@
       "category": "Export Security",
       "description": "CSV and OpenXML XLSX formula-injection neutralization (=, +, -, @, \\t, \\r) preserving numeric cells",
       "passed": true,
-      "elapsed_us": 1185,
+      "elapsed_us": 879,
       "detail": "CSV & XLSX neutralized =/+/-/@/\\t formula payloads while preserving numeric -42.5"
     },
     {
@@ -468,7 +468,7 @@
       "category": "Security / SQLi",
       "description": "SQLi torture: NUL-byte rejection, join-alias validation, quoted-alias comma joins & PG COPY/DO/SET blocks",
       "passed": true,
-      "elapsed_us": 102,
+      "elapsed_us": 86,
       "detail": "NUL-byte, ghost join-alias, SQLi as-of, quoted-alias comma-join & COPY/DO/SET blocked"
     },
     {
@@ -476,7 +476,7 @@
       "category": "Auth Security",
       "description": "SHA-256 constant-time session token hashing, zero-TTL expiry, bulk revocation & account deactivation",
       "passed": true,
-      "elapsed_us": 573795,
+      "elapsed_us": 434326,
       "detail": "SHA-256 constant-time session hash, exact TTL expiry, bulk revocation & disable verified"
     },
     {
@@ -484,7 +484,7 @@
       "category": "RBAC Security",
       "description": "Horizontal privilege escalation defense across private/personal collections and nested model references",
       "passed": true,
-      "elapsed_us": 332215,
+      "elapsed_us": 208213,
       "detail": "Group A blocked from Group B private/personal collections & card__<id> model; Group B OK"
     },
     {
@@ -492,7 +492,7 @@
       "category": "DoS Hardening",
       "description": "Strict pre-parse JSON nesting depth validation rejecting deeply nested JSON bombs (> 32 levels)",
       "passed": true,
-      "elapsed_us": 12,
+      "elapsed_us": 8,
       "detail": "JSON depth 32 accepted, depth 33 rejected pre-parse"
     },
     {
@@ -500,7 +500,7 @@
       "category": "PostgreSQL Dialect",
       "description": "PostgreSQL compilation of CASE breakout + cum-sum + offset (LAG) with deterministic $1..$N parameter reuse",
       "passed": true,
-      "elapsed_us": 142,
+      "elapsed_us": 94,
       "detail": "SELECT DATE_TRUNC('month', \"order_date\") AS \"order_date\", CASE WHEN \"revenue\" >= $1 THEN $2 E... [params: 4]"
     },
     {
@@ -508,7 +508,7 @@
       "category": "MBQL Conditional Aggs",
       "description": "Multi-dialect count-where & sum-where compilation across PostgreSQL, SQLite, and MySQL",
       "passed": true,
-      "elapsed_us": 152,
+      "elapsed_us": 88,
       "detail": "dialects OK: mysql(2 params), postgres(2 params), sqlite(2 params)"
     },
     {
@@ -516,7 +516,7 @@
       "category": "MBQL Conditional Aggs",
       "description": "Live SQLite execution of count-where, sum-where, and NULLIF-safe share aggregation (including 0-row safety)",
       "passed": true,
-      "elapsed_us": 736,
+      "elapsed_us": 412,
       "detail": "2 live SQLite checks verified (3 rows)"
     },
     {
@@ -524,7 +524,7 @@
       "category": "MBQL Statistical Aggs",
       "description": "Multi-dialect median, percentile (PERCENTILE_CONT), and distinct aggregation compilation",
       "passed": true,
-      "elapsed_us": 157,
+      "elapsed_us": 118,
       "detail": "dialects OK: mysql(0 params), postgres(0 params), sqlite(0 params)"
     },
     {
@@ -532,7 +532,7 @@
       "category": "MBQL HAVING & Stats",
       "description": "Live SQLite continuous median/percentile execution with post-aggregation HAVING filter",
       "passed": true,
-      "elapsed_us": 612,
+      "elapsed_us": 354,
       "detail": "1 live SQLite checks verified (2 rows)"
     },
     {
@@ -540,7 +540,7 @@
       "category": "MBQL HAVING & Stats",
       "description": "Post-aggregation HAVING referencing parameterized count-where & sum-where with exact left-to-right bind order",
       "passed": true,
-      "elapsed_us": 206,
+      "elapsed_us": 100,
       "detail": "dialects OK: postgres(7 params), sqlite(7 params)"
     },
     {
@@ -548,7 +548,7 @@
       "category": "MBQL Multi-Joins",
       "description": "4-table multi-join chain combining LEFT, INNER, RIGHT, and FULL OUTER joins across dialects",
       "passed": true,
-      "elapsed_us": 210,
+      "elapsed_us": 116,
       "detail": "dialects OK: postgres(0 params), sqlite(0 params)"
     },
     {
@@ -556,7 +556,7 @@
       "category": "MBQL Pipelines",
       "description": "Multi-stage CTE pipeline combining sum-where, count-where, HAVING, cum-sum, and offset (LAG) live on SQLite",
       "passed": true,
-      "elapsed_us": 776,
+      "elapsed_us": 468,
       "detail": "1 live SQLite checks verified (3 rows)"
     },
     {
@@ -564,7 +564,7 @@
       "category": "Pivot Tables",
       "description": "Server-side 2D Pivot Table compilation & execution with pivot-grouping bitmasks, row/col subtotals & grand total",
       "passed": true,
-      "elapsed_us": 953,
+      "elapsed_us": 556,
       "detail": "PG GROUPING SETS + SQLite UNION pivot verified (4 detail, 4 subtotals, bitmasks=[0, 1, 2, 3])"
     },
     {
@@ -572,7 +572,7 @@
       "category": "Pivot Tables",
       "description": "Server-side Pivot Table with non-additive COUNT(DISTINCT) and median proving exact subtotal & grand-total math",
       "passed": true,
-      "elapsed_us": 1160,
+      "elapsed_us": 585,
       "detail": "PG GROUPING SETS + SQLite UNION pivot verified (4 detail, 4 subtotals, bitmasks=[0, 1, 2, 3])"
     },
     {
@@ -580,7 +580,7 @@
       "category": "Pivot Tables",
       "description": "Server-side Pivot Table enforcing row-level tenant isolation and blocking hidden columns in breakouts/aggs",
       "passed": true,
-      "elapsed_us": 206949,
+      "elapsed_us": 97029,
       "detail": "Pivot isolated Acme grand total (600.0) & blocked hidden 'cost' column (403)"
     },
     {
@@ -588,7 +588,7 @@
       "category": "CSV Auto-Ingestion",
       "description": "Deterministic CSV schema inference (integer, float, boolean, date, timestamp, text, numeric promotion, leading zeros)",
       "passed": true,
-      "elapsed_us": 202,
+      "elapsed_us": 80,
       "detail": "inferred 7 columns & 3 rows deterministically ([String(\"integer\"), String(\"float\"), String(\"boolean\"), String(\"date\"), String(\"timestamp\"), String(\"text\"), String(\"float\")])"
     },
     {
@@ -596,7 +596,7 @@
       "category": "CSV Auto-Ingestion",
       "description": "RFC 4180 CSV parser (BOM, escaped quotes, embedded newlines) & strict SQL identifier sanitization/deduplication",
       "passed": true,
-      "elapsed_us": 85,
+      "elapsed_us": 40,
       "detail": "sanitized table='t_2025_q1_drop_table_users', cols=[String(\"order_id\"), String(\"note_special\"), String(\"note_special_2\"), String(\"c_123_metric\")], BOM/escaped-quotes/newlines exact"
     },
     {
@@ -604,7 +604,7 @@
       "category": "CSV Auto-Ingestion",
       "description": "CSV upload byte, row, and column caps returning PayloadTooLarge (HTTP 413) on oversized payloads",
       "passed": true,
-      "elapsed_us": 25,
+      "elapsed_us": 11,
       "detail": "byte, row, and column caps all returned PayloadTooLarge (HTTP 413)"
     },
     {
@@ -612,7 +612,7 @@
       "category": "CSV Auto-Ingestion",
       "description": "Transactional CSV-to-SQLite ingestion immediately queryable via MBQL, Native SQL & row/field sandboxing",
       "passed": true,
-      "elapsed_us": 205567,
+      "elapsed_us": 90985,
       "detail": "CSV ingested (3 rows) -> MBQL (2/650.0) + Native SQL (2 rows) + secret_cost blocked (403)"
     },
     {
@@ -620,7 +620,7 @@
       "category": "X-Ray Dashboards",
       "description": "Automatic X-Ray dashboard generator producing KPIs, time-series trend, top-N category breakdown & histogram",
       "passed": true,
-      "elapsed_us": 166213,
+      "elapsed_us": 106766,
       "detail": "X-Ray generated 6 live cards (rows=4, sum=Some(1550.0)) + saved dashboard #1"
     },
     {
@@ -628,7 +628,7 @@
       "category": "X-Ray Dashboards",
       "description": "X-Ray auto-dashboard generator enforcing row-level tenant isolation and excluding restricted sandbox columns",
       "passed": true,
-      "elapsed_us": 186325,
+      "elapsed_us": 119619,
       "detail": "X-Ray enforced Acme row sandbox (2 rows, sum=500.0) & excluded hidden 'cost' column"
     },
     {
@@ -636,7 +636,7 @@
       "category": "Enterprise Audit",
       "description": "Persistent SQLite audit log recording HIT/MISS, sandbox denials & auth failures while redacting all passwords/tokens",
       "passed": true,
-      "elapsed_us": 366098,
+      "elapsed_us": 226398,
       "detail": "Audit trail recorded HIT/denied/auth_failed & redacted 100% of passwords/tokens"
     },
     {
@@ -644,7 +644,7 @@
       "category": "Observability",
       "description": "Prometheus text exposition format (/metrics) with request counters, cache hit ratio, active sessions & latency buckets",
       "passed": true,
-      "elapsed_us": 161,
+      "elapsed_us": 105,
       "detail": "Prometheus 0.0.4 exposition verified (counters, hit_ratio=0.9, active_sessions, latency buckets)"
     },
     {
@@ -652,7 +652,7 @@
       "category": "Security / Sandbox",
       "description": "Field-level sandbox blocks restricted columns referenced inside HAVING, count-where, sum-where, and share",
       "passed": true,
-      "elapsed_us": 259375,
+      "elapsed_us": 127650,
       "detail": "Field-level sandbox blocked hidden 'cost' in HAVING, count-where, sum-where & share"
     },
     {
@@ -660,7 +660,7 @@
       "category": "E2E Pass 5",
       "description": "End-to-end Pass 5 pipeline: CSV upload -> sync -> conditional/HAVING MBQL -> Pivot -> X-Ray -> Audit & Prometheus",
       "passed": true,
-      "elapsed_us": 212063,
+      "elapsed_us": 101032,
       "detail": "E2E Pass 5 verified: CSV(5 rows) -> HAVING(2) -> Pivot(1900.0) -> X-Ray(6 cards) -> Audit/Prom"
     },
     {
@@ -668,7 +668,7 @@
       "category": "Static Embedding",
       "description": "Metabase-compatible HS256 JWT signing & constant-time HMAC verification for dashboard and card resources",
       "passed": true,
-      "elapsed_us": 444,
+      "elapsed_us": 300,
       "detail": "HS256 JWT sign+verify OK for dashboard:7 and card:19"
     },
     {
@@ -676,7 +676,7 @@
       "category": "Security / Embed",
       "description": "Adversarial JWT rejection: alg=none, RS256, expired exp, wrong secret, tampered payload & invalid base64url -> 401",
       "passed": true,
-      "elapsed_us": 340,
+      "elapsed_us": 246,
       "detail": "7 adversarial JWT attacks (expired, wrong secret, alg=none, RS256, tamper, malformed) rejected with 401"
     },
     {
@@ -684,7 +684,7 @@
       "category": "Security / Embed",
       "description": "Mismatched resource type/ID rejected (403) and HTTP query-string override of locked JWT params strictly blocked (403)",
       "passed": true,
-      "elapsed_us": 370,
+      "elapsed_us": 221,
       "detail": "Resource mismatch & locked param overrides rejected (403); unlocked params merged cleanly"
     },
     {
@@ -692,7 +692,7 @@
       "category": "Static Embedding",
       "description": "Live SQLite embedded dashboard executing with locked JWT tenant_id AND underlying row/field sandboxing",
       "passed": true,
-      "elapsed_us": 345503,
+      "elapsed_us": 324488,
       "detail": "Embedded dashboard enforced locked tenant_id (acme=650.0), blocked override & denied hidden secret_cost"
     },
     {
@@ -700,7 +700,7 @@
       "category": "Static Embedding",
       "description": "Live SQLite embedded card with locked JWT parameter, formula-safe CSV/XLSX export & Prometheus :jwt route redaction",
       "passed": true,
-      "elapsed_us": 8727,
+      "elapsed_us": 8054,
       "detail": "Embedded card locked to acme (2 rows), formula-safe CSV/XLSX OK, Prometheus route normalized to :jwt"
     },
     {
@@ -708,7 +708,7 @@
       "category": "Dashboard Filters",
       "description": "Single dashboard date_range (YYYY-MM-DD~YYYY-MM-DD) wired onto MBQL between AND Native SQL Field Filter BETWEEN",
       "passed": true,
-      "elapsed_us": 171718,
+      "elapsed_us": 194635,
       "detail": "Single date_range '2025-01-01~2025-02-15' filtered both MBQL between & Native Field Filter BETWEEN -> FR=500.0"
     },
     {
@@ -716,7 +716,7 @@
       "category": "Dashboard Filters",
       "description": "Multi-parameter dashboard execute (region IN + customer_tier + date_range) across MBQL, Native {{tag}} & Field Filter cards",
       "passed": true,
-      "elapsed_us": 194794,
+      "elapsed_us": 328031,
       "detail": "3 heterogeneous cards (MBQL + Native {{tier}} + Native Field Filters) executed in 1 call"
     },
     {
@@ -724,7 +724,7 @@
       "category": "Cross-Filtering",
       "description": "Dashboard cross-filter click selection propagating across peer cards with exclude_source support",
       "passed": true,
-      "elapsed_us": 164096,
+      "elapsed_us": 228622,
       "detail": "Cross-filter click 'US' filtered peer card to US=150.0 while keeping source card unfiltered (3 rows)"
     },
     {
@@ -732,7 +732,7 @@
       "category": "Dashboard Filters",
       "description": "Dashboard parameter default fallback and open-ended date ranges (YYYY-MM-DD~ and ~YYYY-MM-DD) across MBQL & Native Field Filters",
       "passed": true,
-      "elapsed_us": 199031,
+      "elapsed_us": 206874,
       "detail": "Dashboard default '2025-02-01~' (1050.0) and override '~2025-02-10' (500.0) verified"
     },
     {
@@ -740,7 +740,7 @@
       "category": "Security / Dashboard",
       "description": "Multi-card dashboard execution enforcing private collection RBAC and per-card tenant row/field sandboxing",
       "passed": true,
-      "elapsed_us": 325511,
+      "elapsed_us": 363203,
       "detail": "Dashboard execute enforced Acme sandbox (730.0) & denied private-collection card cleanly"
     },
     {
@@ -748,7 +748,7 @@
       "category": "GitOps YAML",
       "description": "Pure-Rust deterministic YAML emitter/parser lossless roundtrip across nested MBQL ASTs, SQL quotes, comments & sorted keys",
       "passed": true,
-      "elapsed_us": 440,
+      "elapsed_us": 247,
       "detail": "Deterministic YAML roundtrip lossless (513 bytes, sorted keys, comments)"
     },
     {
@@ -756,7 +756,7 @@
       "category": "Security / GitOps",
       "description": "GitOps YAML catalog export strictly omitting/redacting DB passwords, URI credentials, JWT secrets & webhook query tokens",
       "passed": true,
-      "elapsed_us": 9250,
+      "elapsed_us": 4204,
       "detail": "Exported 6 YAML files with 100% DB password, JWT secret & webhook token redaction"
     },
     {
@@ -764,7 +764,7 @@
       "category": "GitOps YAML",
       "description": "GitOps YAML import into fresh SQLite catalog with chained model card__<id> remapping & zero duplicates on 2nd import",
       "passed": true,
-      "elapsed_us": 20401,
+      "elapsed_us": 14842,
       "detail": "Remapped model ref -> card__1, dashcards & alerts OK; 2nd import created 0 duplicates"
     },
     {
@@ -772,7 +772,7 @@
       "category": "Security / GitOps",
       "description": "Strict YAML catalog path confinement blocking ../ traversal, nested escapes, absolute paths & symlinks outside root",
       "passed": true,
-      "elapsed_us": 3175,
+      "elapsed_us": 2805,
       "detail": "Blocked ../ traversal, absolute paths, backslash escapes & malicious manifest.yaml escape"
     },
     {
@@ -780,7 +780,7 @@
       "category": "Scheduled Pulses",
       "description": "Deterministic 5-field UTC cron scheduler (steps, ranges, lists, @hourly/@daily), is_due anti-double-fire & next_fire_after",
       "passed": true,
-      "elapsed_us": 149,
+      "elapsed_us": 96,
       "detail": "UTC 5-field cron (*/15 9-17 * * 1-5, @hourly), anti-double-fire & next_fire_after verified"
     },
     {
@@ -788,7 +788,7 @@
       "category": "Scheduled Pulses",
       "description": "Deterministic Z-score anomaly detector triggering on metric spikes & suppressing stable series",
       "passed": true,
-      "elapsed_us": 8,
+      "elapsed_us": 5,
       "detail": "Z-score anomaly detector: stable z=0.28 (quiet), spike z=197.99 (triggered), flat jump (triggered)"
     },
     {
@@ -796,7 +796,7 @@
       "category": "Scheduled Pulses",
       "description": "Alert/Pulse formatted JSON, formula-safe CSV, and base64 OpenXML XLSX attachment generation",
       "passed": true,
-      "elapsed_us": 779,
+      "elapsed_us": 477,
       "detail": "Generated JSON (49 B), formula-safe CSV (43 B) & base64 XLSX (3648 B)"
     },
     {
@@ -804,7 +804,7 @@
       "category": "Security / SSRF",
       "description": "Strict webhook SSRF guard blocking loopback, RFC1918, cloud metadata, obfuscated hex/dec IPs, CRLF & redacting URL tokens",
       "passed": true,
-      "elapsed_us": 149,
+      "elapsed_us": 94,
       "detail": "SSRF guard blocked 14 attack vectors & redacted webhook URL secrets"
     },
     {
@@ -812,7 +812,7 @@
       "category": "Scheduled Pulses",
       "description": "Scheduled cron-due anomaly pulse executing live SQLite card and delivering CSV/XLSX attachments to HTTP webhook mock sink",
       "passed": true,
-      "elapsed_us": 6790,
+      "elapsed_us": 4409,
       "detail": "Cron-due anomaly pulse delivered CSV attachment over HTTP with query token redacted"
     },
     {
@@ -820,15 +820,175 @@
       "category": "E2E Pass 6",
       "description": "End-to-end Pass 6 pipeline: Multi-card dashboard -> Signed JWT embed + sandbox -> YAML GitOps 2x import -> Cron anomaly webhook",
       "passed": true,
-      "elapsed_us": 230592,
+      "elapsed_us": 119314,
       "detail": "E2E Pass 6 verified: 3-card dash -> HS256 embed -> YAML (9 files) 2x idempotent import -> XLSX pulse"
+    },
+    {
+      "id": "103_explain_pg_json_plan_seq_scan_advisor",
+      "category": "EXPLAIN Advisor",
+      "description": "PostgreSQL EXPLAIN (ANALYZE, FORMAT JSON) plan parser extracting total_cost, actual_time_ms, Seq Scan & CREATE INDEX recommendations",
+      "passed": true,
+      "elapsed_us": 113,
+      "detail": "PG JSON plan parsed: cost=512.75, time=6.12ms, rec=CREATE INDEX \"idx_orders_status_tenant_id\" ON \"orders\" (\"status\", \"tenant_id\");"
+    },
+    {
+      "id": "104_explain_pg_indexed_plan_no_spurious_advice",
+      "category": "EXPLAIN Advisor",
+      "description": "PostgreSQL EXPLAIN (ANALYZE, FORMAT JSON) Index Scan plan emitting zero spurious Seq Scan index recommendations",
+      "passed": true,
+      "elapsed_us": 26,
+      "detail": "Index Scan plan verified: cost=8.31, time=0.14ms, 0 spurious recommendations"
+    },
+    {
+      "id": "105_explain_live_sqlite_query_plan_and_advice",
+      "category": "EXPLAIN Advisor",
+      "description": "Live SQLite EXPLAIN QUERY PLAN detecting SCAN -> emitting CREATE INDEX -> confirming Index Scan after index creation",
+      "passed": true,
+      "elapsed_us": 5525,
+      "detail": "SQLite EXPLAIN: SCAN -> applied `CREATE INDEX \"idx_orders_status_tenant_id\" ON \"orders\" (\"status\", \"tenant_id\");` -> Index Scan (0 recs)"
+    },
+    {
+      "id": "106_explain_rbac_sandbox_and_dml_readonly_guard",
+      "category": "Security / EXPLAIN",
+      "description": "EXPLAIN strictly enforces table RBAC, field-level sandboxing & read-only DML rejection with zero row mutation",
+      "passed": true,
+      "elapsed_us": 97249,
+      "detail": "EXPLAIN enforced table RBAC, field sandbox, and read-only DML rejection (4/4 rows intact)"
+    },
+    {
+      "id": "107_model_persist_ddl_literal_inlining_and_sqli_safety",
+      "category": "Model Persistence",
+      "description": "Model persistence schema validation (blocking pg_catalog/pg_*), 63-char PG view naming & SQLi-safe DDL literal inlining",
+      "passed": true,
+      "elapsed_us": 69,
+      "detail": "persist schema guard, 63-char view naming (model_42_enterprise_revenue_by_region_and_customer_cohort_with), and SQLi-safe DDL literal inlining verified"
+    },
+    {
+      "id": "108_model_persist_sqlite_routing_and_refresh",
+      "category": "Model Persistence",
+      "description": "Saved Model persistence routing card__<id> to cached snapshot, refreshing after base inserts, and falling back on unpersist",
+      "passed": true,
+      "elapsed_us": 106561,
+      "detail": "model persisted (__mb_cache_model_1_paid_orders_snapshot), routed card__1, snapshot 1500 -> refreshed 1700 -> unpersisted"
+    },
+    {
+      "id": "109_model_persist_row_and_field_sandbox_zero_bypass",
+      "category": "Security / Model Persistence",
+      "description": "Persisted model routing STILL strictly enforces row-level tenant WHERE filters & field-level column restrictions (zero bypass)",
+      "passed": true,
+      "elapsed_us": 422318,
+      "detail": "persisted model '__mb_cache_model_1_paid_orders_multitenant' strictly enforced row sandbox (acme=650, globex=850) & blocked secret_cost"
+    },
+    {
+      "id": "110_model_persist_aggregated_fallback_sandbox_safety",
+      "category": "Security / Model Persistence",
+      "description": "Pre-aggregated persisted model omitting sandbox column serves admin from view while safely falling back to live sandboxed CTE for tenants",
+      "passed": true,
+      "elapsed_us": 489727,
+      "detail": "aggregated persisted model '__mb_cache_model_1_status_rollup_agg' served admin (1500.0) & safely fell back to live sandbox CTE for tenant (650.0)"
+    },
+    {
+      "id": "111_lineage_full_dag_table_model_card_dashboard_alert",
+      "category": "Data Lineage",
+      "description": "Deterministic multi-hop Data Lineage DAG (table -> model -> nested model -> card -> dashboard & alert) with upstream/downstream traversal",
+      "passed": true,
+      "elapsed_us": 100096,
+      "detail": "4-hop DAG built deterministically: 7 nodes, 5 edges, 0 cycles"
+    },
+    {
+      "id": "112_lineage_column_impact_orders_amount_analysis",
+      "category": "Data Lineage",
+      "description": "Instant column-level impact query isolating exactly which models, cards & dashboards break when orders.amount changes",
+      "passed": true,
+      "elapsed_us": 106852,
+      "detail": "column-level impact isolated: orders.amount -> Finance KPIs (3 assets), orders.status -> Ops Status (2 assets)"
+    },
+    {
+      "id": "113_lineage_cycle_detection_models_and_snippets",
+      "category": "Data Lineage",
+      "description": "Deterministic DFS 3-color cycle detection reporting circular card__<id> model and {{snippet: ...}} dependency chains",
+      "passed": true,
+      "elapsed_us": 97127,
+      "detail": "deterministic cycle detector caught 2 cycles: [[\"model:1\", \"model:2\", \"model:1\"], [\"snippet:1\", \"snippet:2\", \"snippet:1\"]]"
+    },
+    {
+      "id": "114_lineage_snippet_dependencies_and_rbac_filtering",
+      "category": "Data Lineage",
+      "description": "Lineage graph tracking snippet_to_card edges while filtering out private collection assets for unauthorized users",
+      "passed": true,
+      "elapsed_us": 278641,
+      "detail": "lineage tracked snippet_to_card edge & hid Team B private card from Team A"
+    },
+    {
+      "id": "115_snippets_expansion_nested_and_live_sqlite",
+      "category": "SQL Snippets",
+      "description": "Reusable {{snippet: Name}} recursive expansion across nested snippets with live SQLite query execution",
+      "passed": true,
+      "elapsed_us": 142630,
+      "detail": "2-level nested SQL snippets expanded and executed live on SQLite (2 high-value rows)"
+    },
+    {
+      "id": "116_snippets_cycle_guard_and_depth_limit",
+      "category": "Security / SQL Snippets",
+      "description": "SQL snippet cycle guard blocking direct/3-hop cycles, archived/missing snippets & unbalanced [[ optional clauses",
+      "passed": true,
+      "elapsed_us": 140068,
+      "detail": "direct/3-hop cycle guard, archived rejection, missing snippet error & balanced [[ check verified"
+    },
+    {
+      "id": "117_snippets_parameter_scoping_and_optional_clauses",
+      "category": "SQL Snippets",
+      "description": "SQL snippet parameter scoping ({{snippet: Name | lo=a_lo, hi=a_hi}}) supporting dual invocations & optional clause drops",
+      "passed": true,
+      "elapsed_us": 163519,
+      "detail": "dual-invocation snippet parameter scoping + optional clause drop verified ($1..$3 & live SQLite)"
+    },
+    {
+      "id": "118_snippets_rbac_sandbox_and_collection_isolation",
+      "category": "Security / SQL Snippets",
+      "description": "SQL snippet-introduced tables enforce table RBAC & tenant sandboxing, and private collection snippets block unauthorized users",
+      "passed": true,
+      "elapsed_us": 295319,
+      "detail": "snippet-introduced tables enforced sandbox (acme=2 rows), blocked unauthorized tables & private snippet collections"
+    },
+    {
+      "id": "119_permission_graph_hierarchy_inheritance_and_override",
+      "category": "Permission Graph",
+      "description": "3-level hierarchical Collection Permission Graph (Corp -> Finance -> Board) inheritance, child override & additive group resolution",
+      "passed": true,
+      "elapsed_us": 499432,
+      "detail": "3-level collection hierarchy (Corp->Finance->Board) inheritance, child override & additive group resolution verified"
+    },
+    {
+      "id": "120_permission_graph_revision_conflict_and_admin_guard",
+      "category": "Security / Permission Graph",
+      "description": "Collection Permission Graph optimistic revision locking (409 Conflict), Administrators write protection & level validation",
+      "passed": true,
+      "elapsed_us": 5198,
+      "detail": "permission graph revision lock (409 Conflict), admin write lock & level validation verified"
+    },
+    {
+      "id": "121_permission_graph_enforcement_across_cards_dashboards_models",
+      "category": "Permission Graph",
+      "description": "Collection Permission Graph end-to-end enforcement across model execution, read-only write denial & child override lockout",
+      "passed": true,
+      "elapsed_us": 310968,
+      "detail": "collection permission graph enforced across model queries, read-only write denial & child override lockout"
+    },
+    {
+      "id": "122_e2e_pass7_snippet_model_persist_lineage_explain_graph",
+      "category": "E2E Pass 7",
+      "description": "End-to-end Pass 7 pipeline: Permission Graph -> SQL Snippet -> Persisted Model -> Sandboxed Query -> EXPLAIN Advisor -> Lineage Impact",
+      "passed": true,
+      "elapsed_us": 196405,
+      "detail": "E2E Pass 7 verified: PermGraph -> Snippet -> PersistedModel(__mb_cache_model_1_paid_orders_snippet_model) -> Sandboxed(650.0) -> EXPLAIN(scan) -> Lineage(3 impacted)"
     },
     {
       "id": "pg_01_live_introspection_types_pk_fk",
       "category": "Live PG16 Oracle",
       "description": "PostgreSQL 16 information_schema + pg_catalog introspection (Integer/Text/DateTime/Decimal/Boolean/UUID, PK/FK)",
       "passed": true,
-      "elapsed_us": 25,
+      "elapsed_us": 20,
       "detail": "4 tables introspected (row_counts: customers=4, orders=6), UUID/Boolean/Decimal/DateTime/PK/FK verified"
     },
     {
@@ -836,7 +996,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 MBQL filtered aggregation rollup (status='paid') with exact totals",
       "passed": true,
-      "elapsed_us": 3075,
+      "elapsed_us": 2178,
       "detail": "2 tenant rollups exact (acme=950.0, globex=950.0), 2ms"
     },
     {
@@ -844,15 +1004,15 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 INNER JOIN (orders -> customers) with calculated profit expression",
       "passed": true,
-      "elapsed_us": 1665,
-      "detail": "4 joined country profits exact (DE=560, FR=460, US=240, UK=100), 1ms"
+      "elapsed_us": 1108,
+      "detail": "4 joined country profits exact (DE=560, FR=460, US=240, UK=100), 0ms"
     },
     {
       "id": "pg_04_mbql_three_table_join",
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 3-table JOIN (order_items + orders + products) by product category",
       "passed": true,
-      "elapsed_us": 1635,
+      "elapsed_us": 1199,
       "detail": "3-table join exact (Enterprise=1200, SaaS=400, Services=300)"
     },
     {
@@ -860,7 +1020,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 DATE_TRUNC('month', ...) + SUM() OVER() cum-sum & cum-count",
       "passed": true,
-      "elapsed_us": 2566,
+      "elapsed_us": 1862,
       "detail": "3 monthly buckets with running totals (400 -> 950 -> 1900) & cum_count (1 -> 3 -> 5)"
     },
     {
@@ -868,7 +1028,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 2-stage CTE pipeline (WITH stage_0 AS ...) + post-aggregation filter",
       "passed": true,
-      "elapsed_us": 1443,
+      "elapsed_us": 916,
       "detail": "2-stage CTE filtered high-value customers exact (id=3: 800, id=1: 650)"
     },
     {
@@ -876,7 +1036,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 CASE, COALESCE, CONCAT, SUBSTRING, and case-insensitive ILIKE",
       "passed": true,
-      "elapsed_us": 1853,
+      "elapsed_us": 1265,
       "detail": "ILIKE matched 2 Acme customers with exact CASE + CONCAT + SUBSTRING output"
     },
     {
@@ -884,7 +1044,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 relative INTERVAL filter (last 30 days as-of 2025-03-15)",
       "passed": true,
-      "elapsed_us": 1623,
+      "elapsed_us": 1168,
       "detail": "INTERVAL '30 day' returned exact 3 orders in [2025-02-13, 2025-03-15)"
     },
     {
@@ -892,7 +1052,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 UUID + Boolean parameter binding and exact typed column return",
       "passed": true,
-      "elapsed_us": 1106,
+      "elapsed_us": 749,
       "detail": "UUID + Boolean binary binding and roundtrip exact"
     },
     {
@@ -900,7 +1060,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Native SQL [[optional]] clauses with $1/$2 typed number/date/text coercion",
       "passed": true,
-      "elapsed_us": 1753,
+      "elapsed_us": 1259,
       "detail": "Native SQL bound (2 rows) & dropped optional clause (1 row) verified on PG16"
     },
     {
@@ -908,7 +1068,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 adversarial SQL-injection payloads safely parameterized (zero drop/leak)",
       "passed": true,
-      "elapsed_us": 1513,
+      "elapsed_us": 981,
       "detail": "0 rows leaked, orders table intact (6 rows) under SQLi payload"
     },
     {
@@ -916,7 +1076,7 @@
       "category": "Live PG16 Oracle",
       "description": "Table-level RBAC + DDL/multi-statement blocking enforced before PostgreSQL 16 execution",
       "passed": true,
-      "elapsed_us": 134011,
+      "elapsed_us": 119541,
       "detail": "RBAC allowed orders (6 rows), blocked customers & DROP TABLE"
     },
     {
@@ -924,7 +1084,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 row-level (tenant_id=$N) + field-level sandboxing on MBQL and wrapped Native SQL",
       "passed": true,
-      "elapsed_us": 301027,
+      "elapsed_us": 222833,
       "detail": "MBQL + wrapped Native SQL ($2) + field-level sandbox verified live on PG16"
     },
     {
@@ -932,7 +1092,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 streaming CSV, row-object JSON, and deterministic OpenXML XLSX exports",
       "passed": true,
-      "elapsed_us": 1540,
+      "elapsed_us": 1183,
       "detail": "CSV (38B), JSON, and XLSX (3699B PK zip) exact from live PG16"
     },
     {
@@ -940,7 +1100,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Saved Model (card__id) + Dashboard params + Goal Alert evaluation & sink",
       "passed": true,
-      "elapsed_us": 2843,
+      "elapsed_us": 2010,
       "detail": "Saved Model card__id -> dashboard filter (950.0) -> Goal Alert triggered & delivered"
     },
     {
@@ -948,7 +1108,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 MBQL execution using numeric catalog table & field IDs",
       "passed": true,
-      "elapsed_us": 1808,
+      "elapsed_us": 999,
       "detail": "Resolved table_id=3 & field_ids=(18,19) -> paid=1900.0, refunded=100.0"
     },
     {
@@ -956,7 +1116,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 regex-match-first (SUBSTRING FROM $1), datetime-add, datediff, lower/upper",
       "passed": true,
-      "elapsed_us": 1651,
+      "elapsed_us": 1112,
       "detail": "regex-match-first='acme', datetime-add='2024-12-31T09:00:00Z', datediff=62 exact on PG16"
     },
     {
@@ -964,7 +1124,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 offset (LAG/LEAD) + cum-sum + cum-count window functions over monthly buckets",
       "passed": true,
-      "elapsed_us": 1411,
+      "elapsed_us": 940,
       "detail": "LAG (NULL,400,550), LEAD (550,950,NULL) & cum-sum (400,950,1900) exact on PG16"
     },
     {
@@ -972,7 +1132,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 2-level nested card__<id> SQL CTE models enforcing transitive row & field sandboxes",
       "passed": true,
-      "elapsed_us": 323527,
+      "elapsed_us": 228361,
       "detail": "2-level CTE models enforced transitive row (acme=700, globex=800, admin=1500) + blocked cost bypass on PG16"
     },
     {
@@ -980,7 +1140,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Native SQL Saved Model compiled as CTE inheriting transitive row+field sandbox",
       "passed": true,
-      "elapsed_us": 128691,
+      "elapsed_us": 123069,
       "detail": "Native SQL model CTE (WITH card__id) isolated Acme paid orders (3 rows, 950.0) on PG16"
     },
     {
@@ -988,7 +1148,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 cross-tenant cache isolation (Group A vs Group B) + explicit DB invalidation",
       "passed": true,
-      "elapsed_us": 306904,
+      "elapsed_us": 228953,
       "detail": "Group A (4/1050) & Group B (2/950) strictly cache-isolated + DB invalidation verified on PG16"
     },
     {
@@ -996,7 +1156,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 CSV & XLSX formula-injection neutralization (=, +, -, @, \\t) preserving negative numbers",
       "passed": true,
-      "elapsed_us": 1458,
+      "elapsed_us": 1761,
       "detail": "CSV & XLSX neutralized =/+/-/@/\\t payloads while preserving numeric -42.5 from PG16"
     },
     {
@@ -1004,7 +1164,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Native SQL Field Filters (IN, between, ILIKE contains, unbound 1=1, optional [[...]])",
       "passed": true,
-      "elapsed_us": 1587,
+      "elapsed_us": 2772,
       "detail": "Field Filters (unbound=6 rows, IN+BETWEEN+ILIKE=1 exact row #103) verified on PG16"
     },
     {
@@ -1012,7 +1172,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Interactive Drill-Through: ZoomTimeBucket (month->day), CellFilter & ViewUnderlying",
       "passed": true,
-      "elapsed_us": 3677,
+      "elapsed_us": 4782,
       "detail": "ZoomTimeBucket (2 Feb days), CellFilter (globex=950) & ViewUnderlying (order #103) verified on PG16"
     },
     {
@@ -1020,7 +1180,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 SQLi torture: Field Filter SQLi, NUL-byte idents, COPY/DO/SET DDL & table integrity",
       "passed": true,
-      "elapsed_us": 177850,
+      "elapsed_us": 155878,
       "detail": "Field Filter SQLi (0 rows), NUL-bytes, COPY/DO/SET blocked; orders intact (6 rows) on PG16"
     },
     {
@@ -1028,7 +1188,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 horizontal privilege escalation defense across private collections & models",
       "passed": true,
-      "elapsed_us": 286989,
+      "elapsed_us": 269345,
       "detail": "Group A blocked (403) from Group B private model; Group B executed cleanly (950.0) on PG16"
     },
     {
@@ -1036,7 +1196,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 conditional aggregations (count-where & sum-where) grouped by tenant",
       "passed": true,
-      "elapsed_us": 1702,
+      "elapsed_us": 1428,
       "detail": "count-where & sum-where exact on PG16 (acme: 3/950 + 1/100, globex: 2/950 + 0/0)"
     },
     {
@@ -1044,7 +1204,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 share (NULLIF-safe ratio) and COUNT(DISTINCT) aggregations",
       "passed": true,
-      "elapsed_us": 2094,
+      "elapsed_us": 1641,
       "detail": "share (acme=0.75, globex=1.0) & distinct customer_id (2, 2) exact on PG16"
     },
     {
@@ -1052,7 +1212,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 native PERCENTILE_CONT(0.5) median and PERCENTILE_CONT(0.75) percentile",
       "passed": true,
-      "elapsed_us": 2972,
+      "elapsed_us": 1797,
       "detail": "PERCENTILE_CONT exact on PG16 (acme: med=275, p75=325; globex: med=475, p75=637.5)"
     },
     {
@@ -1060,7 +1220,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 post-aggregation HAVING filter (SUM(revenue) > 400 AND count-where >= 1)",
       "passed": true,
-      "elapsed_us": 1679,
+      "elapsed_us": 1628,
       "detail": "HAVING filtered exact high-value customers (cust #3=800, cust #1=650) on PG16"
     },
     {
@@ -1068,7 +1228,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 4-table multi-join chain (customers->orders->order_items->products) + RIGHT/FULL joins",
       "passed": true,
-      "elapsed_us": 7601,
+      "elapsed_us": 5180,
       "detail": "4-table chain (DE=800, FR=650, US=300, UK=150) + RIGHT JOIN (4) + FULL OUTER JOIN (4) exact on PG16"
     },
     {
@@ -1076,7 +1236,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 3-stage CTE pipeline (sum-where + HAVING -> LAG/cum-sum -> non-null filter)",
       "passed": true,
-      "elapsed_us": 1987,
+      "elapsed_us": 1739,
       "detail": "3-stage CTE pipeline exact on PG16 (Feb: 550/prev 400/cum 950, Mar: 950/prev 550/cum 1900)"
     },
     {
@@ -1084,7 +1244,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Server-Side Pivot Table (GROUP BY GROUPING SETS + pivot-grouping bitmask)",
       "passed": true,
-      "elapsed_us": 3750,
+      "elapsed_us": 3503,
       "detail": "PG16 GROUPING SETS pivot exact: 3 detail, 4 subtotals, grand total 2000.0 (6 orders)"
     },
     {
@@ -1092,7 +1252,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Pivot Table with non-additive COUNT(DISTINCT) & PERCENTILE_CONT(0.5) median",
       "passed": true,
-      "elapsed_us": 2774,
+      "elapsed_us": 2833,
       "detail": "PG16 non-additive pivot exact: grand total distinct=4 & median=275.0"
     },
     {
@@ -1100,7 +1260,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Pivot Table enforcing row-level tenant isolation & blocking hidden fields",
       "passed": true,
-      "elapsed_us": 315312,
+      "elapsed_us": 286754,
       "detail": "PG16 Pivot isolated Acme (1050/4) & Globex (950/2) and blocked hidden 'cost' (403)"
     },
     {
@@ -1108,7 +1268,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 CSV auto-ingestion inferring BIGINT/DOUBLE/BOOLEAN/DATE/TIMESTAMP/TEXT + schema sync",
       "passed": true,
-      "elapsed_us": 561573,
+      "elapsed_us": 62328,
       "detail": "CSV ingested atomically into PG16 (3 rows) with exact Integer/Float/Boolean/Date/DateTime/Text types"
     },
     {
@@ -1116,7 +1276,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 querying CSV-ingested table via MBQL, Native SQL & row/field sandboxing",
       "passed": true,
-      "elapsed_us": 170569,
+      "elapsed_us": 143609,
       "detail": "PG16 CSV table queried via MBQL (2/450.5) & Native SQL (2 rows) with secret_margin blocked"
     },
     {
@@ -1124,7 +1284,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 adversarial CSV identifier/value sanitization + PayloadTooLarge (413) caps",
       "passed": true,
-      "elapsed_us": 24787,
+      "elapsed_us": 32035,
       "detail": "Adversarial CSV sanitized to t_2025_drop_table_orders, 413 enforced, orders intact (6 rows)"
     },
     {
@@ -1132,7 +1292,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 X-Ray auto-dashboard (KPIs, monthly trend, top-N category, 2-stage CTE histogram)",
       "passed": true,
-      "elapsed_us": 23564,
+      "elapsed_us": 17728,
       "detail": "PG16 X-Ray generated 6 live cards (rows=6, sum=2000, med=275) + saved dashboard #2"
     },
     {
@@ -1140,7 +1300,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 X-Ray auto-dashboard enforcing Acme row + field sandboxing (zero cost/globex leak)",
       "passed": true,
-      "elapsed_us": 158196,
+      "elapsed_us": 156442,
       "detail": "PG16 sandboxed X-Ray generated 6 Acme-only cards (rows=4, sum=1050.0, zero cost/globex leak)"
     },
     {
@@ -1148,7 +1308,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 persistent audit trail (HIT/MISS, sandbox denial, auth failure) with secret redaction",
       "passed": true,
-      "elapsed_us": 137609,
+      "elapsed_us": 90205,
       "detail": "2 audit entries persisted with 100% password/token redaction"
     },
     {
@@ -1156,15 +1316,15 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Prometheus /metrics exposition across real queries, cache hit ratio, sessions & latency buckets",
       "passed": true,
-      "elapsed_us": 860,
-      "detail": "PG16 Prometheus exposition verified (active_sessions=1, miss=741us, hit_ratio=0.5)"
+      "elapsed_us": 840,
+      "detail": "PG16 Prometheus exposition verified (active_sessions=1, miss=728us, hit_ratio=0.5)"
     },
     {
       "id": "pg_43_embed_jwt_dashboard_locked_param_isolation",
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 HS256 static embedded dashboard enforcing locked tenant_id & rejecting HTTP query-string override",
       "passed": true,
-      "elapsed_us": 4887,
+      "elapsed_us": 3792,
       "detail": "PG16 HS256 embed dashboard enforced locked tenant_id=acme (950.0) & blocked ?tenant_id=globex (403)"
     },
     {
@@ -1172,7 +1332,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 embedded dashboard & card respecting underlying row-level + field-level sandboxing",
       "passed": true,
-      "elapsed_us": 145871,
+      "elapsed_us": 90502,
       "detail": "PG16 embedded dashboard & card enforced row sandbox (Acme=1050.0) & blocked restricted `cost` (403)"
     },
     {
@@ -1180,7 +1340,7 @@
       "category": "Live PG16 Oracle",
       "description": "Adversarial HS256 JWT attacks (alg=none, expired, wrong signature, tampered payload, resource mismatch) rejected 401/403",
       "passed": true,
-      "elapsed_us": 182,
+      "elapsed_us": 175,
       "detail": "All adversarial JWT attacks (alg=none, expired, wrong secret, card/dashboard mismatch) rejected 401/403"
     },
     {
@@ -1188,7 +1348,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 single dashboard execute wiring date_range, region & customer_tier across MBQL + Native SQL + Field Filters",
       "passed": true,
-      "elapsed_us": 7743,
+      "elapsed_us": 6823,
       "detail": "PG16 single dashboard execute wired date_range+region+tier across MBQL (650), Native {{tier}} (2/650) & Field Filters (FR=650, US=300)"
     },
     {
@@ -1196,7 +1356,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 interactive cross-filter propagation across MBQL and Native SQL Field Filter cards",
       "passed": true,
-      "elapsed_us": 6873,
+      "elapsed_us": 5583,
       "detail": "PG16 cross-filter click 'DE' filtered peer Native Field Filter card to DE=800.0 while keeping source card unfiltered (4 countries)"
     },
     {
@@ -1204,7 +1364,7 @@
       "category": "Live PG16 Oracle",
       "description": "GitOps YAML catalog export (zero PG password leak) -> fresh SQLite 2x idempotent import -> live PG16 re-execution of remapped model & dashboard",
       "passed": true,
-      "elapsed_us": 13012,
+      "elapsed_us": 11550,
       "detail": "YAML export redacted PG password, 2x import created 0 duplicates, remapped CTE model executed live on PG16 (1900.0)"
     },
     {
@@ -1212,7 +1372,7 @@
       "category": "Live PG16 Oracle",
       "description": "YAML catalog import path confinement blocking ../ traversal, absolute paths & malicious manifest escapes",
       "passed": true,
-      "elapsed_us": 2531,
+      "elapsed_us": 2550,
       "detail": "YAML path confinement blocked ../, nested escapes, absolute paths & malicious manifest.yaml"
     },
     {
@@ -1220,7 +1380,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 cron-scheduled pulse delivering formula-safe CSV & base64 XLSX attachments to HTTP webhook with token redaction",
       "passed": true,
-      "elapsed_us": 7730,
+      "elapsed_us": 6296,
       "detail": "PG16 cron pulses delivered CSV + base64 XLSX over HTTP with token redaction & anti-double-fire"
     },
     {
@@ -1228,7 +1388,7 @@
       "category": "Live PG16 Oracle",
       "description": "Live PostgreSQL 16 Z-score anomaly alert triggering on revenue spike & suppressing stable baseline",
       "passed": true,
-      "elapsed_us": 39054,
+      "elapsed_us": 21480,
       "detail": "PG16 anomaly alert triggered on 340.0 spike (anomaly detected: latest=340 vs baseline mean=100.25 stddev=1.48 (z=162.10 >= 2.00)) & suppressed stable series"
     },
     {
@@ -1236,8 +1396,88 @@
       "category": "Live PG16 Oracle",
       "description": "Strict webhook SSRF guard blocking IMDS/RFC1918/loopback/CRLF + end-to-end Pass 6 live PG16 verification",
       "passed": true,
-      "elapsed_us": 3428,
+      "elapsed_us": 1578,
       "detail": "PG16 Pass 6 E2E verified: strict SSRF guard blocked IMDS/RFC1918/loopback/CRLF across live PG16 alert pipeline"
+    },
+    {
+      "id": "pg_53_explain_analyze_live_pg16_seq_scan_and_index_advisor",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 EXPLAIN (ANALYZE, FORMAT JSON) detecting Seq Scan on 3,000-row table, emitting CREATE INDEX, then confirming Index Scan & cost drop",
+      "passed": true,
+      "elapsed_us": 80608,
+      "detail": "PG16 EXPLAIN ANALYZE: Seq Scan (cost=95.00) -> applied `CREATE INDEX \"idx_pg53_events_event_code_tenant_id\" ON \"pg53_events\" (\"event_code\", \"tenant_id\");` -> [\"Index Scan\"] (cost=8.30, 0 recs)"
+    },
+    {
+      "id": "pg_54_explain_analyze_readonly_rollback_zero_mutation_live_pg16",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 EXPLAIN (ANALYZE, FORMAT JSON) inside BEGIN READ ONLY ... ROLLBACK blocking DML & guaranteeing zero data mutation",
+      "passed": true,
+      "elapsed_us": 4296,
+      "detail": "PG16 EXPLAIN ANALYZE read-only rollback verified: parameterized SELECT (actual_rows=4), DELETE & UPDATE blocked, orders=6 intact"
+    },
+    {
+      "id": "pg_55_model_materialization_pg16_create_route_and_refresh",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 CREATE MATERIALIZED VIEW in isolated metabase_cache schema, auto-routing card__<id>, snapshot isolation & REFRESH MATERIALIZED VIEW",
+      "passed": true,
+      "elapsed_us": 90683,
+      "detail": "PG16 MATERIALIZED VIEW \"metabase_cache\".\"model_22_pg55_paid_sales_model\" routed card__22, snapshot 1450 -> REFRESH -> 1800 (4 rows)"
+    },
+    {
+      "id": "pg_56_model_materialization_pg16_sandbox_zero_bypass",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 persisted materialized view routing STILL strictly applying tenant row WHERE & field-level column sandboxing (zero bypass)",
+      "passed": true,
+      "elapsed_us": 493050,
+      "detail": "PG16 persisted view enforced row sandbox (acme=1000.0, globex=800.0) & blocked secret_margin (zero bypass)"
+    },
+    {
+      "id": "pg_57_model_materialization_pg16_aggregated_sandbox_fallback",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 pre-aggregated persisted model (omitting tenant_id) serving admin from MV while safely falling back to live sandboxed CTE for tenants",
+      "passed": true,
+      "elapsed_us": 408647,
+      "detail": "PG16 aggregated MV 'model_1_pg57_agg_rollup' served admin (1900.0) & auto-fell back to sandboxed CTE for Acme (950.0)"
+    },
+    {
+      "id": "pg_58_sql_snippets_live_pg16_nested_params_and_cycle_guard",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 nested SQL snippets with dual scoped parameter bindings ($1..$N) & cyclic reference blocking",
+      "passed": true,
+      "elapsed_us": 3588,
+      "detail": "PG16 nested + dual-scoped SQL snippets bound $1..$3 (3 exact rows) & cyclic snippets blocked"
+    },
+    {
+      "id": "pg_59_sql_snippets_live_pg16_rbac_and_sandbox_enforcement",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 SQL snippet-introduced tables enforcing tenant row/field sandboxing & private snippet collection isolation",
+      "passed": true,
+      "elapsed_us": 239709,
+      "detail": "PG16 snippet-introduced table enforced tenant sandbox (3 Acme rows) & blocked private collection snippet"
+    },
+    {
+      "id": "pg_60_lineage_graph_and_column_impact_live_pg16",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 catalog Data Lineage DAG (table -> model -> card -> dashboard/alert + snippet) with instant column impact analysis",
+      "passed": true,
+      "elapsed_us": 163419,
+      "detail": "PG16 lineage graph (15 nodes, 6 edges): orders.revenue impacts 4 assets; products.sku impacts 1 isolated card"
+    },
+    {
+      "id": "pg_61_collection_permission_graph_hierarchy_live_pg16",
+      "category": "Live PG16 Oracle",
+      "description": "Live PG16 3-level Collection Permission Graph inheritance, child override, 409 revision conflict & model execution enforcement",
+      "passed": true,
+      "elapsed_us": 292906,
+      "detail": "PG16 3-level Permission Graph enforced live: inherited Read (6 rows), M&A override blocked (403) & stale revision blocked (409)"
+    },
+    {
+      "id": "pg_62_e2e_pass7_live_pg16_full_pipeline",
+      "category": "Live PG16 Oracle",
+      "description": "End-to-end Pass 7 live PG16 pipeline: Permission Graph -> SQL Snippet -> Persisted Materialized Model + Refresh -> Sandboxed Query -> EXPLAIN ANALYZE -> Lineage Impact",
+      "passed": true,
+      "elapsed_us": 363999,
+      "detail": "PG16 Pass 7 E2E verified: PermGraph -> Snippet -> MV(model_1_pg62_snippet_mv) -> Sandboxed(950.0) -> EXPLAIN(cost=19.02, time=0.04ms) -> Lineage(3 impacted)"
     }
   ]
 }

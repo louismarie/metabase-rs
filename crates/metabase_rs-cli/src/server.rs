@@ -1,20 +1,24 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, apply_parameters_with_defs, build_drill_through_query,
-    build_pivot_response, combine_dashboard_inputs, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at,
-    extract_pivot_axes_from_request, generate_session_token, generate_xray_dashboard,
-    hash_session_token, ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary,
-    now_unix_secs, params_for_dashcard, parse_and_infer_csv, resolve_embed_params,
-    resolve_embed_user, sign_embed_token, validate_json_nesting_depth, verify_embed_token_for_card,
+    build_lineage_graph, build_pivot_response, combine_dashboard_inputs, dataset_to_csv,
+    dataset_to_json, dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert,
+    evaluate_alert_at, extract_pivot_axes_from_request, generate_session_token,
+    generate_xray_dashboard, get_collection_permission_graph, hash_session_token,
+    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, now_unix_secs,
+    params_for_dashcard, parse_and_infer_csv, persist_model_postgres, persist_model_sqlite,
+    refresh_model_postgres, refresh_model_sqlite, resolve_embed_params, resolve_embed_user,
+    sign_embed_token, unpersist_model_postgres, unpersist_model_sqlite,
+    update_collection_permission_graph, validate_json_nesting_depth, verify_embed_token_for_card,
     verify_embed_token_for_dashboard, AddDashcardInput, AlertChannelType, Catalog,
-    CreateAlertInput, CreateCardInput, CreateDashboardInput, CronSchedule, CrossFilterSelection,
-    CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult, DatabaseRecord,
-    DatasetResponse, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims,
+    CreateAlertInput, CreateCardInput, CreateDashboardInput, CreateSnippetInput, CronSchedule,
+    CrossFilterSelection, CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult,
+    DatabaseRecord, DatasetResponse, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims,
     EmbeddedCardExecutionResponse, HttpWebhookSink, MetricsRegistry, NotificationSink,
     PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryError,
-    RecordingSink, ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UserRecord, ADMIN_GROUP_ID,
-    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH,
+    RecordingSink, ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UpdatePermissionGraphInput,
+    UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
+    MAX_JSON_NESTING_DEPTH,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -793,6 +797,12 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("PUT" | "POST", ["api", "permissions", "collection"]) => {
             handle_set_collection_permission(current_user.as_ref(), &req.body, state)
         }
+        ("GET", ["api", "permissions", "graph"] | ["api", "collection", "graph"]) => {
+            handle_get_permission_graph(current_user.as_ref(), state)
+        }
+        ("PUT", ["api", "permissions", "graph"] | ["api", "collection", "graph"]) => {
+            handle_update_permission_graph(current_user.as_ref(), &req.body, state)
+        }
         ("GET", ["api", "permissions", "sandbox"]) => {
             handle_list_sandboxes(current_user.as_ref(), state)
         }
@@ -822,9 +832,21 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_sync_database_schema(id_str, current_user.as_ref(), state)
         }
 
-        // Cards (Saved Questions) & Models
+        // Cards (Saved Questions) & Models (including Model Persistence / Materialization)
         ("GET", ["api", "card"]) => handle_list_cards(current_user.as_ref(), state),
         ("GET", ["api", "model"]) => handle_list_models(current_user.as_ref(), state),
+        ("POST", ["api", "model", id_str, "persist"]) => {
+            handle_persist_model(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "model", id_str, "refresh"]) => {
+            handle_refresh_model(id_str, current_user.as_ref(), state)
+        }
+        ("GET", ["api", "model", id_str, "persistence"]) => {
+            handle_get_model_persistence(id_str, current_user.as_ref(), state)
+        }
+        ("DELETE", ["api", "model", id_str, "persist"]) => {
+            handle_unpersist_model(id_str, current_user.as_ref(), state)
+        }
         ("POST", ["api", "card"]) => handle_create_card(current_user.as_ref(), &req.body, state),
         ("GET", ["api", "card", id_str]) => handle_get_card(id_str, current_user.as_ref(), state),
         ("DELETE", ["api", "card", id_str]) => {
@@ -905,13 +927,39 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_execute_dashboard(id_str, current_user.as_ref(), &req.body, state)
         }
 
-        // Dataset query, pivot, interactive drill-through & exports
+        // Data Lineage & Impact Graph
+        ("GET", ["api", "lineage"]) => handle_lineage(current_user.as_ref(), req, state),
+        ("GET", ["api", "lineage", "impact"]) => {
+            handle_lineage_impact(current_user.as_ref(), req, state)
+        }
+
+        // Reusable SQL Snippets (`{{snippet: Name}}`)
+        ("GET", ["api", "native-query-snippet"]) => {
+            handle_list_snippets(current_user.as_ref(), req, state)
+        }
+        ("GET", ["api", "native-query-snippet", id_str]) => {
+            handle_get_snippet(id_str, current_user.as_ref(), state)
+        }
+        ("POST", ["api", "native-query-snippet"]) => {
+            handle_create_snippet(current_user.as_ref(), &req.body, state)
+        }
+        ("PUT", ["api", "native-query-snippet", id_str]) => {
+            handle_update_snippet(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("DELETE", ["api", "native-query-snippet", id_str]) => {
+            handle_delete_snippet(id_str, current_user.as_ref(), state)
+        }
+
+        // Dataset query, explain advisor, pivot, interactive drill-through & exports
         ("POST", ["api", "dataset"]) => execute_http_dataset(
             current_user.as_ref(),
             &req.body,
             state,
             DatasetExport::Contract,
         ),
+        ("POST", ["api", "dataset", "explain"]) => {
+            handle_explain_dataset(current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "dataset", "pivot"]) => {
             handle_pivot_dataset(current_user.as_ref(), &req.body, state)
         }
@@ -3920,6 +3968,604 @@ fn format_dataset_response(dataset: &DatasetResponse, export: DatasetExport) -> 
             ),
             Err(err) => internal_error(&err.to_string()),
         },
+    }
+}
+
+fn handle_get_permission_graph(user: Option<&UserRecord>, state: &ServerState) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match get_collection_permission_graph(&catalog) {
+        Ok(graph) => json_ok(&graph),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_permission_graph(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: UpdatePermissionGraphInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid permission graph payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        update_collection_permission_graph(&catalog, &input)
+    };
+    match res {
+        Ok(updated) => {
+            state.invalidate_auth_and_query_caches();
+            state.invalidate_dashboard_cache();
+            state.record_audit(
+                user.map(|u| u.id),
+                "permissions_graph_update",
+                None,
+                Some("permissions_graph"),
+                Some(&updated.revision.to_string()),
+                json!({"revision": updated.revision, "groups": updated.groups.len()}),
+                "ok",
+                0,
+            );
+            json_ok(&updated)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_persist_model(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid model id");
+    };
+    let schema_override = if body.is_empty() {
+        None
+    } else {
+        match parse_json_body(body) {
+            Ok(v) => v
+                .get("schema")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            Err(resp) => return resp,
+        }
+    };
+
+    let t0 = Instant::now();
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let card = match catalog.get_card(card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(card.database_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => {
+                    persist_model_postgres(&catalog, &driver, card_id, schema_override.as_deref())
+                }
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => persist_model_sqlite(&catalog, &engine, card_id),
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for model persistence: {other}"
+            ))),
+        }
+    };
+
+    match res {
+        Ok(rec) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(rec.database_id);
+            }
+            state.record_audit(
+                user.map(|u| u.id),
+                "model_persist",
+                Some(rec.database_id),
+                Some("model"),
+                Some(&rec.card_id.to_string()),
+                json!({
+                    "schema": rec.schema_name,
+                    "view_name": rec.view_name,
+                    "row_count": rec.row_count,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&rec)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_refresh_model(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid model id");
+    };
+    let t0 = Instant::now();
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let existing = match catalog.get_persisted_model(card_id) {
+            Ok(p) => p,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(existing.database_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => refresh_model_postgres(&catalog, &driver, card_id),
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => refresh_model_sqlite(&catalog, &engine, card_id),
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for model refresh: {other}"
+            ))),
+        }
+    };
+
+    match res {
+        Ok(rec) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(rec.database_id);
+            }
+            state.record_audit(
+                user.map(|u| u.id),
+                "model_refresh",
+                Some(rec.database_id),
+                Some("model"),
+                Some(&rec.card_id.to_string()),
+                json!({
+                    "view_name": rec.view_name,
+                    "row_count": rec.row_count,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&rec)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_get_model_persistence(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid model id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let card = match catalog.get_card(card_id) {
+        Ok(c) => c,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, card.collection_id, PermissionLevel::Read)
+    {
+        return HttpResponse::from_error(err);
+    }
+    match catalog.get_persisted_model(card_id) {
+        Ok(rec) => json_ok(&rec),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_unpersist_model(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid model id");
+    };
+    let db_id_res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let existing = match catalog.get_persisted_model(card_id) {
+            Ok(p) => p,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(existing.database_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let res = match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => unpersist_model_postgres(&catalog, &driver, card_id),
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => unpersist_model_sqlite(&catalog, &engine, card_id),
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for model unpersist: {other}"
+            ))),
+        };
+        res.map(|()| db.id)
+    };
+    match db_id_res {
+        Ok(db_id) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(db_id);
+            }
+            HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new())
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_lineage(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let graph = match build_lineage_graph(&catalog, user) {
+        Ok(g) => g,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Some(table) = req.query_params.get("table") {
+        let column = req.query_params.get("column").map(String::as_str);
+        let db_id = req
+            .query_params
+            .get("database_id")
+            .and_then(|s| s.parse::<i64>().ok());
+        let impact = graph.query_impact(table, column, db_id);
+        return json_ok(&impact);
+    }
+    json_ok(&graph)
+}
+
+fn handle_lineage_impact(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let Some(table) = req.query_params.get("table") else {
+        return bad_request("missing required query parameter 'table'");
+    };
+    let column = req.query_params.get("column").map(String::as_str);
+    let db_id = req
+        .query_params
+        .get("database_id")
+        .and_then(|s| s.parse::<i64>().ok());
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let graph = match build_lineage_graph(&catalog, user) {
+        Ok(g) => g,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let impact = graph.query_impact(table, column, db_id);
+    json_ok(&impact)
+}
+
+fn handle_list_snippets(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let include_archived = req
+        .query_params
+        .get("archived")
+        .is_some_and(|v| v == "true" || v == "1");
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_snippets(include_archived) {
+        Ok(snips) => {
+            let visible: Vec<_> = snips
+                .into_iter()
+                .filter(|s| {
+                    catalog
+                        .authorize_collection_access(user, s.collection_id, PermissionLevel::Read)
+                        .is_ok()
+                })
+                .collect();
+            json_ok(&visible)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_get_snippet(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid snippet id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.get_snippet(id) {
+        Ok(snip) => {
+            if let Err(err) =
+                catalog.authorize_collection_access(user, snip.collection_id, PermissionLevel::Read)
+            {
+                return HttpResponse::from_error(err);
+            }
+            json_ok(&snip)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_create_snippet(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: CreateSnippetInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid SQL snippet payload: {err}")),
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, input.collection_id, PermissionLevel::Write)
+    {
+        return HttpResponse::from_error(err);
+    }
+    match catalog.create_snippet(&input, user.map(|u| u.id)) {
+        Ok(snip) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.clear();
+            }
+            json_ok(&snip)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_snippet(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid snippet id");
+    };
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: UpdateSnippetInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid SQL snippet update payload: {err}")),
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let existing = match catalog.get_snippet(id) {
+        Ok(s) => s,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Err(err) =
+        catalog.authorize_collection_access(user, existing.collection_id, PermissionLevel::Write)
+    {
+        return HttpResponse::from_error(err);
+    }
+    if let Some(target_col) = input.collection_id {
+        if let Err(err) =
+            catalog.authorize_collection_access(user, target_col, PermissionLevel::Write)
+        {
+            return HttpResponse::from_error(err);
+        }
+    }
+    match catalog.update_snippet(id, &input) {
+        Ok(updated) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.clear();
+            }
+            json_ok(&updated)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_delete_snippet(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid snippet id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let existing = match catalog.get_snippet(id) {
+        Ok(s) => s,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    if let Some(u) = user {
+        let is_admin = u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID);
+        if !is_admin {
+            if existing.collection_id.is_some() {
+                if let Err(err) = catalog.authorize_collection_access(
+                    Some(u),
+                    existing.collection_id,
+                    PermissionLevel::Write,
+                ) {
+                    return HttpResponse::from_error(err);
+                }
+            } else if existing.creator_id != Some(u.id) {
+                return HttpResponse::from_error(QueryError::Forbidden(
+                    "only the creator or an administrator can delete this SQL snippet".into(),
+                ));
+            }
+        }
+    }
+    match catalog.delete_snippet(id) {
+        Ok(()) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.clear();
+            }
+            HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new())
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_explain_dataset(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let req_json: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_id = req_json
+        .get("database")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+    let analyze = req_json
+        .get("analyze")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let (db, prepared) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let db = match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let dialect = match Dialect::from_name(&db.engine) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match catalog.authorize_and_prepare_query(user, db_id, &req_json, dialect) {
+            Ok(p) => (db, p),
+            Err(err) => {
+                drop(catalog);
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                return HttpResponse::from_error(err);
+            }
+        }
+    };
+
+    let explain_res = match db.engine.to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+            .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+        {
+            Ok(driver) => driver.explain_compiled(&prepared.compiled, analyze),
+            Err(e) => Err(e),
+        },
+        "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+            Ok(engine) => engine.explain_compiled(&prepared.compiled, analyze),
+            Err(e) => Err(e),
+        },
+        other => Err(QueryError::UnsupportedDialect(format!(
+            "unsupported engine for EXPLAIN: {other}"
+        ))),
+    };
+
+    match explain_res {
+        Ok(summary) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset_explain",
+                Some(db.id),
+                Some("database"),
+                Some(&db.id.to_string()),
+                json!({
+                    "dialect": summary.dialect,
+                    "analyze": summary.analyze,
+                    "total_cost": summary.total_cost,
+                    "seq_scans": summary.seq_scans.len(),
+                    "recommendations": summary.index_recommendations.len(),
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&summary)
+        }
+        Err(err) => HttpResponse::from_error(err),
     }
 }
 

@@ -1,8 +1,9 @@
 use crate::dialect::Dialect;
 use crate::error::QueryError;
+use crate::explain::{parse_sqlite_explain_plan, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
-use crate::security::sanitize_spreadsheet_cell;
+use crate::security::{analyze_native_sql, sanitize_spreadsheet_cell};
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::{params_from_iter, Connection};
@@ -88,6 +89,12 @@ pub trait QueryDriver {
     fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError>;
 
     fn ping(&self) -> Result<(), QueryError>;
+
+    fn explain_compiled(
+        &self,
+        compiled: &CompiledSql,
+        analyze: bool,
+    ) -> Result<ExplainPlanSummary, QueryError>;
 
     fn execute_mbql(&self, mbql: &Value) -> Result<DatasetResponse, QueryError> {
         let compiled = compile_mbql(mbql, self.dialect())?;
@@ -266,6 +273,66 @@ impl SqliteEngine {
     pub fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
         introspect_sqlite_connection(&self.conn)
     }
+
+    /// Execute `EXPLAIN QUERY PLAN` inside a rolled-back transaction and emit `ExplainPlanSummary`
+    /// with sequential scan detection and index recommendations.
+    pub fn explain_compiled(
+        &self,
+        compiled: &CompiledSql,
+        _analyze: bool,
+    ) -> Result<ExplainPlanSummary, QueryError> {
+        if compiled.dialect != Dialect::Sqlite {
+            return Err(QueryError::UnsupportedDialect(format!(
+                "SqliteEngine requires sqlite dialect, got {}",
+                compiled.dialect
+            )));
+        }
+        let trimmed_sql = compiled.sql.trim().trim_end_matches(';').trim();
+        let analysis = analyze_native_sql(trimmed_sql);
+        if analysis.has_multiple_statements {
+            return Err(QueryError::Forbidden(
+                "multiple SQL statements are not allowed in EXPLAIN".to_string(),
+            ));
+        }
+        if analysis.is_write_or_ddl {
+            return Err(QueryError::Forbidden(
+                "write/DDL SQL statements are not allowed in read-only EXPLAIN".to_string(),
+            ));
+        }
+
+        let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed_sql}");
+        let bound_values: Vec<rusqlite::types::Value> = compiled
+            .params
+            .iter()
+            .map(SqlValue::to_rusqlite_value)
+            .collect();
+
+        let _ = self.conn.execute_batch("BEGIN;");
+        let lines_res: Result<Vec<String>, QueryError> = (|| {
+            let mut stmt = self
+                .conn
+                .prepare(&explain_sql)
+                .map_err(|e| QueryError::Database(format!("{e} (sql: {explain_sql})")))?;
+            let mut rows = stmt
+                .query(params_from_iter(bound_values.iter()))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let mut lines = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| QueryError::Database(e.to_string()))?
+            {
+                let detail: String = row
+                    .get(3)
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+                lines.push(detail);
+            }
+            Ok(lines)
+        })();
+        let _ = self.conn.execute_batch("ROLLBACK;");
+
+        let lines = lines_res?;
+        Ok(parse_sqlite_explain_plan(&lines, trimmed_sql, true))
+    }
 }
 
 impl QueryDriver for SqliteEngine {
@@ -283,6 +350,14 @@ impl QueryDriver for SqliteEngine {
 
     fn ping(&self) -> Result<(), QueryError> {
         SqliteEngine::ping(self)
+    }
+
+    fn explain_compiled(
+        &self,
+        compiled: &CompiledSql,
+        analyze: bool,
+    ) -> Result<ExplainPlanSummary, QueryError> {
+        SqliteEngine::explain_compiled(self, compiled, analyze)
     }
 }
 

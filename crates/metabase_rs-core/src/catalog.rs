@@ -13,6 +13,7 @@ use crate::mbql::{
     compile_mbql_with_ctes, compile_pivot_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids,
     ModelCte, ModelCteSource,
 };
+use crate::model_persistence::{persisted_view_supports_sandboxes, PersistedModelRecord};
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
 use crate::sandbox::{
     apply_mbql_sandboxes, parse_attribute_sql_value, wrap_native_sql_with_sandboxes, ActiveSandbox,
@@ -22,6 +23,10 @@ use crate::security::{
     analyze_native_sql, dummy_password_verify, extract_sql_identifiers, generate_session_token,
     hash_password, hash_session_token, sanitize_audit_detail, verify_password,
     verify_session_token_hash,
+};
+use crate::snippets::{
+    expand_sql_snippets_with, validate_snippet_content, CreateSnippetInput, SqlSnippetRecord,
+    UpdateSnippetInput,
 };
 use crate::types::CompiledSql;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -233,6 +238,7 @@ pub struct PreparedQuery {
     pub compiled: CompiledSql,
     pub sandboxes: Vec<ActiveSandbox>,
     pub cache_key: String,
+    pub used_persisted_models: Vec<i64>,
 }
 
 fn default_display() -> String {
@@ -520,8 +526,41 @@ impl Catalog {
                     created_at INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS persisted_models (
+                    card_id INTEGER PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    schema_name TEXT NOT NULL,
+                    view_name TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    definition_sql TEXT NOT NULL,
+                    underlying_tables_json TEXT NOT NULL DEFAULT '[]',
+                    output_columns_json TEXT NOT NULL DEFAULT '[]',
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    persisted_at INTEGER NOT NULL,
+                    refreshed_at INTEGER NOT NULL,
+                    last_error TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS sql_snippets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    content TEXT NOT NULL,
+                    collection_id INTEGER REFERENCES collections(id) ON DELETE SET NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS catalog_meta (
+                    meta_key TEXT PRIMARY KEY,
+                    meta_value TEXT NOT NULL
+                );
+
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (1, 'All Users');
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (2, 'Administrators');
+                INSERT OR IGNORE INTO catalog_meta (meta_key, meta_value) VALUES ('permission_graph_revision', '0');
 
                 COMMIT;
                 "#,
@@ -1537,7 +1576,8 @@ impl Catalog {
             || obj.contains_key("native_sql");
 
         if is_native {
-            let compiled = compile_dataset_request(&resolved, Dialect::Sqlite)?;
+            let expanded_req = self.expand_snippets_in_native_request(&resolved, Some(user))?;
+            let compiled = compile_dataset_request(&expanded_req, Dialect::Sqlite)?;
             let analysis = analyze_native_sql(&compiled.sql);
 
             if analysis.has_multiple_statements {
@@ -1722,9 +1762,9 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Grant or deny a permission group access to a collection (`deny`, `read`, `write`).
-    /// Once any group permission is configured on a collection, groups without an explicit grant
-    /// fail closed (`Deny`), turning the collection into a group-private collection.
+    /// Grant or deny a permission group access to a collection (`none`/`deny`, `read`, `write`).
+    /// Once any group permission is configured on a collection (or an ancestor), groups without an
+    /// explicit grant fail closed (`Deny`), turning the collection hierarchy into a private tree.
     pub fn set_collection_permission(
         &self,
         group_id: i64,
@@ -1740,7 +1780,161 @@ impl Catalog {
                 params![group_id, collection_id, level.as_str()],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
+        self.bump_permission_graph_revision()?;
         Ok(())
+    }
+
+    pub fn permission_graph_revision(&self) -> Result<i64, QueryError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT meta_value FROM catalog_meta WHERE meta_key = 'permission_graph_revision'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    fn bump_permission_graph_revision(&self) -> Result<i64, QueryError> {
+        let next = self.permission_graph_revision()?.saturating_add(1);
+        self.conn
+            .execute(
+                "INSERT INTO catalog_meta (meta_key, meta_value) VALUES ('permission_graph_revision', ?1)
+                 ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+                params![next.to_string()],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(next)
+    }
+
+    pub fn list_all_collection_permissions(
+        &self,
+    ) -> Result<Vec<(i64, i64, PermissionLevel)>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT group_id, collection_id, access
+                 FROM collection_permissions
+                 ORDER BY group_id ASC, collection_id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (gid, cid, acc) = r.map_err(|e| QueryError::Database(e.to_string()))?;
+            out.push((gid, cid, PermissionLevel::from_str_level(&acc)?));
+        }
+        Ok(out)
+    }
+
+    /// Atomically apply Collection Permission Graph updates with optimistic revision locking.
+    pub fn apply_collection_permission_graph(
+        &self,
+        expected_revision: i64,
+        entries: &[(i64, i64, PermissionLevel)],
+    ) -> Result<i64, QueryError> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let apply_res: Result<i64, QueryError> = (|| {
+            let current = self.permission_graph_revision()?;
+            if current != expected_revision {
+                return Err(QueryError::Conflict(format!(
+                    "permission graph revision mismatch: expected {expected_revision}, current is {current}"
+                )));
+            }
+            for &(gid, cid, level) in entries {
+                self.conn
+                    .execute(
+                        "INSERT INTO collection_permissions (group_id, collection_id, access)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(group_id, collection_id) DO UPDATE SET access = excluded.access",
+                        params![gid, cid, level.as_str()],
+                    )
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+            }
+            self.bump_permission_graph_revision()
+        })();
+
+        match apply_res {
+            Ok(new_rev) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+                Ok(new_rev)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    /// Resolve a single group's hierarchical permission on `collection_id`, walking parent
+    /// collections (`collection -> parent -> ...`) with explicit child overrides and fail-closed
+    /// inheritance whenever any collection in the ancestry chain has explicit permissions.
+    pub fn effective_group_collection_permission(
+        &self,
+        group_id: i64,
+        collection_id: i64,
+    ) -> Result<PermissionLevel, QueryError> {
+        if group_id == ADMIN_GROUP_ID {
+            return Ok(PermissionLevel::Write);
+        }
+        let mut cur_id = Some(collection_id);
+        let mut visited = BTreeSet::new();
+        let mut restricted_in_chain = false;
+        let mut depth = 0usize;
+
+        while let Some(cid) = cur_id {
+            if depth >= 32 || !visited.insert(cid) {
+                break;
+            }
+            depth += 1;
+            let col = self.get_collection(cid)?;
+            if let Some(level_str) = self
+                .conn
+                .query_row(
+                    "SELECT access FROM collection_permissions
+                     WHERE group_id = ?1 AND collection_id = ?2",
+                    params![group_id, cid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| QueryError::Database(e.to_string()))?
+            {
+                return PermissionLevel::from_str_level(&level_str);
+            }
+            let total_rules: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM collection_permissions WHERE collection_id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            if total_rules > 0 {
+                restricted_in_chain = true;
+            }
+            cur_id = col.parent_id;
+        }
+
+        if restricted_in_chain {
+            Ok(PermissionLevel::Deny)
+        } else {
+            Ok(PermissionLevel::Write)
+        }
     }
 
     pub fn effective_collection_permission(
@@ -1751,50 +1945,41 @@ impl Catalog {
         if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) {
             return Ok(PermissionLevel::Write);
         }
-        let col = self.get_collection(collection_id)?;
-        if let Some(owner_id) = col.owner_id {
-            return if owner_id == user.id {
-                Ok(PermissionLevel::Write)
-            } else {
-                Ok(PermissionLevel::Deny)
-            };
-        }
 
-        let total_rules: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM collection_permissions WHERE collection_id = ?1",
-                params![collection_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| QueryError::Database(e.to_string()))?;
-        if total_rules == 0 {
-            return Ok(PermissionLevel::Write);
-        }
-
-        let mut levels = Vec::new();
-        for &gid in &user.group_ids {
-            if let Some(level_str) = self
-                .conn
-                .query_row(
-                    "SELECT access FROM collection_permissions
-                     WHERE group_id = ?1 AND collection_id = ?2",
-                    params![gid, collection_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| QueryError::Database(e.to_string()))?
-            {
-                levels.push(PermissionLevel::from_str_level(&level_str)?);
+        // Check personal collection ownership across the entire ancestry chain.
+        let mut cur_id = Some(collection_id);
+        let mut visited = BTreeSet::new();
+        let mut depth = 0usize;
+        while let Some(cid) = cur_id {
+            if depth >= 32 || !visited.insert(cid) {
+                break;
             }
+            depth += 1;
+            let col = self.get_collection(cid)?;
+            if let Some(owner_id) = col.owner_id {
+                return if owner_id == user.id {
+                    Ok(PermissionLevel::Write)
+                } else {
+                    Ok(PermissionLevel::Deny)
+                };
+            }
+            cur_id = col.parent_id;
         }
-        if levels.is_empty() || levels.contains(&PermissionLevel::Deny) {
+
+        if user.group_ids.is_empty() {
             return Ok(PermissionLevel::Deny);
         }
-        if levels.contains(&PermissionLevel::Write) {
-            return Ok(PermissionLevel::Write);
+
+        // Additive across groups (Write > Read > Deny/None), matching Metabase's Permission Graph
+        // where `All Users` may be `none` while a team group grants `read` or `write`.
+        let mut best = PermissionLevel::Deny;
+        for &gid in &user.group_ids {
+            let level = self.effective_group_collection_permission(gid, collection_id)?;
+            if level > best {
+                best = level;
+            }
         }
-        Ok(PermissionLevel::Read)
+        Ok(best)
     }
 
     pub fn authorize_collection_access(
@@ -2502,7 +2687,8 @@ impl Catalog {
         let group_ids: Vec<i64> = user.map(|u| u.group_ids.clone()).unwrap_or_default();
 
         if is_native {
-            let compiled_base = compile_dataset_request(&resolved, dialect)?;
+            let expanded_req = self.expand_snippets_in_native_request(&resolved, user)?;
+            let compiled_base = compile_dataset_request(&expanded_req, dialect)?;
             let analysis = analyze_native_sql(&compiled_base.sql);
 
             if analysis.has_multiple_statements {
@@ -2564,10 +2750,11 @@ impl Catalog {
                 &sandboxes,
             );
             Ok(PreparedQuery {
-                resolved_query: resolved,
+                resolved_query: expanded_req,
                 compiled,
                 sandboxes,
                 cache_key,
+                used_persisted_models: Vec::new(),
             })
         } else {
             // 1. Recursively collect all referenced Saved Models (`card__<id>`) in topological order,
@@ -2598,20 +2785,28 @@ impl Catalog {
                 },
             }
 
-            let mut parsed_models: Vec<(String, ParsedModelBody)> =
+            let mut parsed_models: Vec<(i64, String, BTreeSet<String>, ParsedModelBody)> =
                 Vec::with_capacity(ordered_models.len());
+            let mut transitive_tables_by_cte: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
             for card in &ordered_models {
+                let cte_name = format!("card__{}", card.id);
                 let resolved_card = resolve_mbql_ids(&card.dataset_query, &table_ids, &field_ids);
                 let card_obj = resolved_card.as_object().ok_or_else(|| {
                     QueryError::InvalidMbql(format!(
-                        "saved model 'card__{}' has invalid dataset_query",
-                        card.id
+                        "saved model '{cte_name}' has invalid dataset_query"
                     ))
                 })?;
                 if is_native_query_obj(card_obj) {
-                    let parsed = extract_native_request_with_params(card_obj)?;
-                    let compiled_base = compile_dataset_request(&resolved_card, dialect)?;
+                    let expanded_card =
+                        self.expand_snippets_in_native_request(&resolved_card, user)?;
+                    let expanded_obj = expanded_card.as_object().ok_or_else(|| {
+                        QueryError::InvalidMbql(format!(
+                            "saved model '{cte_name}' has invalid expanded dataset_query"
+                        ))
+                    })?;
+                    let parsed = extract_native_request_with_params(expanded_obj)?;
+                    let compiled_base = compile_dataset_request(&expanded_card, dialect)?;
                     let analysis = analyze_native_sql(&compiled_base.sql);
                     if analysis.has_multiple_statements {
                         return Err(QueryError::Forbidden(
@@ -2623,13 +2818,20 @@ impl Catalog {
                             "saved model write/DDL statements are not permitted".to_string(),
                         ));
                     }
+                    let mut model_phys = BTreeSet::new();
                     for t in &analysis.tables {
-                        if !cte_names.contains(t) {
+                        if let Some(inner_phys) = transitive_tables_by_cte.get(t) {
+                            model_phys.extend(inner_phys.iter().cloned());
+                        } else if !cte_names.contains(t) {
+                            model_phys.insert(t.clone());
                             physical_tables.insert(t.clone());
                         }
                     }
+                    transitive_tables_by_cte.insert(cte_name.clone(), model_phys.clone());
                     parsed_models.push((
-                        format!("card__{}", card.id),
+                        card.id,
+                        cte_name,
+                        model_phys,
                         ParsedModelBody::Native {
                             template: parsed.template,
                             vars: parsed.vars,
@@ -2639,13 +2841,20 @@ impl Catalog {
                         },
                     ));
                 } else {
+                    let mut model_phys = BTreeSet::new();
                     for t in extract_mbql_tables(&resolved_card) {
-                        if !cte_names.contains(&t) {
+                        if let Some(inner_phys) = transitive_tables_by_cte.get(&t) {
+                            model_phys.extend(inner_phys.iter().cloned());
+                        } else if !cte_names.contains(&t) {
+                            model_phys.insert(t.clone());
                             physical_tables.insert(t);
                         }
                     }
+                    transitive_tables_by_cte.insert(cte_name.clone(), model_phys.clone());
                     parsed_models.push((
-                        format!("card__{}", card.id),
+                        card.id,
+                        cte_name,
+                        model_phys,
                         ParsedModelBody::Mbql(resolved_card),
                     ));
                 }
@@ -2682,9 +2891,44 @@ impl Catalog {
                 BTreeMap::new()
             };
 
-            // 4. Build sandbox-enforced SQL CTEs for every referenced Saved Model.
+            // 4. Build sandbox-enforced SQL CTEs for every referenced Saved Model, automatically
+            //    routing to materialized views/tables when persisted AND strictly enforcing
+            //    row-level + field-level sandboxes on top (falling back to live CTE if a required
+            //    sandbox filter column is not exposed by the persisted view).
             let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
-            for (cte_name, body) in parsed_models {
+            let mut used_persisted_models: Vec<i64> = Vec::new();
+            for (card_id, cte_name, model_phys, body) in parsed_models {
+                if let Ok(persisted) = self.get_persisted_model(card_id) {
+                    if persisted.state == "persisted" && persisted.database_id == database_id {
+                        let mut relevant_tables: BTreeSet<String> =
+                            model_phys.iter().map(|t| t.to_ascii_lowercase()).collect();
+                        for ut in &persisted.underlying_tables {
+                            relevant_tables.insert(ut.to_ascii_lowercase());
+                        }
+                        let model_sbs: Vec<ActiveSandbox> = sandboxes
+                            .iter()
+                            .filter(|sb| {
+                                relevant_tables.contains(&sb.table_name.to_ascii_lowercase())
+                            })
+                            .cloned()
+                            .collect();
+                        if persisted_view_supports_sandboxes(&persisted.output_columns, &model_sbs)
+                        {
+                            used_persisted_models.push(card_id);
+                            model_ctes.push(ModelCte {
+                                name: cte_name,
+                                source: ModelCteSource::PersistedView {
+                                    schema: Some(persisted.schema_name),
+                                    view_name: persisted.view_name,
+                                    output_columns: persisted.output_columns,
+                                    sandboxes: model_sbs,
+                                },
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 match body {
                     ParsedModelBody::Mbql(model_mbql) => {
                         let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
@@ -2748,6 +2992,7 @@ impl Catalog {
                 compiled,
                 sandboxes,
                 cache_key,
+                used_persisted_models,
             })
         }
     }
@@ -2800,18 +3045,27 @@ impl Catalog {
                 base_sql: String,
             },
         }
-        let mut parsed_models = Vec::with_capacity(ordered_models.len());
+        let mut parsed_models: Vec<(i64, String, BTreeSet<String>, ParsedPivotModel)> =
+            Vec::with_capacity(ordered_models.len());
+        let mut transitive_tables_by_cte: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
         for card in &ordered_models {
+            let cte_name = format!("card__{}", card.id);
             let resolved_card = resolve_mbql_ids(&card.dataset_query, &table_ids, &field_ids);
             let card_obj = resolved_card.as_object().ok_or_else(|| {
                 QueryError::InvalidMbql(format!(
-                    "saved model 'card__{}' has invalid dataset_query",
-                    card.id
+                    "saved model '{cte_name}' has invalid dataset_query"
                 ))
             })?;
             if is_native_query_obj(card_obj) {
-                let parsed = extract_native_request_with_params(card_obj)?;
-                let compiled_base = compile_dataset_request(&resolved_card, dialect)?;
+                let expanded_card = self.expand_snippets_in_native_request(&resolved_card, user)?;
+                let expanded_obj = expanded_card.as_object().ok_or_else(|| {
+                    QueryError::InvalidMbql(format!(
+                        "saved model '{cte_name}' has invalid expanded dataset_query"
+                    ))
+                })?;
+                let parsed = extract_native_request_with_params(expanded_obj)?;
+                let compiled_base = compile_dataset_request(&expanded_card, dialect)?;
                 let analysis = analyze_native_sql(&compiled_base.sql);
                 if analysis.has_multiple_statements {
                     return Err(QueryError::Forbidden(
@@ -2823,13 +3077,20 @@ impl Catalog {
                         "saved model write/DDL statements are not permitted".to_string(),
                     ));
                 }
+                let mut model_phys = BTreeSet::new();
                 for t in &analysis.tables {
-                    if !cte_names.contains(t) {
+                    if let Some(inner_phys) = transitive_tables_by_cte.get(t) {
+                        model_phys.extend(inner_phys.iter().cloned());
+                    } else if !cte_names.contains(t) {
+                        model_phys.insert(t.clone());
                         physical_tables.insert(t.clone());
                     }
                 }
+                transitive_tables_by_cte.insert(cte_name.clone(), model_phys.clone());
                 parsed_models.push((
-                    format!("card__{}", card.id),
+                    card.id,
+                    cte_name,
+                    model_phys,
                     ParsedPivotModel::Native {
                         template: parsed.template,
                         vars: parsed.vars,
@@ -2839,13 +3100,20 @@ impl Catalog {
                     },
                 ));
             } else {
+                let mut model_phys = BTreeSet::new();
                 for t in extract_mbql_tables(&resolved_card) {
-                    if !cte_names.contains(&t) {
+                    if let Some(inner_phys) = transitive_tables_by_cte.get(&t) {
+                        model_phys.extend(inner_phys.iter().cloned());
+                    } else if !cte_names.contains(&t) {
+                        model_phys.insert(t.clone());
                         physical_tables.insert(t);
                     }
                 }
+                transitive_tables_by_cte.insert(cte_name.clone(), model_phys.clone());
                 parsed_models.push((
-                    format!("card__{}", card.id),
+                    card.id,
+                    cte_name,
+                    model_phys,
                     ParsedPivotModel::Mbql(resolved_card),
                 ));
             }
@@ -2882,7 +3150,36 @@ impl Catalog {
         };
 
         let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
-        for (cte_name, body) in parsed_models {
+        let mut used_persisted_models: Vec<i64> = Vec::new();
+        for (card_id, cte_name, model_phys, body) in parsed_models {
+            if let Ok(persisted) = self.get_persisted_model(card_id) {
+                if persisted.state == "persisted" && persisted.database_id == database_id {
+                    let mut relevant_tables: BTreeSet<String> =
+                        model_phys.iter().map(|t| t.to_ascii_lowercase()).collect();
+                    for ut in &persisted.underlying_tables {
+                        relevant_tables.insert(ut.to_ascii_lowercase());
+                    }
+                    let model_sbs: Vec<ActiveSandbox> = sandboxes
+                        .iter()
+                        .filter(|sb| relevant_tables.contains(&sb.table_name.to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
+                    if persisted_view_supports_sandboxes(&persisted.output_columns, &model_sbs) {
+                        used_persisted_models.push(card_id);
+                        model_ctes.push(ModelCte {
+                            name: cte_name,
+                            source: ModelCteSource::PersistedView {
+                                schema: Some(persisted.schema_name),
+                                view_name: persisted.view_name,
+                                output_columns: persisted.output_columns,
+                                sandboxes: model_sbs,
+                            },
+                        });
+                        continue;
+                    }
+                }
+            }
+
             match body {
                 ParsedPivotModel::Mbql(model_mbql) => {
                     let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
@@ -2946,7 +3243,485 @@ impl Catalog {
             compiled,
             sandboxes,
             cache_key,
+            used_persisted_models,
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Model Persistence / Materialization Metadata
+    // -------------------------------------------------------------------------
+
+    /// Compile an unsandboxed Saved Model definition ready for materialization (`CREATE MATERIALIZED VIEW`)
+    /// along with all transitive physical underlying tables (required for downstream RBAC & sandboxing).
+    pub fn prepare_model_for_persistence(
+        &self,
+        card_id: i64,
+        dialect: Dialect,
+    ) -> Result<(CardRecord, CompiledSql, Vec<String>), QueryError> {
+        let card = self.get_card(card_id)?;
+        if !card.is_model {
+            return Err(QueryError::InvalidMbql(format!(
+                "card {card_id} ('{}') is not a saved model (set is_model = true)",
+                card.name
+            )));
+        }
+
+        let prepared =
+            self.authorize_and_prepare_query(None, card.database_id, &card.dataset_query, dialect)?;
+        let analysis = analyze_native_sql(&prepared.compiled.sql);
+        if analysis.has_multiple_statements || analysis.is_write_or_ddl {
+            return Err(QueryError::Forbidden(
+                "cannot materialize a model containing write, DDL, or multi-statement SQL".into(),
+            ));
+        }
+
+        let (table_ids, field_ids) = self.id_maps_for_database(card.database_id)?;
+        let resolved = resolve_mbql_ids(&card.dataset_query, &table_ids, &field_ids);
+        let mut phys: BTreeSet<String> = BTreeSet::new();
+
+        if resolved.as_object().is_some_and(is_native_query_obj) {
+            for t in analysis.tables {
+                phys.insert(t.to_ascii_lowercase());
+            }
+        } else {
+            let mut collect_state = ModelCollectState::default();
+            self.collect_model_cards_topo(
+                &resolved,
+                card.database_id,
+                None,
+                &mut collect_state,
+                0,
+            )?;
+            let cte_names: BTreeSet<String> = collect_state
+                .ordered
+                .iter()
+                .map(|c| format!("card__{}", c.id))
+                .collect();
+            for t in extract_mbql_tables(&resolved) {
+                if !cte_names.contains(&t) {
+                    phys.insert(t.to_ascii_lowercase());
+                }
+            }
+            for dep in &collect_state.ordered {
+                let dep_res = resolve_mbql_ids(&dep.dataset_query, &table_ids, &field_ids);
+                if dep_res.as_object().is_some_and(is_native_query_obj) {
+                    let expanded = self.expand_snippets_in_native_request(&dep_res, None)?;
+                    let c_base = compile_dataset_request(&expanded, dialect)?;
+                    let dep_analysis = analyze_native_sql(&c_base.sql);
+                    for t in dep_analysis.tables {
+                        if !cte_names.contains(&t) {
+                            phys.insert(t.to_ascii_lowercase());
+                        }
+                    }
+                } else {
+                    for t in extract_mbql_tables(&dep_res) {
+                        if !cte_names.contains(&t) {
+                            phys.insert(t.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((card, prepared.compiled, phys.into_iter().collect()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_persisted_model(
+        &self,
+        card_id: i64,
+        database_id: i64,
+        schema_name: &str,
+        view_name: &str,
+        state: &str,
+        definition_sql: &str,
+        underlying_tables: &[String],
+        output_columns: &[String],
+        row_count: i64,
+        last_error: Option<&str>,
+    ) -> Result<PersistedModelRecord, QueryError> {
+        let now = now_unix_secs();
+        let tables_json = serde_json::to_string(underlying_tables)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let cols_json = serde_json::to_string(output_columns)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT INTO persisted_models
+                    (card_id, database_id, schema_name, view_name, state, definition_sql,
+                     underlying_tables_json, output_columns_json, row_count, persisted_at, refreshed_at, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(card_id) DO UPDATE SET
+                    database_id = excluded.database_id,
+                    schema_name = excluded.schema_name,
+                    view_name = excluded.view_name,
+                    state = excluded.state,
+                    definition_sql = excluded.definition_sql,
+                    underlying_tables_json = excluded.underlying_tables_json,
+                    output_columns_json = excluded.output_columns_json,
+                    row_count = excluded.row_count,
+                    persisted_at = excluded.persisted_at,
+                    refreshed_at = excluded.refreshed_at,
+                    last_error = excluded.last_error",
+                params![
+                    card_id,
+                    database_id,
+                    schema_name,
+                    view_name,
+                    state,
+                    definition_sql,
+                    tables_json,
+                    cols_json,
+                    row_count,
+                    now,
+                    now,
+                    last_error
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        self.get_persisted_model(card_id)
+    }
+
+    pub fn update_persisted_model_refresh(
+        &self,
+        card_id: i64,
+        output_columns: &[String],
+        row_count: i64,
+        last_error: Option<&str>,
+    ) -> Result<PersistedModelRecord, QueryError> {
+        let now = now_unix_secs();
+        let cols_json = serde_json::to_string(output_columns)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE persisted_models
+                 SET output_columns_json = ?1, row_count = ?2, refreshed_at = ?3, last_error = ?4, state = 'persisted'
+                 WHERE card_id = ?5",
+                params![cols_json, row_count, now, last_error, card_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!(
+                "persisted model for card {card_id} not found"
+            )));
+        }
+        self.get_persisted_model(card_id)
+    }
+
+    pub fn get_persisted_model(&self, card_id: i64) -> Result<PersistedModelRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT card_id, database_id, schema_name, view_name, state, definition_sql,
+                        underlying_tables_json, output_columns_json, row_count, persisted_at,
+                        refreshed_at, last_error
+                 FROM persisted_models WHERE card_id = ?1",
+                params![card_id],
+                |r| {
+                    let tbls_str: String = r.get(6)?;
+                    let cols_str: String = r.get(7)?;
+                    Ok(PersistedModelRecord {
+                        card_id: r.get(0)?,
+                        database_id: r.get(1)?,
+                        schema_name: r.get(2)?,
+                        view_name: r.get(3)?,
+                        state: r.get(4)?,
+                        definition_sql: r.get(5)?,
+                        underlying_tables: serde_json::from_str(&tbls_str).unwrap_or_default(),
+                        output_columns: serde_json::from_str(&cols_str).unwrap_or_default(),
+                        row_count: r.get(8)?,
+                        persisted_at: r.get(9)?,
+                        refreshed_at: r.get(10)?,
+                        last_error: r.get(11)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| {
+                QueryError::NotFound(format!("persisted model for card {card_id} not found"))
+            })
+    }
+
+    pub fn list_persisted_models(
+        &self,
+        database_id: Option<i64>,
+    ) -> Result<Vec<PersistedModelRecord>, QueryError> {
+        let mut out = Vec::new();
+        if let Some(db_id) = database_id {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT card_id FROM persisted_models WHERE database_id = ?1 ORDER BY card_id ASC")
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let ids = stmt
+                .query_map(params![db_id], |r| r.get::<_, i64>(0))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for id in ids {
+                out.push(
+                    self.get_persisted_model(id.map_err(|e| QueryError::Database(e.to_string()))?)?,
+                );
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT card_id FROM persisted_models ORDER BY card_id ASC")
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            for id in ids {
+                out.push(
+                    self.get_persisted_model(id.map_err(|e| QueryError::Database(e.to_string()))?)?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_persisted_model(&self, card_id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM persisted_models WHERE card_id = ?1",
+                params![card_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!(
+                "persisted model for card {card_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable SQL Snippets (`{{snippet: Name}}`)
+    // -------------------------------------------------------------------------
+
+    pub fn create_snippet(
+        &self,
+        input: &CreateSnippetInput,
+        creator_id: Option<i64>,
+    ) -> Result<SqlSnippetRecord, QueryError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(QueryError::InvalidNativeTemplate(
+                "SQL snippet name cannot be empty".into(),
+            ));
+        }
+        if name.contains('\0') || name.contains('|') {
+            return Err(QueryError::InvalidNativeTemplate(
+                "SQL snippet name cannot contain NUL or '|' characters".into(),
+            ));
+        }
+        validate_snippet_content(name, &input.content)?;
+        if let Some(cid) = input.collection_id {
+            let _ = self.get_collection(cid)?;
+        }
+        let now = now_unix_secs();
+        let res = self.conn.execute(
+            "INSERT INTO sql_snippets (name, description, content, collection_id, archived, creator_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+            params![name, input.description, input.content, input.collection_id, creator_id, now, now],
+        );
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE") {
+                return Err(QueryError::Conflict(format!(
+                    "SQL snippet '{name}' already exists"
+                )));
+            }
+            return Err(QueryError::Database(msg));
+        }
+        let id = self.conn.last_insert_rowid();
+        self.get_snippet(id)
+    }
+
+    pub fn get_snippet(&self, id: i64) -> Result<SqlSnippetRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, description, content, collection_id, archived, creator_id, created_at, updated_at
+                 FROM sql_snippets WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(SqlSnippetRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        content: r.get(3)?,
+                        collection_id: r.get(4)?,
+                        archived: r.get::<_, i64>(5)? != 0,
+                        creator_id: r.get(6)?,
+                        created_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("SQL snippet {id} not found")))
+    }
+
+    pub fn get_snippet_by_name(&self, name: &str) -> Result<SqlSnippetRecord, QueryError> {
+        let trimmed = name.trim();
+        let id_opt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM sql_snippets WHERE LOWER(name) = LOWER(?1)",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let Some(id) = id_opt else {
+            return Err(QueryError::NotFound(format!(
+                "SQL snippet '{trimmed}' not found"
+            )));
+        };
+        self.get_snippet(id)
+    }
+
+    pub fn list_snippets(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<SqlSnippetRecord>, QueryError> {
+        let sql = if include_archived {
+            "SELECT id FROM sql_snippets ORDER BY id ASC"
+        } else {
+            "SELECT id FROM sql_snippets WHERE archived = 0 ORDER BY id ASC"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(self.get_snippet(id.map_err(|e| QueryError::Database(e.to_string()))?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_snippet(
+        &self,
+        id: i64,
+        input: &UpdateSnippetInput,
+    ) -> Result<SqlSnippetRecord, QueryError> {
+        let existing = self.get_snippet(id)?;
+        let name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.name);
+        if name.is_empty() || name.contains('\0') || name.contains('|') {
+            return Err(QueryError::InvalidNativeTemplate(
+                "invalid SQL snippet name".into(),
+            ));
+        }
+        let content = input.content.as_deref().unwrap_or(&existing.content);
+        validate_snippet_content(name, content)?;
+        let description = input
+            .description
+            .as_deref()
+            .or(existing.description.as_deref());
+        let collection_id = input.collection_id.unwrap_or(existing.collection_id);
+        if let Some(cid) = collection_id {
+            let _ = self.get_collection(cid)?;
+        }
+        let archived = input.archived.unwrap_or(existing.archived);
+        let now = now_unix_secs();
+
+        let res = self.conn.execute(
+            "UPDATE sql_snippets
+             SET name = ?1, description = ?2, content = ?3, collection_id = ?4, archived = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                name,
+                description,
+                content,
+                collection_id,
+                if archived { 1i64 } else { 0i64 },
+                now,
+                id
+            ],
+        );
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if msg.contains("UNIQUE") {
+                return Err(QueryError::Conflict(format!(
+                    "SQL snippet '{name}' already exists"
+                )));
+            }
+            return Err(QueryError::Database(msg));
+        }
+        self.get_snippet(id)
+    }
+
+    pub fn delete_snippet(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM sql_snippets WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("SQL snippet {id} not found")));
+        }
+        Ok(())
+    }
+
+    /// Recursively expand `{{snippet: Name}}` tags in a native SQL string using catalog snippets,
+    /// enforcing cycle detection, archive status, and collection-level `Read` permissions.
+    pub fn expand_native_sql_snippets(
+        &self,
+        sql: &str,
+        user: Option<&UserRecord>,
+    ) -> Result<String, QueryError> {
+        if !sql.contains("{{") {
+            return Ok(sql.to_string());
+        }
+        expand_sql_snippets_with(sql, &mut |snippet_name| {
+            let snip = self
+                .get_snippet_by_name(snippet_name)
+                .map_err(|err| match err {
+                    QueryError::NotFound(_) => QueryError::InvalidNativeTemplate(format!(
+                        "unknown SQL snippet '{snippet_name}'"
+                    )),
+                    other => other,
+                })?;
+            if snip.archived {
+                return Err(QueryError::InvalidNativeTemplate(format!(
+                    "SQL snippet '{}' is archived",
+                    snip.name
+                )));
+            }
+            self.authorize_collection_access(user, snip.collection_id, PermissionLevel::Read)?;
+            Ok(snip.content)
+        })
+    }
+
+    fn expand_snippets_in_native_request(
+        &self,
+        resolved: &Value,
+        user: Option<&UserRecord>,
+    ) -> Result<Value, QueryError> {
+        let mut out = resolved.clone();
+        if let Some(native_obj) = out.get_mut("native").and_then(Value::as_object_mut) {
+            if let Some(q) = native_obj.get("query").and_then(Value::as_str) {
+                if q.contains("{{") {
+                    let expanded = self.expand_native_sql_snippets(q, user)?;
+                    native_obj.insert("query".to_string(), Value::String(expanded));
+                }
+            }
+        } else if let Some(q) = out.get("native_sql").and_then(Value::as_str) {
+            if q.contains("{{") {
+                let expanded = self.expand_native_sql_snippets(q, user)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("native_sql".to_string(), Value::String(expanded));
+                }
+            }
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------

@@ -2736,3 +2736,501 @@ fn live_server_pass6_embed_jwt_dashboard_execute_yaml_cli_and_scheduled_alerts()
 
     let _ = std::fs::remove_dir_all(&export_dir);
 }
+
+#[test]
+fn test_pass7_http_explain_model_persist_lineage_snippets_and_permission_graph() {
+    let dir = std::env::temp_dir().join(format!(
+        "metabase_rs_pass7_http_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("analytics.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+
+    let seed_engine = SqliteEngine::open(&db_path).expect("seed db");
+    seed_engine
+        .execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                amount REAL NOT NULL,
+                secret_margin REAL NOT NULL
+             );
+             INSERT INTO orders VALUES
+                (1, 'acme', 'paid', 200.0, 60.0),
+                (2, 'acme', 'paid', 300.0, 90.0),
+                (3, 'globex', 'paid', 750.0, 225.0),
+                (4, 'acme', 'refunded', 80.0, 20.0);",
+        )
+        .expect("seed");
+    drop(seed_engine);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@p7.local",
+            "--admin-password",
+            "Pass7Secret!",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    // Login as admin
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@p7.local", "password": "Pass7Secret!"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 1. POST /api/dataset/explain -> detects Seq Scan + index recommendation
+    let explain_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/explain",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "filter": ["=", ["field", "status"], "paid"],
+                "aggregation": [["sum", ["field", "amount"]]]
+            }
+        })),
+    );
+    assert_eq!(explain_resp.status, 200);
+    let explain_json: Value = serde_json::from_slice(&explain_resp.body).expect("explain");
+    assert_eq!(explain_json["read_only_rolled_back"], true);
+    assert_eq!(
+        explain_json["seq_scans"].as_array().expect("scans").len(),
+        1
+    );
+    assert!(explain_json["index_recommendations"][0]["create_index_sql"]
+        .as_str()
+        .expect("sql")
+        .contains("CREATE INDEX"));
+
+    // 2. Reusable SQL Snippets CRUD + Execution via `/api/dataset`
+    let snip_resp = http_call(
+        port,
+        "POST",
+        "/api/native-query-snippet",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Paid Filter",
+            "description": "Only paid orders",
+            "content": "status = 'paid' AND amount >= {{min_amt}}"
+        })),
+    );
+    assert_eq!(snip_resp.status, 200);
+    let snip_id = serde_json::from_slice::<Value>(&snip_resp.body).expect("snip")["id"]
+        .as_i64()
+        .expect("sid");
+
+    let snip_q = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "native",
+            "native": {
+                "query": "SELECT SUM(amount) AS total FROM orders WHERE {{snippet: Paid Filter | min_amt=floor_val}}",
+                "template-tags": {"floor_val": {"name": "floor_val", "type": "number"}},
+                "params": {"floor_val": 250}
+            }
+        })),
+    );
+    assert_eq!(snip_q.status, 200);
+    let snip_ds: Value = serde_json::from_slice(&snip_q.body).expect("snip ds");
+    assert_eq!(snip_ds["data"]["rows"], json!([[1050.0]]));
+
+    // 3. Collection Permission Graph (`GET`/`PUT /api/permissions/graph`) with hierarchy & 409 conflict
+    let col_parent = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/collection",
+            Some(&admin_tok),
+            Some(&json!({"name": "Finance Root"})),
+        )
+        .body,
+    )
+    .expect("c1")["id"]
+        .as_i64()
+        .expect("c1 id");
+    let col_child = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/collection",
+            Some(&admin_tok),
+            Some(&json!({"name": "Finance Board", "parent_id": col_parent})),
+        )
+        .body,
+    )
+    .expect("c2")["id"]
+        .as_i64()
+        .expect("c2 id");
+    let grp_acme = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Acme"})),
+        )
+        .body,
+    )
+    .expect("grp")["id"]
+        .as_i64()
+        .expect("gid");
+    let u_acme = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({
+                "email": "acme@p7.local",
+                "first_name": "Acme",
+                "last_name": "User",
+                "password": "UserPass7!",
+                "group_ids": [grp_acme]
+            })),
+        )
+        .body,
+    )
+    .expect("u")["id"]
+        .as_i64()
+        .expect("uid");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{u_acme}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "acme"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_acme, "database_id": 1, "table_name": "orders", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_acme,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id",
+                "allowed_fields": ["id", "tenant_id", "status", "amount"]
+            })),
+        )
+        .status,
+        200
+    );
+
+    let graph0 = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "GET",
+            "/api/permissions/graph",
+            Some(&admin_tok),
+            None,
+        )
+        .body,
+    )
+    .expect("g0");
+    let rev0 = graph0["revision"].as_i64().expect("rev0");
+    let upd_payload = json!({
+        "revision": rev0,
+        "groups": {
+            "1": { col_parent.to_string(): "none" },
+            grp_acme.to_string(): { col_parent.to_string(): "read" }
+        }
+    });
+    let put_ok = http_call(
+        port,
+        "PUT",
+        "/api/permissions/graph",
+        Some(&admin_tok),
+        Some(&upd_payload),
+    );
+    assert_eq!(put_ok.status, 200);
+    let graph1: Value = serde_json::from_slice(&put_ok.body).expect("g1");
+    assert_eq!(graph1["revision"], rev0 + 1);
+    assert_eq!(
+        graph1["groups"][grp_acme.to_string()][col_child.to_string()],
+        "read"
+    );
+    // Stale revision -> 409 Conflict
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/graph",
+            Some(&admin_tok),
+            Some(&upd_payload),
+        )
+        .status,
+        409
+    );
+
+    // 4. Model Persistence (`POST /api/model/:id/persist` + `/refresh`) & Sandboxed Query
+    let model_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Paid Orders Persisted",
+                "collection_id": col_child,
+                "database_id": 1,
+                "is_model": true,
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {"source-table": "orders", "filter": ["=", ["field", "status"], "paid"]}
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("model")["id"]
+        .as_i64()
+        .expect("mid");
+    let persist_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/model/{model_id}/persist"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(persist_resp.status, 200);
+    let p_json: Value = serde_json::from_slice(&persist_resp.body).expect("p");
+    assert_eq!(p_json["row_count"], 3);
+
+    // Login as Acme user (inherited read on Finance Board + sandboxed to tenant_id='acme')
+    let acme_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "acme@p7.local", "password": "UserPass7!"})),
+        )
+        .body,
+    )
+    .expect("acme login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Acme querying persisted model sees ONLY Acme's 500.0 (zero sandbox bypass!)
+    let acme_ds = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&acme_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {
+                "source-table": format!("card__{model_id}"),
+                "aggregation": [["sum", ["field", "amount"]]]
+            }
+        })),
+    );
+    assert_eq!(acme_ds.status, 200);
+    let acme_val: Value = serde_json::from_slice(&acme_ds.body).expect("acme val");
+    assert_eq!(acme_val["data"]["rows"], json!([[500.0]]));
+    assert!(acme_val["data"]["native_form"]["query"]
+        .as_str()
+        .expect("sql")
+        .contains(p_json["view_name"].as_str().expect("vn")));
+
+    // Acme attempting to access restricted column `secret_margin` -> 403 Forbidden!
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/dataset",
+            Some(&acme_tok),
+            Some(&json!({
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{model_id}"),
+                    "fields": [["field", "secret_margin"]]
+                }
+            })),
+        )
+        .status,
+        403
+    );
+
+    // Refresh model endpoint works cleanly
+    let refresh_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/model/{model_id}/refresh"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(refresh_resp.status, 200);
+
+    // 5. Data Lineage & Impact Graph (`GET /api/lineage` & `GET /api/lineage?table=orders&column=amount`)
+    let card_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "Amount Total KPI",
+                "collection_id": col_child,
+                "database_id": 1,
+                "dataset_query": {
+                    "database": 1,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{model_id}"),
+                        "aggregation": [["sum", ["field", "amount"]]]
+                    }
+                }
+            })),
+        )
+        .body,
+    )
+    .expect("card")["id"]
+        .as_i64()
+        .expect("cid");
+    let dash_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/dashboard",
+            Some(&admin_tok),
+            Some(&json!({"name": "CFO Overview", "collection_id": col_child})),
+        )
+        .body,
+    )
+    .expect("dash")["id"]
+        .as_i64()
+        .expect("did");
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/dashboard/{dash_id}/cards"),
+            Some(&admin_tok),
+            Some(&json!({"card_id": card_id, "row": 0, "col": 0})),
+        )
+        .status,
+        200
+    );
+
+    let lineage_resp = http_call(port, "GET", "/api/lineage", Some(&admin_tok), None);
+    assert_eq!(lineage_resp.status, 200);
+    let lineage_json: Value = serde_json::from_slice(&lineage_resp.body).expect("lin");
+    assert_eq!(lineage_json["has_cycles"], false);
+    assert!(lineage_json["summary"]["models"].as_u64().expect("m") >= 1);
+    assert!(lineage_json["summary"]["snippets"].as_u64().expect("s") >= 1);
+
+    let impact_resp = http_call(
+        port,
+        "GET",
+        "/api/lineage?table=orders&column=amount",
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(impact_resp.status, 200);
+    let impact_json: Value = serde_json::from_slice(&impact_resp.body).expect("impact");
+    assert_eq!(
+        impact_json["impacted_models"].as_array().expect("im").len(),
+        1
+    );
+    assert_eq!(
+        impact_json["impacted_cards"].as_array().expect("ic").len(),
+        1
+    );
+    assert_eq!(
+        impact_json["impacted_dashboards"]
+            .as_array()
+            .expect("id")
+            .len(),
+        1
+    );
+
+    // Cleanup snippet delete
+    assert_eq!(
+        http_call(
+            port,
+            "DELETE",
+            &format!("/api/native-query-snippet/{snip_id}"),
+            Some(&admin_tok),
+            None,
+        )
+        .status,
+        204
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

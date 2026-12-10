@@ -4,8 +4,10 @@ use crate::engine::{
     IntrospectedTable, NativeForm, QueryDriver,
 };
 use crate::error::QueryError;
+use crate::explain::{parse_postgres_explain_json, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::security::analyze_native_sql;
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
 use postgres::types::{private::BytesMut, FromSql, IsNull, ToSql, Type};
 use postgres::{Client, NoTls};
@@ -504,6 +506,168 @@ impl PostgresDriver {
         self.execute_compiled(&compiled)
     }
 
+    /// Execute `EXPLAIN (ANALYZE, FORMAT JSON)` (or `EXPLAIN (FORMAT JSON)` when `analyze == false`)
+    /// inside a strict `BEGIN TRANSACTION READ ONLY ... ROLLBACK` transaction so even
+    /// `EXPLAIN ANALYZE` can NEVER mutate database state.
+    pub fn explain_compiled(
+        &self,
+        compiled: &CompiledSql,
+        analyze: bool,
+    ) -> Result<ExplainPlanSummary, QueryError> {
+        if compiled.dialect != Dialect::Postgres {
+            return Err(QueryError::UnsupportedDialect(format!(
+                "PostgresDriver requires postgres dialect, got {}",
+                compiled.dialect
+            )));
+        }
+
+        let trimmed_sql = compiled.sql.trim().trim_end_matches(';').trim();
+        let analysis = analyze_native_sql(trimmed_sql);
+        if analysis.has_multiple_statements {
+            return Err(QueryError::Forbidden(
+                "multiple SQL statements are not allowed in EXPLAIN".to_string(),
+            ));
+        }
+
+        let explain_sql = if analyze {
+            format!("EXPLAIN (ANALYZE, FORMAT JSON) {trimmed_sql}")
+        } else {
+            format!("EXPLAIN (FORMAT JSON) {trimmed_sql}")
+        };
+
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+
+        let mut tx = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        let plan_result: Result<Value, QueryError> = (|| {
+            let stmt = match tx.prepare(&explain_sql) {
+                Ok(s) => s,
+                Err(err) => {
+                    let is_indeterminate = err
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code() == "42P18");
+                    if is_indeterminate && !compiled.params.is_empty() {
+                        let hint_types: Vec<Type> = compiled
+                            .params
+                            .iter()
+                            .map(default_pg_type_for_sql_value)
+                            .collect();
+                        tx.prepare_typed(&explain_sql, &hint_types).map_err(|e2| {
+                            QueryError::Database(format!(
+                                "{} (sql: {})",
+                                format_pg_error(&e2),
+                                explain_sql
+                            ))
+                        })?
+                    } else {
+                        return Err(QueryError::Database(format!(
+                            "{} (sql: {})",
+                            format_pg_error(&err),
+                            explain_sql
+                        )));
+                    }
+                }
+            };
+
+            let expected_types = stmt.params();
+            if compiled.params.len() != expected_types.len() {
+                return Err(QueryError::Database(format!(
+                    "parameter count mismatch: SQL expects {}, got {}",
+                    expected_types.len(),
+                    compiled.params.len()
+                )));
+            }
+
+            let bound_params: Vec<PgParam<'_>> = compiled
+                .params
+                .iter()
+                .zip(expected_types.iter())
+                .map(|(value, target_type)| PgParam { value, target_type })
+                .collect();
+            let param_refs: Vec<&(dyn ToSql + Sync)> = bound_params
+                .iter()
+                .map(|p| p as &(dyn ToSql + Sync))
+                .collect();
+
+            let rows = tx.query(&stmt, &param_refs).map_err(|e| {
+                QueryError::Database(format!("{} (sql: {})", format_pg_error(&e), explain_sql))
+            })?;
+            let first = rows.first().ok_or_else(|| {
+                QueryError::Database("PostgreSQL EXPLAIN returned zero rows".into())
+            })?;
+            let cell: PgCellValue = first.try_get(0).map_err(|e| {
+                QueryError::Database(format!("failed to decode EXPLAIN JSON plan: {e}"))
+            })?;
+            Ok(cell.0)
+        })();
+
+        // Unconditionally roll back the read-only transaction.
+        let _ = tx.rollback();
+
+        let raw_plan = plan_result?;
+        parse_postgres_explain_json(&raw_plan, trimmed_sql, analyze, true)
+    }
+
+    /// Return ordered column names for any PostgreSQL table, view, or materialized view via
+    /// `pg_catalog.pg_attribute`.
+    pub fn list_relation_columns(
+        &self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<String>, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+        let rows = client
+            .query(
+                "SELECT a.attname
+                 FROM pg_catalog.pg_attribute a
+                 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1
+                   AND c.relname = $2
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
+                 ORDER BY a.attnum ASC",
+                &[&schema, &relation],
+            )
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        let mut cols = Vec::with_capacity(rows.len());
+        for r in rows {
+            let name: String = r
+                .try_get(0)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            cols.push(name);
+        }
+        Ok(cols)
+    }
+
+    /// Return exact `COUNT(*)` for a schema-qualified PostgreSQL relation (table or materialized view).
+    pub fn count_relation_rows(&self, schema: &str, relation: &str) -> Result<i64, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+        let qualified = format!(
+            "{}.{}",
+            Dialect::Postgres.quote_ident(schema),
+            Dialect::Postgres.quote_ident(relation)
+        );
+        let row = client
+            .query_one(&format!("SELECT COUNT(*) FROM {qualified}"), &[])
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+        row.try_get::<_, i64>(0)
+            .map_err(|e| QueryError::Database(e.to_string()))
+    }
+
     /// Introspect user schemas, tables, columns, PostgreSQL types, primary keys, and foreign keys
     /// via `information_schema` + `pg_catalog`.
     pub fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
@@ -744,6 +908,14 @@ impl QueryDriver for PostgresDriver {
 
     fn ping(&self) -> Result<(), QueryError> {
         PostgresDriver::ping(self)
+    }
+
+    fn explain_compiled(
+        &self,
+        compiled: &CompiledSql,
+        analyze: bool,
+    ) -> Result<ExplainPlanSummary, QueryError> {
+        PostgresDriver::explain_compiled(self, compiled, analyze)
     }
 }
 

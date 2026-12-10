@@ -9,13 +9,18 @@ pub mod dialect;
 pub mod embed;
 pub mod engine;
 pub mod error;
+pub mod explain;
+pub mod lineage;
 pub mod mbql;
 pub mod metrics;
+pub mod model_persistence;
 pub mod native;
+pub mod permissions_graph;
 pub mod pivot;
 pub mod postgres_driver;
 pub mod sandbox;
 pub mod security;
+pub mod snippets;
 pub mod types;
 pub mod xlsx;
 pub mod xray;
@@ -65,6 +70,14 @@ pub use engine::{
     SqliteEngine,
 };
 pub use error::QueryError;
+pub use explain::{
+    extract_filter_columns, parse_postgres_explain_json, parse_sqlite_explain_plan,
+    ExplainPlanSummary, IndexRecommendation, SeqScanFinding,
+};
+pub use lineage::{
+    build_lineage_graph, ImpactReport, ImpactedAsset, LineageEdge, LineageGraph, LineageNode,
+    LineageNodeKind, LineageSummary,
+};
 pub use mbql::{
     apply_drill_through, build_drill_through_query, compile_mbql, compile_mbql_to_postgres,
     compile_mbql_with_ctes, compile_pivot_mbql, compile_pivot_mbql_with_ctes,
@@ -72,9 +85,19 @@ pub use mbql::{
     DrillThroughAction, ModelCte, ModelCteSource,
 };
 pub use metrics::{normalize_route_label, MetricsRegistry, QUERY_LATENCY_BUCKETS_SECS};
+pub use model_persistence::{
+    format_sql_literal, inline_sql_literals_for_ddl, persist_model_postgres, persist_model_sqlite,
+    persisted_view_name_for_model, persisted_view_supports_sandboxes, refresh_model_postgres,
+    refresh_model_sqlite, unpersist_model_postgres, unpersist_model_sqlite,
+    validate_persist_schema, PersistedModelRecord, DEFAULT_PERSIST_SCHEMA,
+};
 pub use native::{
     compile_native_sql, compile_native_sql_with_offset, compile_native_template,
     is_valid_iso_date_or_datetime,
+};
+pub use permissions_graph::{
+    get_collection_permission_graph, level_to_graph_str, parse_graph_level,
+    update_collection_permission_graph, CollectionPermissionGraph, UpdatePermissionGraphInput,
 };
 pub use pivot::{
     build_pivot_response, extract_pivot_axes_from_request, PivotResponse, PivotSummary,
@@ -94,6 +117,11 @@ pub use security::{
     generate_session_token, hash_password, hash_session_token, sanitize_audit_detail,
     sanitize_spreadsheet_cell, validate_json_nesting_depth, verify_password,
     verify_session_token_hash, NativeSqlAnalysis, MAX_JSON_NESTING_DEPTH,
+};
+pub use snippets::{
+    expand_sql_snippets_map, expand_sql_snippets_with, extract_snippet_references,
+    parse_snippet_invocation, validate_snippet_content, CreateSnippetInput, SnippetInvocation,
+    SqlSnippetRecord, UpdateSnippetInput, MAX_SNIPPET_DEPTH,
 };
 pub use types::{CompiledSql, NativeParamType, SqlValue, TemplateTag};
 pub use xlsx::{

@@ -21,6 +21,14 @@ pub enum ModelCteSource {
         tags: BTreeMap<String, TemplateTag>,
         sandboxes: Vec<ActiveSandbox>,
     },
+    /// Materialized view / cache table backing a persisted Saved Model, with row-level and
+    /// field-level sandboxes strictly applied on top (zero sandbox bypass).
+    PersistedView {
+        schema: Option<String>,
+        view_name: String,
+        output_columns: Vec<String>,
+        sandboxes: Vec<ActiveSandbox>,
+    },
 }
 
 /// A named SQL CTE backing a resolved Saved Question / Model (`source-table: "card__<id>"`).
@@ -70,6 +78,93 @@ fn validate_identifier(ident: &str, label: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
+fn compile_persisted_view_cte(
+    schema: Option<&str>,
+    view_name: &str,
+    output_columns: &[String],
+    sandboxes: &[ActiveSandbox],
+    ctx: &mut CompilerCtx,
+) -> Result<String, QueryError> {
+    validate_identifier(view_name, "persisted view name")?;
+    let relation = match (schema, ctx.dialect) {
+        (Some(s), Dialect::Postgres) if !s.trim().is_empty() => {
+            validate_identifier(s, "persisted schema name")?;
+            format!(
+                "{}.{}",
+                ctx.dialect.quote_ident(s),
+                ctx.dialect.quote_ident(view_name)
+            )
+        }
+        _ => ctx.dialect.quote_ident(view_name),
+    };
+
+    if sandboxes.is_empty() {
+        return Ok(format!("SELECT * FROM {relation}"));
+    }
+
+    // Intersect any configured `allowed_fields` whitelists with the persisted view's actual columns.
+    let mut allowed_set: Option<BTreeSet<String>> = None;
+    for sb in sandboxes {
+        if let Some(fields) = &sb.allowed_fields {
+            let set: BTreeSet<String> = fields
+                .iter()
+                .map(|f| f.trim().to_ascii_lowercase())
+                .collect();
+            allowed_set = Some(match allowed_set {
+                Some(existing) => existing.intersection(&set).cloned().collect(),
+                None => set,
+            });
+        }
+    }
+
+    let projection = if let Some(allowed) = allowed_set {
+        let cols: Vec<String> = if output_columns.is_empty() {
+            allowed.iter().map(|c| ctx.dialect.quote_ident(c)).collect()
+        } else {
+            output_columns
+                .iter()
+                .filter(|c| allowed.contains(&c.trim().to_ascii_lowercase()))
+                .map(|c| ctx.dialect.quote_ident(c))
+                .collect()
+        };
+        if cols.is_empty() {
+            return Err(QueryError::Forbidden(
+                "field-level sandbox hides all columns of persisted model".into(),
+            ));
+        }
+        cols.join(", ")
+    } else {
+        "*".to_string()
+    };
+
+    // Deduplicate row-level predicates deterministically and bind all values as parameters.
+    let mut seen_preds: BTreeSet<String> = BTreeSet::new();
+    let mut clauses = Vec::with_capacity(sandboxes.len());
+    for sb in sandboxes {
+        let pred_key = format!(
+            "{}={}",
+            sb.column_name.to_ascii_lowercase(),
+            sb.attribute_value.to_json()
+        );
+        if !seen_preds.insert(pred_key) {
+            continue;
+        }
+        ctx.params.push(sb.attribute_value.clone());
+        let ph = ctx.dialect.placeholder(ctx.params.len());
+        let qcol = ctx.dialect.quote_ident(&sb.column_name);
+        clauses.push(format!("{qcol} = {ph}"));
+    }
+
+    if clauses.is_empty() {
+        Ok(format!("SELECT {projection} FROM {relation}"))
+    } else {
+        Ok(format!(
+            "SELECT {projection} FROM {relation} WHERE {}",
+            clauses.join(" AND ")
+        ))
+    }
+}
+
 /// Compile a Metabase MBQL JSON query into parameterized SQL for the requested dialect.
 /// Supports both classic single-stage (`{"query": {...}}`) and multi-stage CTE pipelines
 /// (`{"stages": [...]}` or `{"query": {"stages": [...]}}`).
@@ -112,6 +207,18 @@ pub fn compile_mbql_with_ctes(
                 ctx.params.extend(wrapped.params);
                 wrapped.sql
             }
+            ModelCteSource::PersistedView {
+                schema,
+                view_name,
+                output_columns,
+                sandboxes,
+            } => compile_persisted_view_cte(
+                schema.as_deref(),
+                view_name,
+                output_columns,
+                sandboxes,
+                &mut ctx,
+            )?,
         };
         let quoted_cte = ctx.dialect.quote_ident(&cte.name);
         prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));
@@ -262,6 +369,18 @@ pub fn compile_pivot_mbql_with_ctes(
                 ctx.params.extend(wrapped.params);
                 wrapped.sql
             }
+            ModelCteSource::PersistedView {
+                schema,
+                view_name,
+                output_columns,
+                sandboxes,
+            } => compile_persisted_view_cte(
+                schema.as_deref(),
+                view_name,
+                output_columns,
+                sandboxes,
+                &mut ctx,
+            )?,
         };
         let quoted_cte = ctx.dialect.quote_ident(&cte.name);
         prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));

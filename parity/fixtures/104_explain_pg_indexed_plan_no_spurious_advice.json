@@ -1,0 +1,21 @@
+{
+  "kind": "explain_pg_indexed_plan",
+  "raw_plan": [
+    {
+      "Plan": {
+        "Node Type": "Index Scan",
+        "Index Name": "idx_orders_status",
+        "Relation Name": "orders",
+        "Alias": "orders",
+        "Startup Cost": 0.29,
+        "Total Cost": 8.31,
+        "Plan Rows": 1,
+        "Actual Rows": 1,
+        "Actual Total Time": 0.09,
+        "Index Cond": "(status = $1)"
+      },
+      "Planning Time": 0.08,
+      "Execution Time": 0.14
+    }
+  ]
+}

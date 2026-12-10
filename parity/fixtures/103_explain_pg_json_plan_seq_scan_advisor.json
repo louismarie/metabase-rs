@@ -1,0 +1,31 @@
+{
+  "kind": "explain_pg_seq_scan_advisor",
+  "sql": "SELECT o.id, o.amount FROM orders o WHERE o.status = 'paid' AND o.tenant_id = $1",
+  "raw_plan": [
+    {
+      "Plan": {
+        "Node Type": "Sort",
+        "Startup Cost": 500.0,
+        "Total Cost": 512.75,
+        "Plan Rows": 150,
+        "Actual Rows": 148,
+        "Actual Total Time": 5.95,
+        "Plans": [
+          {
+            "Node Type": "Seq Scan",
+            "Relation Name": "orders",
+            "Alias": "o",
+            "Startup Cost": 0.0,
+            "Total Cost": 480.0,
+            "Plan Rows": 150,
+            "Actual Rows": 148,
+            "Filter": "((o.status = 'paid'::text) AND (o.tenant_id = $1))",
+            "Rows Removed by Filter": 14852
+          }
+        ]
+      },
+      "Planning Time": 0.22,
+      "Execution Time": 6.12
+    }
+  ]
+}

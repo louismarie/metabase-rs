@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod pass6_eval;
+mod pass7_eval;
 mod pg_oracle;
 
 use clap::{Parser, Subcommand};
@@ -2444,6 +2445,8 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
         "e2e_pass5_pipeline" => eval_e2e_pass5_pipeline_fixture(fixture),
         other => {
             if let Some(res) = pass6_eval::eval_pass6_kind(other, fixture) {
+                res
+            } else if let Some(res) = pass7_eval::eval_pass7_kind(other, fixture) {
                 res
             } else {
                 Err(format!("unknown fixture kind: {other}").into())
