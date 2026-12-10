@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_mbql_qualify_sandbox_pii",
+  "description": "Row-level MBQL window functions + QUALIFY (native SF/BQ, derived wrapper PG/SQLite/MySQL/CH) enforcing row/field sandboxing and email_mask PII redaction"
+}

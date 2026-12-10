@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_pg_hash_spill_and_grade_a_plan",
+  "description": "Pure-Rust PG16 EXPLAIN multi-batch Hash spill detection vs clean Index Only Scan Grade A plan with 100% buffer hit ratio & zero spurious recommendations"
+}

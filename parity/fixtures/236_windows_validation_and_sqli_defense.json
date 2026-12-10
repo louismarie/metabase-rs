@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_validation_and_sqli_defense",
+  "description": "Adversarial window validation rejecting 0/oversized offsets, inverted frames, ranking frames, NUL-byte SQLi & parameterizing lag string defaults"
+}

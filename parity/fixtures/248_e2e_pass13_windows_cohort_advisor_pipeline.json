@@ -1,0 +1,4 @@
+{
+  "kind": "p13_e2e_pass13_pipeline",
+  "description": "End-to-end Pass 13 offline pipeline: 6-warehouse windows + live sandboxed cohort retention matrix + PG16 EXPLAIN advisor before/after score improvement"
+}

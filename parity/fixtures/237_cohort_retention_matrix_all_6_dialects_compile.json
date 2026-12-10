@@ -1,0 +1,4 @@
+{
+  "kind": "p13_cohort_retention_all_6_dialects_compile",
+  "description": "Declarative Cohort Retention Matrix SQL compiler verified across all 6 warehouses and 5 time granularities (day/week/month/quarter/year)"
+}

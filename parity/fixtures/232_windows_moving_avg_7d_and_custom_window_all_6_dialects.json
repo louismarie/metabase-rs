@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_moving_avg_7d_all_6_dialects",
+  "description": "Compile 7-day moving_avg(7) and moving_avg(1) across all 6 warehouses with live SQLite rolling-mean verification"
+}

@@ -343,6 +343,17 @@ impl PostgresDriver {
             .map_err(|e| QueryError::Database(e.to_string()))
     }
 
+    /// Execute a single SQL statement in autocommit mode (required for `CREATE INDEX CONCURRENTLY`).
+    pub fn execute_statement(&self, sql: &str) -> Result<u64, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+        client
+            .execute(sql, &[])
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))
+    }
+
     /// Atomically create (optionally replacing) a table and insert parameterized rows inside a
     /// single PostgreSQL transaction using binary typed parameter encoding (`PgParam`).
     pub fn ingest_table(
@@ -728,9 +739,9 @@ impl PostgresDriver {
         self.execute_compiled(&compiled)
     }
 
-    /// Execute `EXPLAIN (ANALYZE, FORMAT JSON)` (or `EXPLAIN (FORMAT JSON)` when `analyze == false`)
-    /// inside a strict `BEGIN TRANSACTION READ ONLY ... ROLLBACK` transaction so even
-    /// `EXPLAIN ANALYZE` can NEVER mutate database state.
+    /// Execute `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` (or `EXPLAIN (FORMAT JSON)` when
+    /// `analyze == false`) inside a strict `BEGIN TRANSACTION READ ONLY ... ROLLBACK` transaction
+    /// so even `EXPLAIN ANALYZE` can NEVER mutate database state.
     pub fn explain_compiled(
         &self,
         compiled: &CompiledSql,
@@ -750,9 +761,14 @@ impl PostgresDriver {
                 "multiple SQL statements are not allowed in EXPLAIN".to_string(),
             ));
         }
+        if analysis.is_write_or_ddl {
+            return Err(QueryError::Forbidden(
+                "write/DDL statements are not allowed in read-only EXPLAIN".to_string(),
+            ));
+        }
 
         let explain_sql = if analyze {
-            format!("EXPLAIN (ANALYZE, FORMAT JSON) {trimmed_sql}")
+            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed_sql}")
         } else {
             format!("EXPLAIN (FORMAT JSON) {trimmed_sql}")
         };

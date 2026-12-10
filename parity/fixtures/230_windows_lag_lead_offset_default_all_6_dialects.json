@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_lag_lead_default_all_6_dialects",
+  "description": "Compile lag(col, offset, default) and lead(col, offset, default) with parameterized defaults across all 6 warehouses (incl. ClickHouse lagInFrame/leadInFrame)"
+}

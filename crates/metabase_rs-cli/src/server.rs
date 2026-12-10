@@ -1,20 +1,22 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
     apply_parameters_to_dataset_query, apply_parameters_with_defs, ask_question_with_driver,
-    build_drill_through_query, build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
-    compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv, dataset_to_json,
-    dataset_to_ndjson_with_options, dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert,
-    evaluate_alert_at, execute_federated_query, extract_pivot_axes_from_request,
-    generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
-    hash_session_token, infer_chart_type, ingest_csv_postgres, ingest_csv_sqlite,
-    notification_audit_summary, now_unix_secs, params_for_dashcard, parse_and_infer_csv,
-    persist_model_postgres, persist_model_sqlite, plan_dashboard_drill, refresh_model_postgres,
-    refresh_model_sqlite, render_dataset_svg, resolve_embed_params, resolve_embed_user,
-    sign_embed_token, simulate_policy_access, unpersist_model_postgres, unpersist_model_sqlite,
-    update_collection_permission_graph, validate_json_nesting_depth, validate_query_id,
-    validate_statement_timeout_ms, verify_embed_token_for_card, verify_embed_token_for_dashboard,
-    ActiveQueriesHealthSummary, ActiveQueryRegistry, AddDashcardInput, AlertChannelType,
-    AskDatasetRequest, CacheHealthSummary, Catalog, ChartOptions, ChartTheme, ChartType,
+    build_cohort_base_mbql, build_cohort_matrix_from_dataset, build_drill_through_query,
+    build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
+    compile_cohort_retention_sql, compile_dataset_request, compile_mbql_all_dialects,
+    dataset_to_csv, dataset_to_json, dataset_to_ndjson_with_options, dataset_to_xlsx,
+    embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at, execute_federated_query,
+    extract_pivot_axes_from_request, generate_session_token, generate_xray_dashboard,
+    get_collection_permission_graph, hash_session_token, infer_chart_type, ingest_csv_postgres,
+    ingest_csv_sqlite, notification_audit_summary, now_unix_secs, params_for_dashcard,
+    parse_and_infer_csv, persist_model_postgres, persist_model_sqlite, plan_dashboard_drill,
+    refresh_model_postgres, refresh_model_sqlite, render_dataset_svg, resolve_embed_params,
+    resolve_embed_user, sign_embed_token, simulate_policy_access, unpersist_model_postgres,
+    unpersist_model_sqlite, update_collection_permission_graph, validate_cohort_request,
+    validate_json_nesting_depth, validate_query_id, validate_statement_timeout_ms,
+    verify_embed_token_for_card, verify_embed_token_for_dashboard, ActiveQueriesHealthSummary,
+    ActiveQueryRegistry, AddDashcardInput, AlertChannelType, AskDatasetRequest, CacheHealthSummary,
+    Catalog, ChartOptions, ChartTheme, ChartType, CohortRetentionMatrix, CohortRetentionRequest,
     ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
     CreateMetricInput, CreateSegmentInput, CreateSnippetInput, CronSchedule, CrossFilterSelection,
     CsvUploadLimits, DashboardDrillRequest, DashboardDrillResponse, DashboardExecutionResponse,
@@ -1083,6 +1085,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("POST", ["api", "dataset", "explain"]) => {
             handle_explain_dataset(current_user.as_ref(), &req.body, state)
         }
+        ("POST", ["api", "dataset", "cohort"]) => {
+            handle_cohort_dataset(current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "dataset", "federated"]) => {
             handle_federated_dataset(current_user.as_ref(), &req.body, state)
         }
@@ -1134,7 +1139,7 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         (
             _,
             ["api", "dataset"]
-            | ["api", "dataset", "json" | "csv" | "xlsx" | "ndjson"]
+            | ["api", "dataset", "json" | "csv" | "xlsx" | "ndjson" | "cohort" | "explain"]
             | ["api", "dataset", "export", "ndjson"],
         ) => method_not_allowed(method, path),
         _ => HttpResponse::json(
@@ -5613,8 +5618,12 @@ fn handle_explain_dataset(
                     "dialect": summary.dialect,
                     "analyze": summary.analyze,
                     "total_cost": summary.total_cost,
+                    "cost_score": summary.advisor.query_cost_score,
+                    "grade": summary.advisor.performance_grade,
                     "seq_scans": summary.seq_scans.len(),
                     "recommendations": summary.index_recommendations.len(),
+                    "advisor_findings": summary.advisor.findings.len(),
+                    "concurrent_recommendations": summary.advisor.index_recommendations.len(),
                 }),
                 "ok",
                 i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
@@ -5622,6 +5631,179 @@ fn handle_explain_dataset(
             json_ok(&summary)
         }
         Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_cohort_dataset(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    let req_json: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let cohort_req: CohortRetentionRequest = match serde_json::from_value(req_json) {
+        Ok(r) => r,
+        Err(e) => {
+            return HttpResponse::from_error(QueryError::InvalidMbql(format!(
+                "invalid cohort retention request: {e}"
+            )));
+        }
+    };
+    let unit = match validate_cohort_request(&cohort_req) {
+        Ok(u) => u,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let db_id = cohort_req.database.unwrap_or(state.default_db_id);
+    let base_mbql = match build_cohort_base_mbql(&cohort_req, db_id) {
+        Ok(v) => v,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    if cohort_req.compile_only {
+        let target_name = cohort_req.dialect.as_deref().unwrap_or("postgres");
+        let compile_res: Result<CohortRetentionMatrix, QueryError> = (|| {
+            let catalog = state
+                .catalog
+                .lock()
+                .map_err(|_| QueryError::Database("catalog lock poisoned".into()))?;
+            let _ = catalog.get_database(db_id)?;
+            if target_name.eq_ignore_ascii_case("all") {
+                let mut compiled_dialects = BTreeMap::new();
+                let mut primary_sql = String::new();
+                for d in Dialect::all() {
+                    let prepared =
+                        catalog.authorize_and_prepare_query(user, db_id, &base_mbql, d)?;
+                    let compiled =
+                        compile_cohort_retention_sql(&cohort_req, &prepared.compiled, d)?;
+                    if d == Dialect::Postgres {
+                        primary_sql = compiled.sql.clone();
+                    }
+                    compiled_dialects.insert(d.to_string(), compiled.sql);
+                }
+                Ok(CohortRetentionMatrix {
+                    source_table: cohort_req.source_table.clone(),
+                    entity_column: cohort_req.entity_column.clone(),
+                    timestamp_column: cohort_req.timestamp_column.clone(),
+                    cohort_unit: cohort_req.cohort_unit.to_ascii_lowercase(),
+                    max_periods: cohort_req.max_periods,
+                    dialect: "all".to_string(),
+                    compiled_sql: primary_sql,
+                    compiled_dialects: Some(compiled_dialects),
+                    total_entities: 0,
+                    cohorts: Vec::new(),
+                    overall_retention_pct: Vec::new(),
+                })
+            } else {
+                let target_dialect = Dialect::from_name(target_name)?;
+                let prepared =
+                    catalog.authorize_and_prepare_query(user, db_id, &base_mbql, target_dialect)?;
+                let compiled =
+                    compile_cohort_retention_sql(&cohort_req, &prepared.compiled, target_dialect)?;
+                Ok(CohortRetentionMatrix {
+                    source_table: cohort_req.source_table.clone(),
+                    entity_column: cohort_req.entity_column.clone(),
+                    timestamp_column: cohort_req.timestamp_column.clone(),
+                    cohort_unit: cohort_req.cohort_unit.to_ascii_lowercase(),
+                    max_periods: cohort_req.max_periods,
+                    dialect: target_dialect.to_string(),
+                    compiled_sql: compiled.sql,
+                    compiled_dialects: None,
+                    total_entities: 0,
+                    cohorts: Vec::new(),
+                    overall_retention_pct: Vec::new(),
+                })
+            }
+        })();
+
+        return match compile_res {
+            Ok(matrix) => json_ok(&matrix),
+            Err(err) => {
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                HttpResponse::from_error(err)
+            }
+        };
+    }
+
+    let (db, dialect, cohort_compiled) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let db = match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let dialect = match Dialect::from_name(&db.engine) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let prepared = match catalog.authorize_and_prepare_query(user, db_id, &base_mbql, dialect) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(catalog);
+                let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if matches!(err, QueryError::Forbidden(_)) {
+                    state.metrics.record_query_denied(dur_us);
+                } else {
+                    state.metrics.record_query_error(dur_us);
+                }
+                return HttpResponse::from_error(err);
+            }
+        };
+        let cohort_compiled =
+            match compile_cohort_retention_sql(&cohort_req, &prepared.compiled, dialect) {
+                Ok(c) => c,
+                Err(err) => return HttpResponse::from_error(err),
+            };
+        (db, dialect, cohort_compiled)
+    };
+
+    let exec_res = open_driver_for_record(&db)
+        .and_then(|driver| driver.execute_compiled(&cohort_compiled))
+        .and_then(|ds| {
+            build_cohort_matrix_from_dataset(
+                &cohort_req,
+                unit,
+                dialect,
+                cohort_compiled.sql.clone(),
+                None,
+                &ds,
+            )
+        });
+
+    match exec_res {
+        Ok(matrix) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset_cohort",
+                Some(db.id),
+                Some("database"),
+                Some(&db.id.to_string()),
+                json!({
+                    "source_table": matrix.source_table,
+                    "cohort_unit": matrix.cohort_unit,
+                    "dialect": matrix.dialect,
+                    "cohorts": matrix.cohorts.len(),
+                    "total_entities": matrix.total_entities,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&matrix)
+        }
+        Err(err) => {
+            let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics.record_query_error(dur_us);
+            HttpResponse::from_error(err)
+        }
     }
 }
 

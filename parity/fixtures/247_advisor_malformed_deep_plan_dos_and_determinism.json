@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_deep_plan_dos_and_determinism",
+  "description": "Adversarial EXPLAIN advisor hardening: depth-90 plan bounded without stack overflow, 100% deterministic scores & typed error on empty plans"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_pg_seq_scan_buffers_concurrent_idx",
+  "description": "Pure-Rust PG16 EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) Seq Scan detection, buffer hit ratio telemetry, cost score & CREATE INDEX CONCURRENTLY DDL"
+}

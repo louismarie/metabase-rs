@@ -5,10 +5,12 @@ mod ui;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
-    build_lineage_graph, compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, export_catalog_to_yaml_dir, format_diff_summary,
-    import_catalog_from_yaml_dir, serialize_apply_from_dir, serialize_diff_catalog_vs_dir,
-    serialize_diff_dirs, serialize_export_to_dir, Catalog, Dialect, PostgresDriver, QueryDriver,
+    build_cohort_matrix_from_dataset, build_lineage_graph, compile_cohort_retention_all_dialects,
+    compile_cohort_retention_standalone, compile_dataset_request, compile_mbql_all_dialects,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, export_catalog_to_yaml_dir,
+    format_diff_summary, import_catalog_from_yaml_dir, serialize_apply_from_dir,
+    serialize_diff_catalog_vs_dir, serialize_diff_dirs, serialize_export_to_dir,
+    validate_cohort_request, Catalog, CohortRetentionRequest, Dialect, PostgresDriver, QueryDriver,
     SerializeApplyOptions, SqliteEngine,
 };
 use serde_json::Value;
@@ -163,6 +165,51 @@ enum Command {
         /// Emit deterministic JSON output
         #[arg(long)]
         json: bool,
+    },
+    /// Run read-only EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) performance advisor & index recommender
+    Explain {
+        /// Path to SQLite database file
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// PostgreSQL connection URI
+        #[arg(long)]
+        pg_url: Option<String>,
+        /// Path to an MBQL or native query JSON file
+        #[arg(long)]
+        mbql: PathBuf,
+        /// Run EXPLAIN without ANALYZE (planner estimate only)
+        #[arg(long)]
+        no_analyze: bool,
+    },
+    /// Compile or execute a declarative Cohort Retention Matrix (Period 0..N retention %)
+    Cohort {
+        /// Path to SQLite database file
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// PostgreSQL connection URI
+        #[arg(long)]
+        pg_url: Option<String>,
+        /// Source activity/orders table
+        #[arg(long)]
+        table: String,
+        /// Retained entity column (e.g. user_id, customer_id)
+        #[arg(long)]
+        entity: String,
+        /// Event timestamp/date column (e.g. created_at, order_date)
+        #[arg(long)]
+        timestamp: String,
+        /// Cohort time bucket granularity (day, week, month, quarter, year)
+        #[arg(long, default_value = "month")]
+        unit: String,
+        /// Maximum retention period index N (Period 0..=N)
+        #[arg(long, default_value_t = 12)]
+        max_periods: usize,
+        /// Target SQL dialect when using --compile-only
+        #[arg(long, value_enum, default_value_t = DialectArg::Postgres)]
+        dialect: DialectArg,
+        /// Compile SQL without executing against a database
+        #[arg(long)]
+        compile_only: bool,
     },
 }
 
@@ -457,9 +504,110 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Some(Command::Explain {
+            db,
+            pg_url,
+            mbql,
+            no_analyze,
+        }) => {
+            let raw = fs::read_to_string(&mbql)?;
+            let query_json: Value = serde_json::from_str(&raw)?;
+            let target = query_json.get("mbql").unwrap_or(&query_json);
+            let analyze = !no_analyze;
+            let summary = if let Some(uri) = pg_url {
+                let driver = PostgresDriver::connect(&uri)?;
+                let compiled = compile_dataset_request(target, Dialect::Postgres)?;
+                driver.explain_compiled(&compiled, analyze)?
+            } else if let Some(db_path) = db {
+                let engine = SqliteEngine::open(&db_path)?;
+                let compiled = compile_dataset_request(target, Dialect::Sqlite)?;
+                engine.explain_compiled(&compiled, analyze)?
+            } else {
+                return Err(
+                    "`explain` requires either --db <sqlite-path> or --pg-url <uri>".into(),
+                );
+            };
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Some(Command::Cohort {
+            db,
+            pg_url,
+            table,
+            entity,
+            timestamp,
+            unit,
+            max_periods,
+            dialect,
+            compile_only,
+        }) => {
+            let req = CohortRetentionRequest {
+                database: None,
+                source_table: table,
+                entity_column: entity,
+                timestamp_column: timestamp,
+                cohort_unit: unit,
+                max_periods,
+                filter: None,
+                dialect: None,
+                compile_only,
+            };
+            let parsed_unit = validate_cohort_request(&req)?;
+            if compile_only {
+                match dialect {
+                    DialectArg::All => {
+                        let all = compile_cohort_retention_all_dialects(&req)?;
+                        println!("{}", serde_json::to_string_pretty(&all)?);
+                    }
+                    other => {
+                        let d = match other {
+                            DialectArg::Postgres => Dialect::Postgres,
+                            DialectArg::Sqlite => Dialect::Sqlite,
+                            DialectArg::Mysql => Dialect::Mysql,
+                            DialectArg::Clickhouse => Dialect::ClickHouse,
+                            DialectArg::Snowflake => Dialect::Snowflake,
+                            DialectArg::Bigquery => Dialect::BigQuery,
+                            DialectArg::All => Dialect::Postgres,
+                        };
+                        let compiled = compile_cohort_retention_standalone(&req, d)?;
+                        println!("{}", serde_json::to_string_pretty(&compiled)?);
+                    }
+                }
+            } else if let Some(uri) = pg_url {
+                let driver = PostgresDriver::connect(&uri)?;
+                let compiled = compile_cohort_retention_standalone(&req, Dialect::Postgres)?;
+                let ds = driver.execute_compiled(&compiled)?;
+                let matrix = build_cohort_matrix_from_dataset(
+                    &req,
+                    parsed_unit,
+                    Dialect::Postgres,
+                    compiled.sql,
+                    None,
+                    &ds,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&matrix)?);
+            } else if let Some(db_path) = db {
+                let engine = SqliteEngine::open(&db_path)?;
+                let compiled = compile_cohort_retention_standalone(&req, Dialect::Sqlite)?;
+                let ds = engine.execute_compiled(&compiled)?;
+                let matrix = build_cohort_matrix_from_dataset(
+                    &req,
+                    parsed_unit,
+                    Dialect::Sqlite,
+                    compiled.sql,
+                    None,
+                    &ds,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&matrix)?);
+            } else {
+                return Err(
+                    "`cohort` requires --compile-only, --db <sqlite-path>, or --pg-url <uri>"
+                        .into(),
+                );
+            }
+        }
         None => {
             println!(
-                "metabase-rs v{} — use `compile`, `query`, `serve`, `serialize`, `lineage`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
+                "metabase-rs v{} — use `compile`, `query`, `explain`, `cohort`, `serve`, `serialize`, `lineage`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
         }

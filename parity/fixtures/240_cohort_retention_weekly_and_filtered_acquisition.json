@@ -1,0 +1,4 @@
+{
+  "kind": "p13_cohort_retention_weekly_filtered_validation",
+  "description": "Weekly Cohort Retention Matrix with filter pushdown plus max_periods bounds, distinct-column, and NUL-byte validation"
+}

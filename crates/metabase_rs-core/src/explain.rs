@@ -1,3 +1,6 @@
+use crate::advisor::{
+    analyze_postgres_explain_json, analyze_sqlite_explain_findings, PerformanceAdvisorReport,
+};
 use crate::dialect::Dialect;
 use crate::error::QueryError;
 use serde::{Deserialize, Serialize};
@@ -45,6 +48,7 @@ pub struct ExplainPlanSummary {
     pub node_types: Vec<String>,
     pub seq_scans: Vec<SeqScanFinding>,
     pub index_recommendations: Vec<IndexRecommendation>,
+    pub advisor: PerformanceAdvisorReport,
     pub raw_plan: Value,
 }
 
@@ -99,6 +103,7 @@ pub fn parse_postgres_explain_json(
     walk_pg_plan_node(root_plan, &mut node_types, &mut seq_scans, 0);
 
     let index_recommendations = build_index_recommendations(&seq_scans, Dialect::Postgres);
+    let advisor = analyze_postgres_explain_json(raw_plan)?;
 
     Ok(ExplainPlanSummary {
         dialect: "postgres".to_string(),
@@ -115,6 +120,7 @@ pub fn parse_postgres_explain_json(
         node_types,
         seq_scans,
         index_recommendations,
+        advisor,
         raw_plan: raw_plan.clone(),
     })
 }
@@ -218,6 +224,7 @@ pub fn parse_sqlite_explain_plan(
     }
 
     let index_recommendations = build_index_recommendations(&seq_scans, Dialect::Sqlite);
+    let advisor = analyze_sqlite_explain_findings(&seq_scans, &node_types);
 
     ExplainPlanSummary {
         dialect: "sqlite".to_string(),
@@ -234,6 +241,7 @@ pub fn parse_sqlite_explain_plan(
         node_types,
         seq_scans,
         index_recommendations,
+        advisor,
         raw_plan: json!(detail_lines),
     }
 }

@@ -5046,3 +5046,257 @@ fn pass12_http_dashboard_drill_and_cli_serialize_and_six_dialects() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pass13_http_windows_cohort_and_explain_advisor_with_rbac_and_cli() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("metabase_rs_p13_http_{nanos}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("analytics.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+
+    let eng = SqliteEngine::open(&db_path).expect("open");
+    eng.execute_batch(
+        r#"
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            status TEXT NOT NULL,
+            revenue REAL NOT NULL,
+            order_date TEXT NOT NULL
+        );
+        INSERT INTO orders VALUES
+            (1, 'acme',   'EU', 'paid', 100.0, '2025-01-10'),
+            (2, 'acme',   'EU', 'paid', 150.0, '2025-02-12'),
+            (3, 'acme',   'EU', 'paid', 300.0, '2025-03-14'),
+            (4, 'globex', 'US', 'paid', 900.0, '2025-01-15');
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            event_date TEXT NOT NULL
+        );
+        INSERT INTO events VALUES
+            (1, 'acme',   'u1', 'purchase', '2025-01-05'),
+            (2, 'acme',   'u1', 'purchase', '2025-02-07'),
+            (3, 'acme',   'u2', 'purchase', '2025-01-12'),
+            (4, 'globex', 'g1', 'purchase', '2025-01-15');
+        "#,
+    )
+    .expect("seed");
+    drop(eng);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn metabase-rs serve");
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("ready line");
+    let port: u16 = ready_line
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .expect("port prefix")
+        .split_whitespace()
+        .next()
+        .expect("port tok")
+        .parse()
+        .expect("port u16");
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "metabase"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 1. POST /api/dataset with window functions (cum_sum, moving_avg, pct_change, row_number)
+    let win_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "filter": ["=", ["field", "tenant_id"], "acme"],
+                "breakout": [["field", "order_date"]],
+                "aggregation": [
+                    ["aggregation-options", ["sum", ["field", "revenue"]], {"display-name": "rev"}],
+                    ["aggregation-options", ["cum_sum", ["sum", ["field", "revenue"]], {"order-by": [["asc", ["field", "order_date"]]]}], {"display-name": "cum_rev"}],
+                    ["aggregation-options", ["moving-avg", ["sum", ["field", "revenue"]], 2, {"order-by": [["asc", ["field", "order_date"]]]}], {"display-name": "ma2"}],
+                    ["aggregation-options", ["pct-change", ["sum", ["field", "revenue"]], "mom", {"as-percent": true, "order-by": [["asc", ["field", "order_date"]]]}], {"display-name": "mom_pct"}]
+                ],
+                "order-by": [["asc", ["field", "order_date"]]]
+            }
+        })),
+    );
+    assert_eq!(win_resp.status, 200);
+    let win_j: Value = serde_json::from_slice(&win_resp.body).expect("win json");
+    assert_eq!(win_j["row_count"], 3);
+    assert_eq!(win_j["data"]["rows"][2][2], json!(550.0)); // cum_sum
+    assert_eq!(win_j["data"]["rows"][2][3], json!(225.0)); // 2-period moving avg (150+300)/2
+    assert_eq!(win_j["data"]["rows"][2][4], json!(100.0)); // +100% MoM
+
+    // 2. POST /api/dataset/cohort (live matrix + compile_only all 6 warehouses)
+    let cohort_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/cohort",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "source_table": "events",
+            "entity_column": "user_id",
+            "timestamp_column": "event_date",
+            "cohort_unit": "month",
+            "max_periods": 3
+        })),
+    );
+    assert_eq!(cohort_resp.status, 200);
+    let cohort_j: Value = serde_json::from_slice(&cohort_resp.body).expect("cohort json");
+    assert_eq!(cohort_j["total_entities"], 3);
+    assert_eq!(cohort_j["cohorts"][0]["cohort_period"], "2025-01-01");
+    assert_eq!(cohort_j["cohorts"][0]["cohort_size"], 3);
+    assert_eq!(cohort_j["cohorts"][0]["periods"][0]["retention_pct"], 100.0);
+
+    let cohort_all6 = http_call(
+        port,
+        "POST",
+        "/api/dataset/cohort",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "source_table": "events",
+            "entity_column": "user_id",
+            "timestamp_column": "event_date",
+            "cohort_unit": "month",
+            "max_periods": 6,
+            "dialect": "all",
+            "compile_only": true
+        })),
+    );
+    assert_eq!(cohort_all6.status, 200);
+    let all6_j: Value = serde_json::from_slice(&cohort_all6.body).expect("all6");
+    assert_eq!(
+        all6_j["compiled_dialects"]
+            .as_object()
+            .expect("dialects")
+            .len(),
+        6
+    );
+
+    // 3. POST /api/dataset/explain returns PerformanceAdvisorReport (`advisor`)
+    let exp_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/explain",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "filter": ["=", ["field", "status"], "paid"],
+                "order-by": [["desc", ["field", "revenue"]]]
+            }
+        })),
+    );
+    assert_eq!(exp_resp.status, 200);
+    let exp_j: Value = serde_json::from_slice(&exp_resp.body).expect("exp");
+    assert_eq!(exp_j["read_only_rolled_back"], true);
+    assert!(
+        exp_j["advisor"]["query_cost_score"]
+            .as_f64()
+            .expect("score")
+            > 0.0
+    );
+    assert!(!exp_j["advisor"]["index_recommendations"]
+        .as_array()
+        .expect("recs")
+        .is_empty());
+
+    // 4. CLI `cohort` & `explain` subcommands
+    let cli_cohort = Command::new(bin)
+        .args([
+            "cohort",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--table",
+            "events",
+            "--entity",
+            "user_id",
+            "--timestamp",
+            "event_date",
+            "--unit",
+            "month",
+            "--max-periods",
+            "3",
+        ])
+        .output()
+        .expect("cli cohort");
+    assert!(cli_cohort.status.success());
+    let cli_cj: Value = serde_json::from_slice(&cli_cohort.stdout).expect("cli cohort json");
+    assert_eq!(cli_cj["total_entities"], 3);
+
+    let mbql_file = dir.join("explain_q.json");
+    std::fs::write(
+        &mbql_file,
+        serde_json::to_string(&json!({
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "filter": ["=", ["field", "status"], "paid"]
+            }
+        }))
+        .expect("ser"),
+    )
+    .expect("write");
+    let cli_exp = Command::new(bin)
+        .args([
+            "explain",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--mbql",
+            mbql_file.to_str().expect("q"),
+        ])
+        .output()
+        .expect("cli explain");
+    assert!(cli_exp.status.success());
+    let cli_ej: Value = serde_json::from_slice(&cli_exp.stdout).expect("cli exp json");
+    assert_eq!(cli_ej["read_only_rolled_back"], true);
+    assert!(cli_ej["advisor"]["performance_grade"].is_string());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

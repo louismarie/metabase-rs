@@ -1370,6 +1370,126 @@
       "category": "E2E Pass 12",
       "description": "End-to-end Pass 12 offline pipeline: GitOps export->dry-run->apply -> sandboxed/masked cross-filter & zoom -> 6-warehouse compilation",
       "fixture": "fixtures/228_e2e_pass12_six_dialects_drill_gitops_pipeline.json"
+    },
+    {
+      "id": "229_windows_ranking_row_number_rank_dense_rank_all_6_dialects",
+      "category": "Window Functions (6 Dialects)",
+      "description": "Compile row_number, rank, and dense_rank with PARTITION BY, ORDER BY, and NULLS FIRST/LAST across all 6 warehouses (incl. MySQL IS NULL fallback)",
+      "fixture": "fixtures/229_windows_ranking_row_number_rank_dense_rank_all_6_dialects.json"
+    },
+    {
+      "id": "230_windows_lag_lead_offset_default_all_6_dialects",
+      "category": "Window Functions (6 Dialects)",
+      "description": "Compile lag(col, offset, default) and lead(col, offset, default) with parameterized defaults across all 6 warehouses (incl. ClickHouse lagInFrame/leadInFrame)",
+      "fixture": "fixtures/230_windows_lag_lead_offset_default_all_6_dialects.json"
+    },
+    {
+      "id": "231_windows_cum_sum_and_frame_bounds_all_6_dialects",
+      "category": "Window Functions (6 Dialects)",
+      "description": "Compile cum_sum and custom ROWS/RANGE BETWEEN frame bounds across all 6 warehouses with invalid bound rejection",
+      "fixture": "fixtures/231_windows_cum_sum_and_frame_bounds_all_6_dialects.json"
+    },
+    {
+      "id": "232_windows_moving_avg_7d_and_custom_window_all_6_dialects",
+      "category": "Window Functions (6 Dialects)",
+      "description": "Compile 7-day moving_avg(7) and moving_avg(1) across all 6 warehouses with live SQLite rolling-mean verification",
+      "fixture": "fixtures/232_windows_moving_avg_7d_and_custom_window_all_6_dialects.json"
+    },
+    {
+      "id": "233_windows_pct_change_mom_yoy_zero_division_safety_all_6_dialects",
+      "category": "Window Functions (6 Dialects)",
+      "description": "Compile MoM and YoY pct_change with zero-division safety (NULLIF/SAFE_DIVIDE/nullIf) across all 6 warehouses and live zero-baseline SQLite execution",
+      "fixture": "fixtures/233_windows_pct_change_mom_yoy_zero_division_safety_all_6_dialects.json"
+    },
+    {
+      "id": "234_windows_mbql_integration_with_qualify_and_sandbox_pii",
+      "category": "Window Functions / Security",
+      "description": "Row-level MBQL window functions + QUALIFY (native SF/BQ, derived wrapper PG/SQLite/MySQL/CH) enforcing row/field sandboxing and email_mask PII redaction",
+      "fixture": "fixtures/234_windows_mbql_integration_with_qualify_and_sandbox_pii.json"
+    },
+    {
+      "id": "235_windows_live_sqlite_full_analytics_suite",
+      "category": "Window Functions (Live)",
+      "description": "Live SQLite execution combining all 8 analytical window functions (row_number, rank, dense_rank, lag, lead, cum_sum, moving_avg, pct_change)",
+      "fixture": "fixtures/235_windows_live_sqlite_full_analytics_suite.json"
+    },
+    {
+      "id": "236_windows_validation_and_sqli_defense",
+      "category": "Security / Window Functions",
+      "description": "Adversarial window validation rejecting 0/oversized offsets, inverted frames, ranking frames, NUL-byte SQLi & parameterizing lag string defaults",
+      "fixture": "fixtures/236_windows_validation_and_sqli_defense.json"
+    },
+    {
+      "id": "237_cohort_retention_matrix_all_6_dialects_compile",
+      "category": "Cohort Retention (6 Dialects)",
+      "description": "Declarative Cohort Retention Matrix SQL compiler verified across all 6 warehouses and 5 time granularities (day/week/month/quarter/year)",
+      "fixture": "fixtures/237_cohort_retention_matrix_all_6_dialects_compile.json"
+    },
+    {
+      "id": "238_cohort_retention_live_sqlite_monthly_and_sparse_gaps",
+      "category": "Cohort Retention (Live)",
+      "description": "Live SQLite monthly Cohort Retention Matrix computing exact cohort sizes, Period 0..N retention %, zero-filled sparse gaps, and weighted overall retention %",
+      "fixture": "fixtures/238_cohort_retention_live_sqlite_monthly_and_sparse_gaps.json"
+    },
+    {
+      "id": "239_cohort_retention_rbac_row_field_sandbox_and_pii_masking",
+      "category": "Security / Cohort Retention",
+      "description": "Cohort Retention Matrix enforcing table RBAC (Deny->403), row-level tenant sandbox, field whitelist, and sha256_hash PII pseudonymization",
+      "fixture": "fixtures/239_cohort_retention_rbac_row_field_sandbox_and_pii_masking.json"
+    },
+    {
+      "id": "240_cohort_retention_weekly_and_filtered_acquisition",
+      "category": "Cohort Retention (Live)",
+      "description": "Weekly Cohort Retention Matrix with filter pushdown plus max_periods bounds, distinct-column, and NUL-byte validation",
+      "fixture": "fixtures/240_cohort_retention_weekly_and_filtered_acquisition.json"
+    },
+    {
+      "id": "241_advisor_pg_seq_scan_buffers_and_concurrent_index",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Pure-Rust PG16 EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) Seq Scan detection, buffer hit ratio telemetry, cost score & CREATE INDEX CONCURRENTLY DDL",
+      "fixture": "fixtures/241_advisor_pg_seq_scan_buffers_and_concurrent_index.json"
+    },
+    {
+      "id": "242_advisor_pg_sort_external_disk_merge_spill",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Pure-Rust PG16 EXPLAIN external disk merge Sort spill detection (Sort Space Type=Disk, Temp Written Blocks) emitting composite filter+sort concurrent index",
+      "fixture": "fixtures/242_advisor_pg_sort_external_disk_merge_spill.json"
+    },
+    {
+      "id": "243_advisor_pg_nested_loop_row_estimate_mismatch",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Pure-Rust PG16 EXPLAIN Nested Loop cardinality mismatch detection (Plan Rows vs Actual Rows 900x drift, loops=4500) with ANALYZE & join index advice",
+      "fixture": "fixtures/243_advisor_pg_nested_loop_row_estimate_mismatch.json"
+    },
+    {
+      "id": "244_advisor_pg_missing_join_and_composite_indexes",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Pure-Rust PG16 EXPLAIN Hash Join predicate analysis synthesizing composite filter+join and join-key CREATE INDEX CONCURRENTLY recommendations",
+      "fixture": "fixtures/244_advisor_pg_missing_join_and_composite_indexes.json"
+    },
+    {
+      "id": "245_advisor_pg_hash_spill_and_indexed_grade_a_plan",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Pure-Rust PG16 EXPLAIN multi-batch Hash spill detection vs clean Index Only Scan Grade A plan with 100% buffer hit ratio & zero spurious recommendations",
+      "fixture": "fixtures/245_advisor_pg_hash_spill_and_indexed_grade_a_plan.json"
+    },
+    {
+      "id": "246_advisor_live_sqlite_before_after_cost_and_dml_guard",
+      "category": "EXPLAIN Performance Advisor",
+      "description": "Live SQLite EXPLAIN advisor proving Seq Scan before index -> apply recommended index -> Grade A after + read-only DML guard",
+      "fixture": "fixtures/246_advisor_live_sqlite_before_after_cost_and_dml_guard.json"
+    },
+    {
+      "id": "247_advisor_malformed_deep_plan_dos_and_determinism",
+      "category": "Security / Performance Advisor",
+      "description": "Adversarial EXPLAIN advisor hardening: depth-90 plan bounded without stack overflow, 100% deterministic scores & typed error on empty plans",
+      "fixture": "fixtures/247_advisor_malformed_deep_plan_dos_and_determinism.json"
+    },
+    {
+      "id": "248_e2e_pass13_windows_cohort_advisor_pipeline",
+      "category": "E2E Pass 13",
+      "description": "End-to-end Pass 13 offline pipeline: 6-warehouse windows + live sandboxed cohort retention matrix + PG16 EXPLAIN advisor before/after score improvement",
+      "fixture": "fixtures/248_e2e_pass13_windows_cohort_advisor_pipeline.json"
     }
   ]
 }

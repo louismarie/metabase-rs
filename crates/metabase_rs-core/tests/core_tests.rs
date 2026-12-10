@@ -6632,3 +6632,421 @@ fn pass12_gitops_serialize_export_diff_dryrun_and_rollback() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_pass13_windows_all_6_dialects_and_live_sqlite() {
+    use metabase_rs_core::{
+        compile_mbql_all_dialects, compile_window_function, Dialect, NullsOrder, SqliteEngine,
+        WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction, WindowOrderItem,
+        WindowSpec,
+    };
+
+    // 1. Typed window compiler across all 6 dialects (incl. MySQL NULLS LAST & ClickHouse lagInFrame)
+    let rank_spec = WindowSpec {
+        partition_by: vec!["\"region\"".to_string()],
+        order_by: vec![WindowOrderItem::desc("\"revenue\"").with_nulls(NullsOrder::Last)],
+        frame: None,
+    };
+    let mysql_rank =
+        compile_window_function(&WindowFunction::DenseRank, &rank_spec, Dialect::Mysql)
+            .expect("mysql dense_rank");
+    assert!(mysql_rank.contains("DENSE_RANK() OVER (PARTITION BY"));
+    assert!(mysql_rank.contains("IS NULL) ASC"));
+
+    let ch_lag = compile_window_function(
+        &WindowFunction::Lag {
+            expr_sql: "`revenue`".into(),
+            offset: 1,
+            default_sql: Some("0".into()),
+        },
+        &WindowSpec {
+            partition_by: vec!["`region`".into()],
+            order_by: vec![WindowOrderItem::asc("`order_date`")],
+            frame: None,
+        },
+        Dialect::ClickHouse,
+    )
+    .expect("clickhouse lagInFrame");
+    assert!(ch_lag.contains("lagInFrame(`revenue`, 1, 0) OVER (PARTITION BY `region` ORDER BY `order_date` ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"));
+
+    // Invalid frames & zero offsets are strictly rejected
+    assert!(WindowFrame {
+        units: WindowFrameUnits::Rows,
+        start: WindowFrameBound::Following(2),
+        end: WindowFrameBound::Preceding(1),
+    }
+    .validate()
+    .is_err());
+    assert!(compile_window_function(
+        &WindowFunction::RowNumber,
+        &WindowSpec {
+            partition_by: vec![],
+            order_by: vec![],
+            frame: Some(WindowFrame::unbounded_preceding_to_current_row()),
+        },
+        Dialect::Postgres
+    )
+    .is_err());
+    assert!(compile_window_function(
+        &WindowFunction::MovingAvg {
+            expr_sql: "\"revenue\"".into(),
+            window_size: 0,
+        },
+        &WindowSpec::default(),
+        Dialect::Postgres
+    )
+    .is_err());
+
+    // 2. Full MBQL query with all 8 analytical window operators compiled across ALL 6 warehouses
+    let mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "daily_sales",
+            "breakout": [["field", "region"], ["field", "sale_date"]],
+            "aggregation": [
+                ["aggregation-options", ["sum", ["field", "revenue"]], {"display-name": "rev"}],
+                ["aggregation-options", ["row-number", {"partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "rn"}],
+                ["aggregation-options", ["rank", {"partition-by": [["field", "region"]], "order-by": [["desc", ["sum", ["field", "revenue"]]]]}], {"display-name": "rk"}],
+                ["aggregation-options", ["dense-rank", {"partition-by": [["field", "region"]], "order-by": [["desc", ["sum", ["field", "revenue"]]]]}], {"display-name": "drk"}],
+                ["aggregation-options", ["lag", ["sum", ["field", "revenue"]], 1, 0, {"partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "prev_rev"}],
+                ["aggregation-options", ["lead", ["sum", ["field", "revenue"]], 1, 0, {"partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "next_rev"}],
+                ["aggregation-options", ["cum_sum", ["sum", ["field", "revenue"]], {"partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "running_rev"}],
+                ["aggregation-options", ["moving-avg", ["sum", ["field", "revenue"]], 3, {"partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "ma3"}],
+                ["aggregation-options", ["pct-change", ["sum", ["field", "revenue"]], "mom", {"as-percent": true, "partition-by": [["field", "region"]], "order-by": [["asc", ["field", "sale_date"]]]}], {"display-name": "mom_pct"}]
+            ],
+            "order-by": [["asc", ["field", "region"]], ["asc", ["field", "sale_date"]]]
+        }
+    });
+    let all6 = compile_mbql_all_dialects(&mbql).expect("compile all 6");
+    assert_eq!(all6.dialects.len(), 6);
+    assert!(all6
+        .get(Dialect::Postgres)
+        .expect("pg")
+        .sql
+        .contains("ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"));
+    assert!(all6
+        .get(Dialect::BigQuery)
+        .expect("bq")
+        .sql
+        .contains("SAFE_DIVIDE("));
+    assert!(all6
+        .get(Dialect::ClickHouse)
+        .expect("ch")
+        .sql
+        .contains("lagInFrame("));
+    assert!(all6
+        .get(Dialect::ClickHouse)
+        .expect("ch")
+        .sql
+        .contains("leadInFrame("));
+    assert!(all6
+        .get(Dialect::ClickHouse)
+        .expect("ch")
+        .sql
+        .contains("nullIf("));
+    assert!(all6
+        .get(Dialect::Snowflake)
+        .expect("sf")
+        .sql
+        .contains(":p1"));
+    assert!(all6.get(Dialect::BigQuery).expect("bq").sql.contains("@p1"));
+
+    // 3. Execute live on SQLite including zero-baseline pct_change safety!
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE daily_sales (id INTEGER PRIMARY KEY, region TEXT, sale_date TEXT, revenue REAL);
+            INSERT INTO daily_sales VALUES
+                (1, 'EU', '2025-01-01', 100.0),
+                (2, 'EU', '2025-01-02', 200.0),
+                (3, 'EU', '2025-01-03', 200.0),
+                (4, 'EU', '2025-01-04', 0.0),
+                (5, 'EU', '2025-01-05', 50.0);
+            "#,
+        )
+        .expect("seed");
+    let ds = engine.execute_mbql(&mbql).expect("exec windows sqlite");
+    assert_eq!(ds.row_count, 5);
+    // Row 0: rev=100, rn=1, rk=3, drk=2, prev=0, next=200, cum=100, ma3=100, mom=NULL
+    assert_eq!(ds.data.rows[0][3], json!(1));
+    assert_eq!(ds.data.rows[0][4], json!(3));
+    assert_eq!(ds.data.rows[0][5], json!(2));
+    assert_eq!(ds.data.rows[0][6], json!(0));
+    assert_eq!(ds.data.rows[0][7], json!(200.0));
+    assert_eq!(ds.data.rows[0][8], json!(100.0));
+    assert_eq!(ds.data.rows[0][10], Value::Null);
+    // Row 1: rev=200, mom_pct=(200-100)/100*100 = 100.0
+    assert_eq!(ds.data.rows[1][10], json!(100.0));
+    // Row 2: rev=200, rk=1 (tie with row 1!), drk=1, cum=500, ma3=(100+200+200)/3
+    assert_eq!(ds.data.rows[2][4], json!(1));
+    assert_eq!(ds.data.rows[2][5], json!(1));
+    assert_eq!(ds.data.rows[2][8], json!(500.0));
+    // Row 4: previous row revenue was 0.0 -> zero-division MUST yield NULL safely!
+    assert_eq!(ds.data.rows[4][10], Value::Null);
+}
+
+#[test]
+fn test_pass13_cohort_retention_matrix_all_6_dialects_and_sandboxed_sqlite() {
+    use metabase_rs_core::{
+        compile_cohort_retention_all_dialects, execute_cohort_retention_with_driver, Catalog,
+        CohortRetentionRequest, PermissionLevel, SqliteEngine, TableSandboxPolicy,
+    };
+
+    let req = CohortRetentionRequest {
+        database: Some(1),
+        source_table: "events".into(),
+        entity_column: "user_id".into(),
+        timestamp_column: "event_date".into(),
+        cohort_unit: "month".into(),
+        max_periods: 3,
+        filter: Some(json!(["=", ["field", "event_type"], "active"])),
+        dialect: None,
+        compile_only: false,
+    };
+    let all6 = compile_cohort_retention_all_dialects(&req).expect("cohort 6 dialects");
+    assert_eq!(all6.len(), 6);
+    assert!(all6["postgres"].sql.contains("DATE_TRUNC('month'"));
+    assert!(all6["clickhouse"].sql.contains("uniqExact("));
+    assert!(all6["bigquery"].sql.contains("SAFE_DIVIDE("));
+    assert!(all6["snowflake"].sql.contains("DATEDIFF('month'"));
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            r#"
+            CREATE TABLE events (id INTEGER PRIMARY KEY, tenant_id TEXT, user_id TEXT, event_type TEXT, event_date TEXT);
+            INSERT INTO events VALUES
+                (1, 'acme', 'u1', 'active', '2025-01-05'),
+                (2, 'acme', 'u1', 'active', '2025-02-10'),
+                (3, 'acme', 'u1', 'active', '2025-03-15'),
+                (4, 'acme', 'u2', 'active', '2025-01-20'),
+                (5, 'acme', 'u2', 'active', '2025-03-01'),
+                (6, 'acme', 'u3', 'active', '2025-02-04'),
+                (7, 'globex', 'g1', 'active', '2025-01-11'),
+                (8, 'globex', 'g2', 'active', '2025-01-12');
+            "#,
+        )
+        .expect("seed events");
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("Cohort DB", ":memory:")
+        .expect("db");
+    catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let grp = catalog.create_group("Acme Cohort Analysts").expect("grp");
+    let alice = catalog
+        .create_user("alice@acme.io", "Alice", "C", "pw-1234", false)
+        .expect("alice");
+    catalog.add_user_to_group(alice.id, grp.id).expect("add");
+    catalog
+        .set_user_attribute(alice.id, "tenant_id", "acme")
+        .expect("attr");
+    catalog
+        .set_table_permission(grp.id, db.id, "events", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "events".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "tenant_id".into(),
+                "user_id".into(),
+                "event_type".into(),
+                "event_date".into(),
+            ]),
+        })
+        .expect("sb");
+    let alice = catalog.get_user(alice.id).expect("reload");
+
+    let matrix = execute_cohort_retention_with_driver(&catalog, &engine, Some(&alice), db.id, &req)
+        .expect("exec cohort");
+    assert_eq!(matrix.total_entities, 3); // strictly acme only (u1, u2, u3), globex excluded!
+    assert_eq!(matrix.cohorts.len(), 2);
+    // 2025-01-01 cohort: size=2 (u1, u2); P0=100%, P1=50% (u1), P2=100% (u1, u2)
+    assert_eq!(matrix.cohorts[0].cohort_period, "2025-01-01");
+    assert_eq!(matrix.cohorts[0].cohort_size, 2);
+    assert_eq!(matrix.cohorts[0].periods[0].retention_pct, 100.0);
+    assert_eq!(matrix.cohorts[0].periods[1].retention_pct, 50.0);
+    assert_eq!(matrix.cohorts[0].periods[2].retention_pct, 100.0);
+    // 2025-02-01 cohort: size=1 (u3); P0=100%, P1=0%, P2=0%
+    assert_eq!(matrix.cohorts[1].cohort_period, "2025-02-01");
+    assert_eq!(matrix.cohorts[1].cohort_size, 1);
+    assert_eq!(matrix.cohorts[1].periods[1].retention_pct, 0.0);
+}
+
+#[test]
+fn test_pass13_advisor_pg_explain_json_seq_scan_sort_spill_nested_loop_and_joins() {
+    use metabase_rs_core::{analyze_postgres_explain_json, AdvisorFindingKind, AdvisorSeverity};
+
+    let heavy_plan = json!([{
+        "Plan": {
+            "Node Type": "Sort",
+            "Startup Cost": 1200.0,
+            "Total Cost": 1850.0,
+            "Plan Rows": 10000,
+            "Actual Rows": 10000,
+            "Actual Loops": 1,
+            "Sort Key": ["o.created_at DESC"],
+            "Sort Method": "external merge",
+            "Sort Space Type": "Disk",
+            "Sort Space Used": 2450,
+            "Shared Hit Blocks": 800,
+            "Shared Read Blocks": 200,
+            "Temp Read Blocks": 310,
+            "Temp Written Blocks": 315,
+            "Plans": [{
+                "Node Type": "Nested Loop",
+                "Join Filter": "(o.customer_id = c.id)",
+                "Startup Cost": 0.0,
+                "Total Cost": 1150.0,
+                "Plan Rows": 10,
+                "Actual Rows": 2500,
+                "Actual Loops": 1,
+                "Plans": [
+                    {
+                        "Node Type": "Seq Scan",
+                        "Relation Name": "orders",
+                        "Alias": "o",
+                        "Startup Cost": 0.0,
+                        "Total Cost": 620.0,
+                        "Plan Rows": 10,
+                        "Actual Rows": 2500,
+                        "Actual Loops": 1,
+                        "Filter": "(o.status = 'paid'::text)",
+                        "Rows Removed by Filter": 7500
+                    },
+                    {
+                        "Node Type": "Seq Scan",
+                        "Relation Name": "customers",
+                        "Alias": "c",
+                        "Startup Cost": 0.0,
+                        "Total Cost": 40.0,
+                        "Plan Rows": 1,
+                        "Actual Rows": 1,
+                        "Actual Loops": 2500
+                    }
+                ]
+            }]
+        },
+        "Planning Time": 0.4,
+        "Execution Time": 95.2
+    }]);
+
+    let report = analyze_postgres_explain_json(&heavy_plan).expect("analyze heavy");
+    assert_eq!(report.buffers.shared_hit_blocks, 800);
+    assert_eq!(report.buffers.shared_read_blocks, 200);
+    assert_eq!(report.buffers.cache_hit_ratio_pct, Some(80.0));
+    assert_eq!(report.buffers.temp_written_blocks, 315);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.kind == AdvisorFindingKind::SeqScanFiltered));
+    assert!(report.findings.iter().any(
+        |f| f.kind == AdvisorFindingKind::SortSpill && f.severity == AdvisorSeverity::Critical
+    ));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.kind == AdvisorFindingKind::NestedLoopRowMismatch));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.kind == AdvisorFindingKind::MissingJoinIndex));
+    assert!(!report.index_recommendations.is_empty());
+    assert!(report.index_recommendations.iter().all(|r| r
+        .create_index_concurrently_sql
+        .starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")));
+    assert!(report.query_cost_score >= 80.0);
+    assert_eq!(report.performance_grade, "F");
+
+    // Clean indexed plan yields Grade A & 0 findings
+    let indexed_plan = json!([{
+        "Plan": {
+            "Node Type": "Index Scan",
+            "Index Name": "idx_orders_status",
+            "Relation Name": "orders",
+            "Startup Cost": 0.29,
+            "Total Cost": 8.31,
+            "Plan Rows": 5,
+            "Actual Rows": 5,
+            "Actual Loops": 1,
+            "Shared Hit Blocks": 4,
+            "Shared Read Blocks": 0
+        },
+        "Planning Time": 0.12,
+        "Execution Time": 0.08
+    }]);
+    let clean = analyze_postgres_explain_json(&indexed_plan).expect("analyze clean");
+    assert!(clean.findings.is_empty());
+    assert!(clean.index_recommendations.is_empty());
+    assert_eq!(clean.performance_grade, "A");
+    assert!(clean.query_cost_score < 15.0);
+    assert!(clean.query_cost_score < report.query_cost_score);
+}
+
+proptest! {
+    #[test]
+    fn prop_window_compiler_never_panics_and_is_deterministic(
+        window_size in 0u64..12000,
+        offset in 0u64..12000,
+        as_percent in any::<bool>(),
+        dialect_idx in 0usize..6,
+    ) {
+        use metabase_rs_core::{
+            compile_window_function, Dialect, WindowFunction, WindowOrderItem, WindowSpec,
+        };
+        let dialect = Dialect::all()[dialect_idx];
+        let spec = WindowSpec {
+            partition_by: vec![dialect.quote_ident("region")],
+            order_by: vec![WindowOrderItem::asc(dialect.quote_ident("dt"))],
+            frame: None,
+        };
+        let col = dialect.quote_ident("revenue");
+        let f1 = WindowFunction::MovingAvg { expr_sql: col.clone(), window_size };
+        let r1a = compile_window_function(&f1, &spec, dialect);
+        let r1b = compile_window_function(&f1, &spec, dialect);
+        prop_assert_eq!(r1a, r1b);
+
+        let f2 = WindowFunction::PctChange { expr_sql: col, offset, as_percent };
+        let r2a = compile_window_function(&f2, &spec, dialect);
+        let r2b = compile_window_function(&f2, &spec, dialect);
+        prop_assert_eq!(r2a, r2b);
+    }
+
+    #[test]
+    fn prop_advisor_arbitrary_plans_never_panic_and_score_bounded(
+        total_cost in -100.0f64..100000.0,
+        plan_rows in 0.0f64..100000.0,
+        actual_rows in 0.0f64..100000.0,
+        disk_spill in any::<bool>(),
+        filter_str in "[a-zA-Z0-9_ .=<>'():\\$]{0,64}",
+    ) {
+        use metabase_rs_core::analyze_postgres_explain_json;
+        let plan = json!([{
+            "Plan": {
+                "Node Type": if disk_spill { "Sort" } else { "Seq Scan" },
+                "Relation Name": "orders",
+                "Total Cost": total_cost,
+                "Plan Rows": plan_rows,
+                "Actual Rows": actual_rows,
+                "Actual Loops": 1,
+                "Filter": filter_str,
+                "Sort Key": ["created_at DESC"],
+                "Sort Space Type": if disk_spill { "Disk" } else { "Memory" },
+                "Sort Method": if disk_spill { "external merge" } else { "quicksort" },
+                "Temp Written Blocks": if disk_spill { 42 } else { 0 }
+            }
+        }]);
+        let r1 = analyze_postgres_explain_json(&plan).expect("never error on valid json plan");
+        let r2 = analyze_postgres_explain_json(&plan).expect("deterministic");
+        prop_assert_eq!(&r1, &r2);
+        prop_assert!((0.0..=100.0).contains(&r1.query_cost_score));
+        prop_assert!(["A", "B", "C", "D", "F"].contains(&r1.performance_grade.as_str()));
+    }
+}

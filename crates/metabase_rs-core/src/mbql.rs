@@ -7,6 +7,10 @@ use crate::masking::{
 use crate::native::{compile_native_sql_with_offset, is_valid_iso_date_or_datetime};
 use crate::sandbox::{wrap_native_sql_with_sandboxes_offset, ActiveSandbox};
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
+use crate::windows::{
+    compile_window_function, parse_pct_change_period_offset, parse_window_frame_json, NullsOrder,
+    WindowFunction, WindowOrderDirection, WindowOrderItem, WindowSpec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1930,6 +1934,11 @@ fn compile_value_expr(
                         Ok(format!("LEAD({target_sql}, {offset_n}) OVER ()"))
                     }
                 }
+                "row-number" | "row_number" | "rank" | "dense-rank" | "dense_rank" | "lag"
+                | "lead" | "cum-sum" | "cum_sum" | "moving-avg" | "moving_avg" | "pct-change"
+                | "pct_change" | "window" => {
+                    compile_window_value_expr(op, arr, scope, ctx, visiting, depth)
+                }
                 "lower" | "upper" | "trim" | "length" | "abs" | "floor" | "ceil" => {
                     let arg = arr.get(1).ok_or_else(|| {
                         QueryError::InvalidMbql(format!("'{op}' requires 1 operand"))
@@ -2039,11 +2048,21 @@ fn is_agg_operator(tag: &str) -> bool {
             | "median"
             | "percentile"
             | "cum-sum"
+            | "cum_sum"
             | "cum-count"
             | "offset"
             | "row-number"
+            | "row_number"
             | "rank"
             | "dense-rank"
+            | "dense_rank"
+            | "lag"
+            | "lead"
+            | "moving-avg"
+            | "moving_avg"
+            | "pct-change"
+            | "pct_change"
+            | "window"
             | "aggregation-options"
             | "+"
             | "-"
@@ -2272,19 +2291,33 @@ fn compile_aggregation_raw(
                 raw_node: node.clone(),
             })
         }
-        "cum-sum" => {
+        "cum-sum" | "cum_sum" => {
             let arg = arr.get(1).ok_or_else(|| {
                 QueryError::InvalidMbql("cum-sum aggregation requires an operand".into())
             })?;
-            let expr = compile_value_expr(arg, scope, ctx, &mut visiting, depth + 1)?;
-            let sql_expr = if group_by_items.is_empty() {
-                format!("SUM({expr}) OVER (ROWS UNBOUNDED PRECEDING)")
-            } else {
-                format!(
-                    "SUM(SUM({expr})) OVER (ORDER BY {} ROWS UNBOUNDED PRECEDING)",
-                    group_by_items.join(", ")
-                )
-            };
+            // Preserve exact legacy 2-element `["cum-sum", expr]` SQL for 100% parity compatibility.
+            if op == "cum-sum" && arr.len() == 2 {
+                let expr = compile_value_expr(arg, scope, ctx, &mut visiting, depth + 1)?;
+                let sql_expr = if group_by_items.is_empty() {
+                    format!("SUM({expr}) OVER (ROWS UNBOUNDED PRECEDING)")
+                } else {
+                    format!(
+                        "SUM(SUM({expr})) OVER (ORDER BY {} ROWS UNBOUNDED PRECEDING)",
+                        group_by_items.join(", ")
+                    )
+                };
+                return Ok(CompiledAgg {
+                    sql_expr,
+                    alias: "cum_sum".to_string(),
+                    raw_node: node.clone(),
+                });
+            }
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let opts = arr.get(2).and_then(Value::as_object);
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            let sql_expr =
+                compile_window_function(&WindowFunction::CumSum { expr_sql }, &spec, ctx.dialect)?;
             Ok(CompiledAgg {
                 sql_expr,
                 alias: "cum_sum".to_string(),
@@ -2352,71 +2385,124 @@ fn compile_aggregation_raw(
                 raw_node: node.clone(),
             })
         }
-        "row-number" | "rank" | "dense-rank" => {
-            let fn_name = match op {
-                "row-number" => "ROW_NUMBER",
-                "rank" => "RANK",
-                _ => "DENSE_RANK",
+        "row-number" | "row_number" | "rank" | "dense-rank" | "dense_rank" => {
+            let (func, alias) = match op {
+                "row-number" | "row_number" => (WindowFunction::RowNumber, "row_number"),
+                "rank" => (WindowFunction::Rank, "rank"),
+                _ => (WindowFunction::DenseRank, "dense_rank"),
             };
-            let alias = match op {
-                "row-number" => "row_number",
-                "rank" => "rank",
-                _ => "dense_rank",
-            };
-            let mut over_parts = Vec::new();
-            if let Some(opts) = arr.get(1).and_then(Value::as_object) {
-                if let Some(part_by) = opts.get("partition-by").and_then(Value::as_array) {
-                    if !part_by.is_empty() {
-                        let mut p_sql = Vec::with_capacity(part_by.len());
-                        for p in part_by {
-                            p_sql.push(compile_agg_operand(
-                                p,
-                                group_by_items,
-                                scope,
-                                ctx,
-                                depth + 1,
-                            )?);
-                        }
-                        over_parts.push(format!("PARTITION BY {}", p_sql.join(", ")));
-                    }
-                }
-                if let Some(ord_by) = opts.get("order-by").and_then(Value::as_array) {
-                    if !ord_by.is_empty() {
-                        let mut o_sql = Vec::with_capacity(ord_by.len());
-                        for item in ord_by {
-                            let item_arr = item.as_array().ok_or_else(|| {
-                                QueryError::InvalidMbql(
-                                    "window order-by entry must be [dir, expr]".into(),
-                                )
-                            })?;
-                            let dir = match item_arr.first().and_then(Value::as_str) {
-                                Some("asc") => "ASC",
-                                Some("desc") => "DESC",
-                                other => {
-                                    return Err(QueryError::InvalidMbql(format!(
-                                        "invalid window order-by direction: {other:?}"
-                                    )));
-                                }
-                            };
-                            let target = item_arr.get(1).ok_or_else(|| {
-                                QueryError::InvalidMbql("window order-by entry missing expr".into())
-                            })?;
-                            let expr_sql =
-                                compile_agg_operand(target, group_by_items, scope, ctx, depth + 1)?;
-                            o_sql.push(format!("{expr_sql} {dir}"));
-                        }
-                        over_parts.push(format!("ORDER BY {}", o_sql.join(", ")));
-                    }
-                }
-            }
-            if over_parts.is_empty() && !group_by_items.is_empty() {
-                over_parts.push(format!("ORDER BY {}", group_by_items.join(", ")));
-            }
+            let opts = arr.get(1).and_then(Value::as_object);
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            let sql_expr = compile_window_function(&func, &spec, ctx.dialect)?;
             Ok(CompiledAgg {
-                sql_expr: format!("{fn_name}() OVER ({})", over_parts.join(" ")),
+                sql_expr,
                 alias: alias.to_string(),
                 raw_node: node.clone(),
             })
+        }
+        "lag" | "lead" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' window aggregation requires an operand"))
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let LagLeadArgs {
+                offset,
+                default_val,
+                opts,
+            } = parse_lag_lead_args(arr, op)?;
+            let default_sql = match default_val {
+                Some(v) => Some(compile_window_default_agg(
+                    v,
+                    group_by_items,
+                    scope,
+                    ctx,
+                    depth + 1,
+                )?),
+                None => None,
+            };
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            let func = if op == "lag" {
+                WindowFunction::Lag {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            } else {
+                WindowFunction::Lead {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            };
+            let sql_expr = compile_window_function(&func, &spec, ctx.dialect)?;
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: op.to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "moving-avg" | "moving_avg" => {
+            let arg = arr
+                .get(1)
+                .ok_or_else(|| QueryError::InvalidMbql("moving-avg requires an operand".into()))?;
+            let window_size = arr.get(2).and_then(Value::as_u64).ok_or_else(|| {
+                QueryError::InvalidMbql("moving-avg requires a positive integer window size".into())
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let opts = arr.get(3).and_then(Value::as_object);
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            let sql_expr = compile_window_function(
+                &WindowFunction::MovingAvg {
+                    expr_sql,
+                    window_size,
+                },
+                &spec,
+                ctx.dialect,
+            )?;
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: "moving_avg".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "pct-change" | "pct_change" => {
+            let arg = arr
+                .get(1)
+                .ok_or_else(|| QueryError::InvalidMbql("pct-change requires an operand".into()))?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let PctChangeArgs {
+                offset,
+                as_percent,
+                opts,
+            } = parse_pct_change_args(arr)?;
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            let sql_expr = compile_window_function(
+                &WindowFunction::PctChange {
+                    expr_sql,
+                    offset,
+                    as_percent,
+                },
+                &spec,
+                ctx.dialect,
+            )?;
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: "pct_change".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "window" => {
+            let inner = arr.get(1).and_then(Value::as_array).ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "'window' requires a function expression array as first argument".into(),
+                )
+            })?;
+            let opts = arr.get(2).and_then(Value::as_object);
+            let spec = parse_window_spec_agg(opts, group_by_items, scope, ctx, depth + 1)?;
+            compile_generic_window_agg(inner, &spec, group_by_items, scope, ctx, node, depth + 1)
         }
         "+" | "-" | "*" | "/" => {
             let operands = arr.get(1..).unwrap_or(&[]);
@@ -2558,6 +2644,20 @@ fn is_field_or_expr_node(val: &Value) -> bool {
                     | "datetime-diff"
                     | "datediff"
                     | "offset"
+                    | "row-number"
+                    | "row_number"
+                    | "rank"
+                    | "dense-rank"
+                    | "dense_rank"
+                    | "lag"
+                    | "lead"
+                    | "cum-sum"
+                    | "cum_sum"
+                    | "moving-avg"
+                    | "moving_avg"
+                    | "pct-change"
+                    | "pct_change"
+                    | "window"
                     | "lower"
                     | "upper"
                     | "trim"
@@ -3199,6 +3299,13 @@ fn compile_qualify_outer_operand(
                     ))
                 })?;
                 return Ok(format!("{q_outer}.{}", ctx.dialect.quote_ident(&agg.alias)));
+            }
+            if tag == "expression" {
+                let name = arr.get(1).and_then(Value::as_str).ok_or_else(|| {
+                    QueryError::InvalidMbql("QUALIFY expression reference missing name".into())
+                })?;
+                validate_identifier(name, "QUALIFY expression name")?;
+                return Ok(format!("{q_outer}.{}", ctx.dialect.quote_ident(name)));
             }
             if tag == "field" {
                 let col = match arr.get(1) {
@@ -3953,5 +4060,694 @@ fn advance_iso_bucket(start: &str, unit: TemporalUnit) -> Result<String, QueryEr
         ))
     } else {
         Ok(format!("{ny:04}-{nm:02}-{nd:02}"))
+    }
+}
+
+fn compile_window_metric_agg_operand(
+    arg: &Value,
+    group_by_items: &[String],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<String, QueryError> {
+    let is_agg = arg
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .is_some_and(is_agg_operator);
+    if is_agg {
+        Ok(compile_aggregation_raw(arg, group_by_items, scope, ctx, depth + 1)?.sql_expr)
+    } else {
+        let mut visiting = BTreeSet::new();
+        let raw = compile_value_expr(arg, scope, ctx, &mut visiting, depth + 1)?;
+        if group_by_items.is_empty() {
+            Ok(raw)
+        } else {
+            Ok(format!("SUM({raw})"))
+        }
+    }
+}
+
+fn parse_nulls_order_from_item(item_arr: &[Value]) -> Result<Option<NullsOrder>, QueryError> {
+    match item_arr.get(2) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(NullsOrder::from_name(s)?)),
+        Some(Value::Object(obj)) => match obj.get("nulls").and_then(Value::as_str) {
+            Some(s) => Ok(Some(NullsOrder::from_name(s)?)),
+            None => Ok(None),
+        },
+        Some(other) => Err(QueryError::InvalidMbql(format!(
+            "invalid window order-by nulls modifier: {other}"
+        ))),
+    }
+}
+
+fn parse_window_spec_agg(
+    opts: Option<&serde_json::Map<String, Value>>,
+    group_by_items: &[String],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<WindowSpec, QueryError> {
+    let mut spec = WindowSpec::default();
+    if let Some(opts_map) = opts {
+        if let Some(part_by) = opts_map
+            .get("partition-by")
+            .or_else(|| opts_map.get("partition_by"))
+            .and_then(Value::as_array)
+        {
+            for p in part_by {
+                spec.partition_by.push(compile_agg_operand(
+                    p,
+                    group_by_items,
+                    scope,
+                    ctx,
+                    depth + 1,
+                )?);
+            }
+        }
+        if let Some(ord_by) = opts_map
+            .get("order-by")
+            .or_else(|| opts_map.get("order_by"))
+            .and_then(Value::as_array)
+        {
+            for item in ord_by {
+                let item_arr = item.as_array().ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry must be [dir, expr]".into())
+                })?;
+                let dir_str = item_arr.first().and_then(Value::as_str).ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry missing direction".into())
+                })?;
+                let direction = WindowOrderDirection::from_name(dir_str)?;
+                let target = item_arr.get(1).ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry missing expr".into())
+                })?;
+                let expr_sql = compile_agg_operand(target, group_by_items, scope, ctx, depth + 1)?;
+                let nulls = parse_nulls_order_from_item(item_arr)?;
+                spec.order_by.push(WindowOrderItem {
+                    expr_sql,
+                    direction,
+                    nulls,
+                });
+            }
+        }
+        if let Some(frame_val) = opts_map.get("frame") {
+            if !frame_val.is_null() {
+                spec.frame = Some(parse_window_frame_json(frame_val)?);
+            }
+        }
+    }
+    if spec.partition_by.is_empty() && spec.order_by.is_empty() && !group_by_items.is_empty() {
+        for g in group_by_items {
+            spec.order_by.push(WindowOrderItem::asc(g.clone()));
+        }
+    }
+    Ok(spec)
+}
+
+fn parse_window_spec_value(
+    opts: Option<&serde_json::Map<String, Value>>,
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<WindowSpec, QueryError> {
+    let mut spec = WindowSpec::default();
+    if let Some(opts_map) = opts {
+        if let Some(part_by) = opts_map
+            .get("partition-by")
+            .or_else(|| opts_map.get("partition_by"))
+            .and_then(Value::as_array)
+        {
+            for p in part_by {
+                spec.partition_by
+                    .push(compile_value_expr(p, scope, ctx, visiting, depth + 1)?);
+            }
+        }
+        if let Some(ord_by) = opts_map
+            .get("order-by")
+            .or_else(|| opts_map.get("order_by"))
+            .and_then(Value::as_array)
+        {
+            for item in ord_by {
+                let item_arr = item.as_array().ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry must be [dir, expr]".into())
+                })?;
+                let dir_str = item_arr.first().and_then(Value::as_str).ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry missing direction".into())
+                })?;
+                let direction = WindowOrderDirection::from_name(dir_str)?;
+                let target = item_arr.get(1).ok_or_else(|| {
+                    QueryError::InvalidMbql("window order-by entry missing expr".into())
+                })?;
+                let expr_sql = compile_value_expr(target, scope, ctx, visiting, depth + 1)?;
+                let nulls = parse_nulls_order_from_item(item_arr)?;
+                spec.order_by.push(WindowOrderItem {
+                    expr_sql,
+                    direction,
+                    nulls,
+                });
+            }
+        }
+        if let Some(frame_val) = opts_map.get("frame") {
+            if !frame_val.is_null() {
+                spec.frame = Some(parse_window_frame_json(frame_val)?);
+            }
+        }
+    }
+    Ok(spec)
+}
+
+struct LagLeadArgs<'a> {
+    offset: u64,
+    default_val: Option<&'a Value>,
+    opts: Option<&'a serde_json::Map<String, Value>>,
+}
+
+struct PctChangeArgs<'a> {
+    offset: u64,
+    as_percent: bool,
+    opts: Option<&'a serde_json::Map<String, Value>>,
+}
+
+fn parse_lag_lead_args<'a>(arr: &'a [Value], op: &str) -> Result<LagLeadArgs<'a>, QueryError> {
+    // Forms supported:
+    // ["lag", expr]
+    // ["lag", expr, {opts}]
+    // ["lag", expr, offset]
+    // ["lag", expr, offset, {opts}]
+    // ["lag", expr, offset, default]
+    // ["lag", expr, offset, default, {opts}]
+    let (offset, next_idx) = match arr.get(2) {
+        None => (1u64, 2usize),
+        Some(Value::Object(map)) => {
+            return Ok(LagLeadArgs {
+                offset: 1,
+                default_val: None,
+                opts: Some(map),
+            });
+        }
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' offset must be a positive integer"))
+            })?;
+            (n, 3usize)
+        }
+    };
+    match arr.get(next_idx) {
+        None => Ok(LagLeadArgs {
+            offset,
+            default_val: None,
+            opts: None,
+        }),
+        Some(Value::Object(map)) => Ok(LagLeadArgs {
+            offset,
+            default_val: None,
+            opts: Some(map),
+        }),
+        Some(def_val) => {
+            let opts = arr.get(next_idx + 1).and_then(Value::as_object);
+            Ok(LagLeadArgs {
+                offset,
+                default_val: Some(def_val),
+                opts,
+            })
+        }
+    }
+}
+
+fn parse_pct_change_args(arr: &[Value]) -> Result<PctChangeArgs<'_>, QueryError> {
+    // Forms supported:
+    // ["pct-change", expr]
+    // ["pct-change", expr, 1 | 12 | "mom" | "yoy"]
+    // ["pct-change", expr, {opts}]
+    // ["pct-change", expr, offset_or_period, {opts}]
+    let (mut offset, opts) = match arr.get(2) {
+        None => (1u64, None),
+        Some(Value::Object(map)) => (1u64, Some(map)),
+        Some(Value::String(period)) => (
+            parse_pct_change_period_offset(period)?,
+            arr.get(3).and_then(Value::as_object),
+        ),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "pct-change offset must be a positive integer or period name ('mom'/'yoy')"
+                        .into(),
+                )
+            })?;
+            (n, arr.get(3).and_then(Value::as_object))
+        }
+    };
+    let mut as_percent = false;
+    if let Some(map) = opts {
+        if let Some(o) = map.get("offset").and_then(Value::as_u64) {
+            offset = o;
+        } else if let Some(p) = map.get("period").and_then(Value::as_str) {
+            offset = parse_pct_change_period_offset(p)?;
+        }
+        as_percent = map
+            .get("as-percent")
+            .or_else(|| map.get("as_percent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    Ok(PctChangeArgs {
+        offset,
+        as_percent,
+        opts,
+    })
+}
+
+fn compile_window_default_agg(
+    default_val: &Value,
+    group_by_items: &[String],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<String, QueryError> {
+    match default_val {
+        Value::Null => Ok("NULL".to_string()),
+        Value::Number(_) | Value::String(_) | Value::Bool(_) => {
+            let sv = SqlValue::from_json(default_val)?;
+            Ok(ctx.bind(sv))
+        }
+        _ => compile_agg_operand(default_val, group_by_items, scope, ctx, depth + 1),
+    }
+}
+
+fn compile_window_default_value(
+    default_val: &Value,
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<String, QueryError> {
+    match default_val {
+        Value::Null => Ok("NULL".to_string()),
+        Value::Number(_) | Value::String(_) | Value::Bool(_) => {
+            let sv = SqlValue::from_json(default_val)?;
+            Ok(ctx.bind(sv))
+        }
+        _ => compile_value_expr(default_val, scope, ctx, visiting, depth + 1),
+    }
+}
+
+fn compile_generic_window_agg(
+    inner: &[Value],
+    spec: &WindowSpec,
+    group_by_items: &[String],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    raw_node: &Value,
+    depth: usize,
+) -> Result<CompiledAgg, QueryError> {
+    let fn_op = inner
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| QueryError::InvalidMbql("window function missing operator".into()))?;
+    match fn_op {
+        "row-number" | "row_number" => Ok(CompiledAgg {
+            sql_expr: compile_window_function(&WindowFunction::RowNumber, spec, ctx.dialect)?,
+            alias: "row_number".to_string(),
+            raw_node: raw_node.clone(),
+        }),
+        "rank" => Ok(CompiledAgg {
+            sql_expr: compile_window_function(&WindowFunction::Rank, spec, ctx.dialect)?,
+            alias: "rank".to_string(),
+            raw_node: raw_node.clone(),
+        }),
+        "dense-rank" | "dense_rank" => Ok(CompiledAgg {
+            sql_expr: compile_window_function(&WindowFunction::DenseRank, spec, ctx.dialect)?,
+            alias: "dense_rank".to_string(),
+            raw_node: raw_node.clone(),
+        }),
+        "lag" | "lead" => {
+            let arg = inner.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("window '{fn_op}' requires an operand"))
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let LagLeadArgs {
+                offset,
+                default_val,
+                ..
+            } = parse_lag_lead_args(inner, fn_op)?;
+            let default_sql = match default_val {
+                Some(v) => Some(compile_window_default_agg(
+                    v,
+                    group_by_items,
+                    scope,
+                    ctx,
+                    depth + 1,
+                )?),
+                None => None,
+            };
+            let func = if fn_op == "lag" {
+                WindowFunction::Lag {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            } else {
+                WindowFunction::Lead {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            };
+            Ok(CompiledAgg {
+                sql_expr: compile_window_function(&func, spec, ctx.dialect)?,
+                alias: fn_op.to_string(),
+                raw_node: raw_node.clone(),
+            })
+        }
+        "cum-sum" | "cum_sum" => {
+            let arg = inner.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("window 'cum_sum' requires an operand".into())
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            Ok(CompiledAgg {
+                sql_expr: compile_window_function(
+                    &WindowFunction::CumSum { expr_sql },
+                    spec,
+                    ctx.dialect,
+                )?,
+                alias: "cum_sum".to_string(),
+                raw_node: raw_node.clone(),
+            })
+        }
+        "moving-avg" | "moving_avg" => {
+            let arg = inner.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("window 'moving_avg' requires an operand".into())
+            })?;
+            let window_size = inner.get(2).and_then(Value::as_u64).ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "window 'moving_avg' requires a positive integer window size".into(),
+                )
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            Ok(CompiledAgg {
+                sql_expr: compile_window_function(
+                    &WindowFunction::MovingAvg {
+                        expr_sql,
+                        window_size,
+                    },
+                    spec,
+                    ctx.dialect,
+                )?,
+                alias: "moving_avg".to_string(),
+                raw_node: raw_node.clone(),
+            })
+        }
+        "pct-change" | "pct_change" => {
+            let arg = inner.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("window 'pct_change' requires an operand".into())
+            })?;
+            let expr_sql =
+                compile_window_metric_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let PctChangeArgs {
+                offset, as_percent, ..
+            } = parse_pct_change_args(inner)?;
+            Ok(CompiledAgg {
+                sql_expr: compile_window_function(
+                    &WindowFunction::PctChange {
+                        expr_sql,
+                        offset,
+                        as_percent,
+                    },
+                    spec,
+                    ctx.dialect,
+                )?,
+                alias: "pct_change".to_string(),
+                raw_node: raw_node.clone(),
+            })
+        }
+        "sum" | "avg" | "min" | "max" | "count" => {
+            let agg_sql = if fn_op == "count" && inner.get(1).is_none() {
+                "COUNT(*)".to_string()
+            } else {
+                let arg = inner.get(1).ok_or_else(|| {
+                    QueryError::InvalidMbql(format!("window '{fn_op}' requires an operand"))
+                })?;
+                let operand = compile_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+                let sql_fn = match fn_op {
+                    "sum" => "SUM",
+                    "avg" => "AVG",
+                    "min" => "MIN",
+                    "max" => "MAX",
+                    _ => "COUNT",
+                };
+                format!("{sql_fn}({operand})")
+            };
+            let over = spec.compile_over_clause(ctx.dialect, spec.frame)?;
+            Ok(CompiledAgg {
+                sql_expr: format!("{agg_sql} {over}"),
+                alias: format!("window_{fn_op}"),
+                raw_node: raw_node.clone(),
+            })
+        }
+        other => Err(QueryError::InvalidMbql(format!(
+            "unsupported window function: '{other}'"
+        ))),
+    }
+}
+
+fn compile_window_value_expr(
+    op: &str,
+    arr: &[Value],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<String, QueryError> {
+    match op {
+        "row-number" | "row_number" | "rank" | "dense-rank" | "dense_rank" => {
+            let func = match op {
+                "row-number" | "row_number" => WindowFunction::RowNumber,
+                "rank" => WindowFunction::Rank,
+                _ => WindowFunction::DenseRank,
+            };
+            let opts = arr.get(1).and_then(Value::as_object);
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            compile_window_function(&func, &spec, ctx.dialect)
+        }
+        "lag" | "lead" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' window expression requires an operand"))
+            })?;
+            let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+            let LagLeadArgs {
+                offset,
+                default_val,
+                opts,
+            } = parse_lag_lead_args(arr, op)?;
+            let default_sql = match default_val {
+                Some(v) => Some(compile_window_default_value(
+                    v,
+                    scope,
+                    ctx,
+                    visiting,
+                    depth + 1,
+                )?),
+                None => None,
+            };
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            let func = if op == "lag" {
+                WindowFunction::Lag {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            } else {
+                WindowFunction::Lead {
+                    expr_sql,
+                    offset,
+                    default_sql,
+                }
+            };
+            compile_window_function(&func, &spec, ctx.dialect)
+        }
+        "cum-sum" | "cum_sum" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("cum-sum window expression requires an operand".into())
+            })?;
+            let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+            let opts = arr.get(2).and_then(Value::as_object);
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            compile_window_function(&WindowFunction::CumSum { expr_sql }, &spec, ctx.dialect)
+        }
+        "moving-avg" | "moving_avg" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("moving-avg window expression requires an operand".into())
+            })?;
+            let window_size = arr.get(2).and_then(Value::as_u64).ok_or_else(|| {
+                QueryError::InvalidMbql("moving-avg requires a positive integer window size".into())
+            })?;
+            let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+            let opts = arr.get(3).and_then(Value::as_object);
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            compile_window_function(
+                &WindowFunction::MovingAvg {
+                    expr_sql,
+                    window_size,
+                },
+                &spec,
+                ctx.dialect,
+            )
+        }
+        "pct-change" | "pct_change" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("pct-change window expression requires an operand".into())
+            })?;
+            let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+            let PctChangeArgs {
+                offset,
+                as_percent,
+                opts,
+            } = parse_pct_change_args(arr)?;
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            compile_window_function(
+                &WindowFunction::PctChange {
+                    expr_sql,
+                    offset,
+                    as_percent,
+                },
+                &spec,
+                ctx.dialect,
+            )
+        }
+        "window" => {
+            let inner = arr.get(1).and_then(Value::as_array).ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "'window' requires a function expression array as first argument".into(),
+                )
+            })?;
+            let opts = arr.get(2).and_then(Value::as_object);
+            let spec = parse_window_spec_value(opts, scope, ctx, visiting, depth + 1)?;
+            let fn_op = inner.first().and_then(Value::as_str).ok_or_else(|| {
+                QueryError::InvalidMbql("window function missing operator".into())
+            })?;
+            match fn_op {
+                "row-number" | "row_number" => {
+                    compile_window_function(&WindowFunction::RowNumber, &spec, ctx.dialect)
+                }
+                "rank" => compile_window_function(&WindowFunction::Rank, &spec, ctx.dialect),
+                "dense-rank" | "dense_rank" => {
+                    compile_window_function(&WindowFunction::DenseRank, &spec, ctx.dialect)
+                }
+                "lag" | "lead" => {
+                    let arg = inner.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql(format!("window '{fn_op}' requires an operand"))
+                    })?;
+                    let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+                    let LagLeadArgs {
+                        offset,
+                        default_val,
+                        ..
+                    } = parse_lag_lead_args(inner, fn_op)?;
+                    let default_sql = match default_val {
+                        Some(v) => Some(compile_window_default_value(
+                            v,
+                            scope,
+                            ctx,
+                            visiting,
+                            depth + 1,
+                        )?),
+                        None => None,
+                    };
+                    let func = if fn_op == "lag" {
+                        WindowFunction::Lag {
+                            expr_sql,
+                            offset,
+                            default_sql,
+                        }
+                    } else {
+                        WindowFunction::Lead {
+                            expr_sql,
+                            offset,
+                            default_sql,
+                        }
+                    };
+                    compile_window_function(&func, &spec, ctx.dialect)
+                }
+                "cum-sum" | "cum_sum" => {
+                    let arg = inner.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql("window 'cum_sum' requires an operand".into())
+                    })?;
+                    let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+                    compile_window_function(
+                        &WindowFunction::CumSum { expr_sql },
+                        &spec,
+                        ctx.dialect,
+                    )
+                }
+                "moving-avg" | "moving_avg" => {
+                    let arg = inner.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql("window 'moving_avg' requires an operand".into())
+                    })?;
+                    let window_size = inner.get(2).and_then(Value::as_u64).ok_or_else(|| {
+                        QueryError::InvalidMbql(
+                            "window 'moving_avg' requires a positive integer window size".into(),
+                        )
+                    })?;
+                    let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+                    compile_window_function(
+                        &WindowFunction::MovingAvg {
+                            expr_sql,
+                            window_size,
+                        },
+                        &spec,
+                        ctx.dialect,
+                    )
+                }
+                "pct-change" | "pct_change" => {
+                    let arg = inner.get(1).ok_or_else(|| {
+                        QueryError::InvalidMbql("window 'pct_change' requires an operand".into())
+                    })?;
+                    let expr_sql = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+                    let PctChangeArgs {
+                        offset, as_percent, ..
+                    } = parse_pct_change_args(inner)?;
+                    compile_window_function(
+                        &WindowFunction::PctChange {
+                            expr_sql,
+                            offset,
+                            as_percent,
+                        },
+                        &spec,
+                        ctx.dialect,
+                    )
+                }
+                "sum" | "avg" | "min" | "max" | "count" => {
+                    let agg_sql = if fn_op == "count" && inner.get(1).is_none() {
+                        "COUNT(*)".to_string()
+                    } else {
+                        let arg = inner.get(1).ok_or_else(|| {
+                            QueryError::InvalidMbql(format!("window '{fn_op}' requires an operand"))
+                        })?;
+                        let operand = compile_value_expr(arg, scope, ctx, visiting, depth + 1)?;
+                        let sql_fn = match fn_op {
+                            "sum" => "SUM",
+                            "avg" => "AVG",
+                            "min" => "MIN",
+                            "max" => "MAX",
+                            _ => "COUNT",
+                        };
+                        format!("{sql_fn}({operand})")
+                    };
+                    let over = spec.compile_over_clause(ctx.dialect, spec.frame)?;
+                    Ok(format!("{agg_sql} {over}"))
+                }
+                other => Err(QueryError::InvalidMbql(format!(
+                    "unsupported window function: '{other}'"
+                ))),
+            }
+        }
+        other => Err(QueryError::InvalidMbql(format!(
+            "unsupported window expression operator: '{other}'"
+        ))),
     }
 }

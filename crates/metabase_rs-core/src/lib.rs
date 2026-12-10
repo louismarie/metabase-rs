@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod advisor;
 pub mod alerts;
 pub mod cache;
 pub mod catalog;
@@ -33,10 +34,17 @@ pub mod security;
 pub mod serialize;
 pub mod snippets;
 pub mod types;
+pub mod windows;
 pub mod xlsx;
 pub mod xray;
 pub mod yaml_catalog;
 
+pub use advisor::{
+    analyze_postgres_explain_json, analyze_sqlite_explain_findings, AdvisorFinding,
+    AdvisorFindingKind, AdvisorIndexRecommendation, AdvisorSeverity, BufferStats,
+    IndexRecommendationCategory, MissingJoinIndexFinding, PerformanceAdvisorReport,
+    RowEstimateMismatch, SortSpillFinding,
+};
 pub use alerts::{
     build_alert_attachment, detect_iqr_anomaly, detect_rolling_zscore_anomaly,
     detect_series_anomaly, evaluate_alert, evaluate_alert_at, evaluate_due_alerts_with_driver,
@@ -205,6 +213,17 @@ pub use snippets::{
     SqlSnippetRecord, UpdateSnippetInput, MAX_SNIPPET_DEPTH,
 };
 pub use types::{CompiledSql, NativeParamType, SqlValue, TemplateTag};
+pub use windows::{
+    build_cohort_base_mbql, build_cohort_matrix_from_dataset,
+    compile_cohort_retention_all_dialects, compile_cohort_retention_sql,
+    compile_cohort_retention_standalone, compile_window_function,
+    execute_cohort_retention_with_driver, extract_cohort_tables, parse_pct_change_period_offset,
+    parse_window_frame_bound_json, parse_window_frame_json, validate_cohort_request,
+    CohortRetentionCell, CohortRetentionMatrix, CohortRetentionRequest, CohortRetentionRow,
+    NullsOrder, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction,
+    WindowOrderDirection, WindowOrderItem, WindowSpec, DEFAULT_COHORT_PERIODS, MAX_COHORT_PERIODS,
+    MAX_WINDOW_OFFSET,
+};
 pub use xlsx::{
     dataset_to_xlsx, dataset_to_xlsx_with_options, excel_col_letter, write_dataset_xlsx,
     write_dataset_xlsx_with_options,

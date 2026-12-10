@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_cum_sum_frames_all_6_dialects",
+  "description": "Compile cum_sum and custom ROWS/RANGE BETWEEN frame bounds across all 6 warehouses with invalid bound rejection"
+}

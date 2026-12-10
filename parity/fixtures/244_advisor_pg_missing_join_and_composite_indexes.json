@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_pg_missing_join_composite_idx",
+  "description": "Pure-Rust PG16 EXPLAIN Hash Join predicate analysis synthesizing composite filter+join and join-key CREATE INDEX CONCURRENTLY recommendations"
+}

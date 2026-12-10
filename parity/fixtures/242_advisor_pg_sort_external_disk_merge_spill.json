@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_pg_sort_external_disk_spill",
+  "description": "Pure-Rust PG16 EXPLAIN external disk merge Sort spill detection (Sort Space Type=Disk, Temp Written Blocks) emitting composite filter+sort concurrent index"
+}

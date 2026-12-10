@@ -1,0 +1,4 @@
+{
+  "kind": "p13_cohort_retention_live_sqlite_monthly_gaps",
+  "description": "Live SQLite monthly Cohort Retention Matrix computing exact cohort sizes, Period 0..N retention %, zero-filled sparse gaps, and weighted overall retention %"
+}

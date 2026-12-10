@@ -1,0 +1,4 @@
+{
+  "kind": "p13_cohort_retention_rbac_sandbox_pii",
+  "description": "Cohort Retention Matrix enforcing table RBAC (Deny->403), row-level tenant sandbox, field whitelist, and sha256_hash PII pseudonymization"
+}

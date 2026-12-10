@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_live_sqlite_full_suite",
+  "description": "Live SQLite execution combining all 8 analytical window functions (row_number, rank, dense_rank, lag, lead, cum_sum, moving_avg, pct_change)"
+}

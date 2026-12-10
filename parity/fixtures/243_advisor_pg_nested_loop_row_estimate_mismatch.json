@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_pg_nested_loop_row_mismatch",
+  "description": "Pure-Rust PG16 EXPLAIN Nested Loop cardinality mismatch detection (Plan Rows vs Actual Rows 900x drift, loops=4500) with ANALYZE & join index advice"
+}

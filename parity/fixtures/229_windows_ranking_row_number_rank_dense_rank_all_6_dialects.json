@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_ranking_all_6_dialects",
+  "description": "Compile row_number, rank, and dense_rank with PARTITION BY, ORDER BY, and NULLS FIRST/LAST across all 6 warehouses (incl. MySQL IS NULL fallback)"
+}

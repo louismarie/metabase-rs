@@ -1,0 +1,4 @@
+{
+  "kind": "p13_windows_pct_change_mom_yoy_zero_safe",
+  "description": "Compile MoM and YoY pct_change with zero-division safety (NULLIF/SAFE_DIVIDE/nullIf) across all 6 warehouses and live zero-baseline SQLite execution"
+}

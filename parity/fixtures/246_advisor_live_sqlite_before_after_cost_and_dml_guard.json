@@ -1,0 +1,4 @@
+{
+  "kind": "p13_advisor_live_sqlite_before_after_dml_guard",
+  "description": "Live SQLite EXPLAIN advisor proving Seq Scan before index -> apply recommended index -> Grade A after + read-only DML guard"
+}
