@@ -1,5 +1,6 @@
 use crate::dialect::Dialect;
 use crate::engine::DatasetResponse;
+use crate::masking::{masking_cache_fingerprint, ActiveColumnMask};
 use crate::sandbox::{sandbox_cache_fingerprint, ActiveSandbox};
 use crate::security::{hex_encode, sha256};
 use crate::types::CompiledSql;
@@ -29,6 +30,28 @@ pub fn build_query_cache_key(
     is_admin: bool,
     sandboxes: &[ActiveSandbox],
 ) -> String {
+    build_query_cache_key_with_masks(
+        database_id,
+        dialect,
+        compiled,
+        group_ids,
+        is_admin,
+        sandboxes,
+        &[],
+    )
+}
+
+/// Build a deterministic, tenant-, sandbox-, and PII-mask-isolated cache key so a masked group
+/// NEVER receives cached rows computed for an unmasked group (or differently masked group).
+pub fn build_query_cache_key_with_masks(
+    database_id: i64,
+    dialect: Dialect,
+    compiled: &CompiledSql,
+    group_ids: &[i64],
+    is_admin: bool,
+    sandboxes: &[ActiveSandbox],
+    masks: &[ActiveColumnMask],
+) -> String {
     let sorted_groups: BTreeSet<i64> = group_ids.iter().copied().collect();
     let groups_str: String = sorted_groups
         .iter()
@@ -37,8 +60,9 @@ pub fn build_query_cache_key(
         .join(",");
     let params_json = serde_json::to_string(&compiled.params).unwrap_or_default();
     let sb_fp = sandbox_cache_fingerprint(sandboxes);
+    let mask_fp = masking_cache_fingerprint(masks);
     let material = format!(
-        "db:{database_id}|d:{dialect}|adm:{}|grp:[{groups_str}]|sql:{}|p:{params_json}{sb_fp}",
+        "db:{database_id}|d:{dialect}|adm:{}|grp:[{groups_str}]|sql:{}|p:{params_json}{sb_fp}{mask_fp}",
         if is_admin { 1 } else { 0 },
         compiled.sql,
     );

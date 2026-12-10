@@ -1,21 +1,24 @@
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, base64url_encode, build_drill_through_query,
-    build_lineage_graph, build_pivot_response, compile_mbql, confine_catalog_path, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, evaluate_alert, evaluate_alert_at,
-    evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
+    apply_parameters_to_dataset_query, ask_question_with_driver, base64url_encode,
+    build_drill_through_query, build_lineage_graph, build_pivot_response, compile_mbql,
+    confine_catalog_path, dataset_to_csv, dataset_to_json, dataset_to_xlsx, evaluate_alert,
+    evaluate_alert_at, evaluate_due_alerts_with_driver, execute_dashboard_with_driver,
     execute_embedded_card_with_driver, execute_embedded_dashboard_with_driver,
-    export_catalog_to_yaml_dir, extract_pivot_axes_from_request, generate_xray_dashboard,
-    get_collection_permission_graph, import_catalog_from_yaml_dir, ingest_csv_postgres,
-    parse_and_infer_csv, persist_model_postgres, refresh_model_postgres, sign_embed_token,
-    unpersist_model_postgres, update_collection_permission_graph, validate_webhook_url,
-    verify_embed_token, verify_embed_token_for_card, AddDashcardInput, AlertAttachmentFormat,
-    AlertChannelType, AlertConditionType, CacheStats, Catalog, CompiledSql, CreateAlertInput,
-    CreateCardInput, CreateDashboardInput, CreateSnippetInput, CrossFilterSelection,
-    CsvUploadLimits, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims, FieldMetadata,
-    GoalComparison, HttpWebhookSink, MetricsRegistry, NativeParamType, ParameterMapping,
-    PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError, RecordingSink,
-    SqlValue, TableMetadata, TableSandboxPolicy, TemplateTag, TemporalUnit,
-    UpdatePermissionGraphInput, WebhookSsrfPolicy, DEFAULT_PERSIST_SCHEMA,
+    execute_federated_query, export_catalog_to_yaml_dir, extract_pivot_axes_from_request,
+    generate_xray_dashboard, get_collection_permission_graph, import_catalog_from_yaml_dir,
+    ingest_csv_postgres, ingest_csv_sqlite, mask_value_in_rust, parse_and_infer_csv,
+    persist_model_postgres, refresh_model_postgres, sign_embed_token, unpersist_model_postgres,
+    update_collection_permission_graph, validate_webhook_url, verify_embed_token,
+    verify_embed_token_for_card, AddDashcardInput, AlertAttachmentFormat, AlertChannelType,
+    AlertConditionType, AskDatasetRequest, CacheStats, Catalog, ColumnMaskingPolicy, CompiledSql,
+    CreateAlertInput, CreateCardInput, CreateDashboardInput, CreateSnippetInput,
+    CrossFilterSelection, CsvUploadLimits, Dialect, DrillThroughAction, EmbedResource,
+    EmbedTokenClaims, FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec, FieldMetadata,
+    GoalComparison, HttpWebhookSink, MaskingStrategy, MetricsRegistry, NativeParamType,
+    ParameterMapping, PermissionLevel, PostgresConfig, PostgresDriver, QueryCache, QueryError,
+    RecordingSink, RevertEntityInput, SqlValue, SqliteEngine, TableMetadata, TableSandboxPolicy,
+    TemplateTag, TemporalUnit, UpdateCardInput, UpdateDashboardInput, UpdatePermissionGraphInput,
+    WebhookSsrfPolicy, DEFAULT_PERSIST_SCHEMA,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -4470,6 +4473,1103 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
                 exp.total_cost,
                 exp.actual_time_ms.unwrap_or(0.0)
             ))
+        },
+    ));
+
+    // =========================================================================
+    // Pass 8 Live PostgreSQL 16 Docker Oracle Cases (PG-63 .. PG-72)
+    // =========================================================================
+
+    // PG-63: Live PG16 Dynamic Column PII Masking — all 4 strategies parameterized in SQL
+    results.push(run_oracle_case(
+        "PG-63",
+        "Live PG16 PII Masking",
+        "Live PG16 parameterized SQL PII masking (email_mask, last4, salted sha256_hash, redact_null) + admin unmasked bypass",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG63 Masking", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let p_admin = p8
+                .ensure_admin_user("adm63@pg.local", "pw")
+                .map_err(|e| e.to_string())?;
+            let grp_b = p8.create_group("Support Masked").map_err(|e| e.to_string())?;
+            let user_b = p8
+                .create_user("agent63@pg.local", "Agent", "B", "pw", false)
+                .map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user_b.id, grp_b.id)
+                .map_err(|e| e.to_string())?;
+            let user_b = p8.get_user(user_b.id).map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp_b.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp_b.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp_b.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "external_id".into(),
+                strategy: MaskingStrategy::Last4,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp_b.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "name".into(),
+                strategy: MaskingStrategy::Sha256Hash,
+                salt: Some("pg16-salt:".into()),
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp_b.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "tier".into(),
+                strategy: MaskingStrategy::RedactNull,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let q = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "fields": [["field", "id"], ["field", "email"], ["field", "external_id"], ["field", "name"], ["field", "tier"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+
+            let prep_b = p8
+                .authorize_and_prepare_query(Some(&user_b), db_p.id, &q, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            if prep_b.masks.len() != 4 || prep_b.compiled.params.len() < 4 {
+                return Err(format!(
+                    "expected 4 masks & parameterized PG SQL, got masks={} params={}",
+                    prep_b.masks.len(),
+                    prep_b.compiled.params.len()
+                ));
+            }
+            let ds_b = driver
+                .execute_compiled(&prep_b.compiled)
+                .map_err(|e| e.to_string())?;
+            let exp_hash = mask_value_in_rust(
+                Some("Acme Corp"),
+                MaskingStrategy::Sha256Hash,
+                Some("pg16-salt:"),
+            );
+            let r0 = &ds_b.data.rows[0];
+            if r0[1] != json!("o***@acme.io")
+                || r0[2] != json!("****1111")
+                || r0[3] != json!(exp_hash)
+                || !r0[4].is_null()
+            {
+                return Err(format!("PG63 masked row 0 mismatch: {r0:?}"));
+            }
+
+            // Admin sees raw unmasked values
+            let prep_adm = p8
+                .authorize_and_prepare_query(Some(&p_admin), db_p.id, &q, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_adm = driver
+                .execute_compiled(&prep_adm.compiled)
+                .map_err(|e| e.to_string())?;
+            if ds_adm.data.rows[0][1] != json!("ops@acme.io")
+                || ds_adm.data.rows[0][3] != json!("Acme Corp")
+                || ds_adm.data.rows[0][4] != json!("enterprise")
+            {
+                return Err(format!("PG63 admin unmasked mismatch: {:?}", ds_adm.data.rows[0]));
+            }
+
+            Ok("Live PG16 PII masking verified: email_mask=o***@acme.io, last4=****1111, sha256_hash exact, redact_null=NULL, admin unmasked".into())
+        },
+    ));
+
+    // PG-64: Live PG16 PII Masking across nested card__<id> CTE models, PG16 MATERIALIZED VIEW, and WHERE inference defense
+    results.push(run_oracle_case(
+        "PG-64",
+        "Live PG16 PII Masking",
+        "Live PG16 PII masking across nested card__<id> CTEs, persisted MATERIALIZED VIEW, and WHERE inference probe (0 rows)",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG64 Model PII", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let p_admin = p8.ensure_admin_user("adm64@pg.local", "pw").map_err(|e| e.to_string())?;
+            let grp = p8.create_group("Masked Analysts").map_err(|e| e.to_string())?;
+            let user = p8.create_user("an64@pg.local", "An", "64", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user.id, grp.id).map_err(|e| e.to_string())?;
+            let user = p8.get_user(user.id).map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let base_m = p8
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG64 Active Customers Model".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(db_p.id),
+                        dataset_query: json!({
+                            "database": db_p.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "customers",
+                                "filter": ["=", ["field", "is_active"], true]
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(p_admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let nested_m = p8
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG64 Nested Customer Contacts".into(),
+                        description: None,
+                        collection_id: None,
+                        database_id: Some(db_p.id),
+                        dataset_query: json!({
+                            "database": db_p.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": format!("card__{}", base_m.id),
+                                "fields": [["field", "id"], ["field", "email"], ["field", "country"]]
+                            }
+                        }),
+                        display: "table".into(),
+                        visualization_settings: json!({}),
+                        is_model: true,
+                    },
+                    Some(p_admin.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            // 1. Nested CTE model execution
+            let q_nested = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", nested_m.id),
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+            let prep_n = p8
+                .authorize_and_prepare_query(Some(&user), db_p.id, &q_nested, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_n = driver.execute_compiled(&prep_n.compiled).map_err(|e| e.to_string())?;
+            if ds_n.data.rows[0] != vec![json!(1), json!("o***@acme.io"), json!("FR")] {
+                return Err(format!("PG64 nested CTE leak: {:?}", ds_n.data.rows[0]));
+            }
+
+            // 2. Materialize base_m into live PostgreSQL 16 MATERIALIZED VIEW and query through it!
+            let mv = persist_model_postgres(&p8, &driver, base_m.id, Some(DEFAULT_PERSIST_SCHEMA))
+                .map_err(|e| e.to_string())?;
+            let q_mv = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": format!("card__{}", base_m.id),
+                    "fields": [["field", "id"], ["field", "email"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+            let prep_mv = p8
+                .authorize_and_prepare_query(Some(&user), db_p.id, &q_mv, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            if prep_mv.used_persisted_models != vec![base_m.id] {
+                let _ = unpersist_model_postgres(&p8, &driver, base_m.id);
+                return Err("PG64 expected persisted MV routing".into());
+            }
+            let ds_mv = driver.execute_compiled(&prep_mv.compiled).map_err(|e| e.to_string())?;
+            let _ = unpersist_model_postgres(&p8, &driver, base_m.id);
+            if ds_mv.data.rows[0] != vec![json!(1), json!("o***@acme.io")] {
+                return Err(format!("PG64 MV PII leak: {:?}", ds_mv.data.rows[0]));
+            }
+
+            // 3. WHERE inference probe on masked column returns 0 rows
+            let probe = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "filter": ["=", ["field", "email"], "ops@acme.io"]
+                }
+            });
+            let prep_probe = p8
+                .authorize_and_prepare_query(Some(&user), db_p.id, &probe, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_probe = driver.execute_compiled(&prep_probe.compiled).map_err(|e| e.to_string())?;
+            if ds_probe.row_count != 0 {
+                return Err(format!("PG64 WHERE inference leaked {} rows", ds_probe.row_count));
+            }
+
+            Ok(format!(
+                "Live PG16 nested card__<id> CTE + MATERIALIZED VIEW ({}) masked & WHERE probe=0 rows",
+                mv.view_name
+            ))
+        },
+    ));
+
+    // PG-65: Live PG16 Cache Key Isolation (Group A unmasked vs Group B masked) + Masked CSV/XLSX exports
+    results.push(run_oracle_case(
+        "PG-65",
+        "Live PG16 PII Masking",
+        "Live PG16 query cache isolation (masked Group B NEVER hits unmasked Group A cache) + masked CSV/XLSX exports",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG65 Cache PII", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let grp_a = p8.create_group("Group A Raw").map_err(|e| e.to_string())?;
+            let grp_b = p8.create_group("Group B Masked").map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp_a.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp_b.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp_b.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let ua = p8.create_user("ua65@pg.local", "U", "A", "pw", false).map_err(|e| e.to_string())?;
+            let ub = p8.create_user("ub65@pg.local", "U", "B", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(ua.id, grp_a.id).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(ub.id, grp_b.id).map_err(|e| e.to_string())?;
+            let ua = p8.get_user(ua.id).map_err(|e| e.to_string())?;
+            let ub = p8.get_user(ub.id).map_err(|e| e.to_string())?;
+
+            let q = json!({
+                "database": db_p.id,
+                "type": "query",
+                "query": {
+                    "source-table": "customers",
+                    "fields": [["field", "id"], ["field", "email"]],
+                    "order-by": [["asc", ["field", "id"]]]
+                }
+            });
+
+            let mut cache = QueryCache::new(32, Duration::from_secs(60));
+            let prep_a = p8
+                .authorize_and_prepare_query(Some(&ua), db_p.id, &q, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_a = driver.execute_compiled(&prep_a.compiled).map_err(|e| e.to_string())?;
+            cache.put(prep_a.cache_key.clone(), ds_a.clone());
+
+            let prep_b = p8
+                .authorize_and_prepare_query(Some(&ub), db_p.id, &q, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            if prep_a.cache_key == prep_b.cache_key || cache.get(&prep_b.cache_key).is_some() {
+                return Err("PG65 Group B hit Group A's unmasked cache!".into());
+            }
+            let ds_b = driver.execute_compiled(&prep_b.compiled).map_err(|e| e.to_string())?;
+            let csv_b = dataset_to_csv(&ds_b).map_err(|e| e.to_string())?;
+            let xlsx_b = dataset_to_xlsx(&ds_b).map_err(|e| e.to_string())?;
+            let xlsx_str = String::from_utf8_lossy(&xlsx_b);
+            if csv_b.contains("ops@acme.io")
+                || !csv_b.contains("o***@acme.io")
+                || xlsx_str.contains("ops@acme.io")
+                || !xlsx_str.contains("o***@acme.io")
+            {
+                return Err("PG65 masked CSV/XLSX export leaked raw email".into());
+            }
+
+            Ok("Live PG16 cache isolation (Group B miss vs Group A) + masked CSV & XLSX exports verified".into())
+        },
+    ));
+
+    // PG-66: Live PG16 Combined Row/Field Sandbox + PII Masking + Native SQL Schema Bypass Guard
+    results.push(run_oracle_case(
+        "PG-66",
+        "Live PG16 PII Masking",
+        "Live PG16 combined row/field sandbox + PII masking + native SQL schema bypass guard (`public.customers` -> 403)",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG66 Combined", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let grp = p8.create_group("Acme Restricted PG").map_err(|e| e.to_string())?;
+            let user = p8.create_user("u66@acme.io", "U", "66", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user.id, grp.id).map_err(|e| e.to_string())?;
+            let user = p8.get_user(user.id).map_err(|e| e.to_string())?;
+            p8.set_user_attribute(user.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_native_permission(grp.id, db_p.id, PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "tenant_id".into(), "name".into(), "email".into()]),
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            // Native SQL query works with shadowing CTE + row sandbox!
+            let nat_ok = json!({
+                "database": db_p.id,
+                "type": "native",
+                "native": { "query": "SELECT id, tenant_id, name, email FROM customers ORDER BY id ASC" }
+            });
+            let prep_nat = p8
+                .authorize_and_prepare_query(Some(&user), db_p.id, &nat_ok, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_nat = driver.execute_compiled(&prep_nat.compiled).map_err(|e| e.to_string())?;
+            if ds_nat.row_count != 2 || ds_nat.data.rows[0][3] != json!("o***@acme.io") {
+                return Err(format!("PG66 native masked+sandboxed mismatch: {:?}", ds_nat.data.rows));
+            }
+
+            // Explicit `public.customers` schema bypass MUST be rejected with 403 Forbidden!
+            let nat_bypass = json!({
+                "database": db_p.id,
+                "type": "native",
+                "native": { "query": "SELECT id, tenant_id, email FROM public.customers" }
+            });
+            if !matches!(
+                p8.authorize_and_prepare_query(Some(&user), db_p.id, &nat_bypass, Dialect::Postgres),
+                Err(QueryError::Forbidden(_))
+            ) {
+                return Err("PG66 expected 403 Forbidden on public.customers bypass".into());
+            }
+
+            Ok("Live PG16 native SQL masking + tenant sandbox (2 acme rows, o***@acme.io) & public.customers bypass blocked (403)".into())
+        },
+    ));
+
+    // PG-67: Live Cross-Database Federation — Live PostgreSQL 16 (orders+customers) + Uploaded CSV/SQLite (country_quotas)
+    results.push(run_oracle_case(
+        "PG-67",
+        "Live PG16+CSV Federation",
+        "Cross-DB federated join combining live PostgreSQL 16 fact tables with uploaded CSV/SQLite country_quotas lookup",
+        || {
+            let csv_engine = SqliteEngine::in_memory().map_err(|e| e.to_string())?;
+            let csv_bytes = b"country_code,currency,quota\nFR,EUR,600\nUS,USD,500\nDE,EUR,1000\nUK,GBP,200\n";
+            let parsed = parse_and_infer_csv("country_quotas", csv_bytes, CsvUploadLimits::default())
+                .map_err(|e| e.to_string())?;
+            ingest_csv_sqlite(csv_engine.connection(), &parsed, false)
+                .map_err(|e| e.to_string())?;
+
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_pg = p8
+                .register_postgres_database("PG67 Live PG16", &guard.config)
+                .map_err(|e| e.to_string())?;
+            let db_csv = p8
+                .register_sqlite_database("PG67 CSV Lookup", ":memory:")
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_pg.id, &driver)
+                .map_err(|e| e.to_string())?;
+            p8.sync_sqlite_connection(db_csv.id, csv_engine.connection())
+                .map_err(|e| e.to_string())?;
+
+            let fed_req = FederatedQueryRequest {
+                left: FederatedSourceSpec {
+                    database: db_pg.id,
+                    alias: Some("pg_orders".into()),
+                    query: json!({
+                        "database": db_pg.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": "orders",
+                            "joins": [{
+                                "source-table": "customers",
+                                "alias": "c",
+                                "strategy": "inner-join",
+                                "condition": ["=", ["field", "customer_id"], ["field", "id", {"join-alias": "c"}]]
+                            }],
+                            "filter": ["=", ["field", "status"], "paid"],
+                            "fields": [
+                                ["field", "id"],
+                                ["field", "revenue"],
+                                ["field", "country", {"join-alias": "c"}]
+                            ]
+                        }
+                    }),
+                },
+                right: FederatedSourceSpec {
+                    database: db_csv.id,
+                    alias: Some("csv_ref".into()),
+                    query: json!({
+                        "database": db_csv.id,
+                        "type": "query",
+                        "query": { "source-table": "country_quotas" }
+                    }),
+                },
+                join: FederatedJoinSpec {
+                    strategy: "left-join".into(),
+                    left_column: "country".into(),
+                    right_column: "country_code".into(),
+                },
+                select: Some(vec![
+                    "pg_orders.revenue".into(),
+                    "csv_ref.currency".into(),
+                    "csv_ref.quota".into(),
+                ]),
+                filter: None,
+                aggregation: Some(vec![json!(["sum", ["field", "revenue"]])]),
+                breakout: Some(vec![json!(["field", "currency"])]),
+                order_by: Some(vec![json!(["asc", ["field", "currency"]])]),
+                limit: None,
+                max_rows_per_side: None,
+            };
+
+            let res = execute_federated_query(&p8, None, &fed_req, &driver, &csv_engine)
+                .map_err(|e| e.to_string())?;
+            // Paid orders on PG16: FR(400+250=650 EUR) + DE(800 EUR) = 1450 EUR; UK=150 GBP; US=300 USD
+            let expected = vec![
+                vec![json!("EUR"), json!(1450.0)],
+                vec![json!("GBP"), json!(150.0)],
+                vec![json!("USD"), json!(300.0)],
+            ];
+            if res.data.rows != expected {
+                return Err(format!("PG67 federated PG16+CSV rollup mismatch: {:?}", res.data.rows));
+            }
+
+            Ok(format!(
+                "Live PG16+CSV federation verified: EUR=1450.0, GBP=150.0, USD=300.0 (PG rows={}, CSV rows={})",
+                res.left_row_count, res.right_row_count
+            ))
+        },
+    ));
+
+    // PG-68: Live PG16+CSV Federation Security — RBAC + Row Sandboxing + PII Masking on BOTH sides!
+    results.push(run_oracle_case(
+        "PG-68",
+        "Live PG16+CSV Federation",
+        "Cross-DB PG16+CSV federation enforcing RBAC (403), tenant sandboxing, and PII masking on BOTH databases",
+        || {
+            let csv_engine = SqliteEngine::in_memory().map_err(|e| e.to_string())?;
+            let csv_bytes = b"country_code,tenant_id,currency,owner_email\nFR,acme,EUR,fr-lead@corp.io\nUS,acme,USD,us-lead@corp.io\nDE,globex,EUR,de-lead@corp.io\n";
+            let parsed = parse_and_infer_csv("country_owners", csv_bytes, CsvUploadLimits::default())
+                .map_err(|e| e.to_string())?;
+            ingest_csv_sqlite(csv_engine.connection(), &parsed, false)
+                .map_err(|e| e.to_string())?;
+
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_pg = p8
+                .register_postgres_database("PG68 PG16", &guard.config)
+                .map_err(|e| e.to_string())?;
+            let db_csv = p8
+                .register_sqlite_database("PG68 CSV", ":memory:")
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_pg.id, &driver)
+                .map_err(|e| e.to_string())?;
+            p8.sync_sqlite_connection(db_csv.id, csv_engine.connection())
+                .map_err(|e| e.to_string())?;
+
+            let grp = p8.create_group("Acme Fed PG").map_err(|e| e.to_string())?;
+            let user = p8.create_user("fed68@acme.io", "F", "68", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user.id, grp.id).map_err(|e| e.to_string())?;
+            let user = p8.get_user(user.id).map_err(|e| e.to_string())?;
+            p8.set_user_attribute(user.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+
+            p8.set_table_permission(grp.id, db_pg.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_csv.id, "country_owners", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_csv.id,
+                table_name: "country_owners".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_csv.id,
+                table_name: "country_owners".into(),
+                column_name: "owner_email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let req = FederatedQueryRequest {
+                left: FederatedSourceSpec {
+                    database: db_pg.id,
+                    alias: Some("pg_c".into()),
+                    query: json!({
+                        "database": db_pg.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": "customers",
+                            "fields": [["field", "name"], ["field", "email"], ["field", "country"]]
+                        }
+                    }),
+                },
+                right: FederatedSourceSpec {
+                    database: db_csv.id,
+                    alias: Some("csv_o".into()),
+                    query: json!({
+                        "database": db_csv.id,
+                        "type": "query",
+                        "query": {
+                            "source-table": "country_owners",
+                            "fields": [["field", "country_code"], ["field", "currency"], ["field", "owner_email"]]
+                        }
+                    }),
+                },
+                join: FederatedJoinSpec {
+                    strategy: "inner-join".into(),
+                    left_column: "country".into(),
+                    right_column: "country_code".into(),
+                },
+                select: Some(vec![
+                    "pg_c.name".into(),
+                    "pg_c.email".into(),
+                    "csv_o.currency".into(),
+                    "csv_o.owner_email".into(),
+                ]),
+                filter: None,
+                aggregation: None,
+                breakout: None,
+                order_by: Some(vec![json!(["asc", ["field", "name"]])]),
+                limit: None,
+                max_rows_per_side: None,
+            };
+
+            let res = execute_federated_query(&p8, Some(&user), &req, &driver, &csv_engine)
+                .map_err(|e| e.to_string())?;
+            let expected = vec![
+                vec![json!("Acme Corp"), json!("o***@acme.io"), json!("EUR"), json!("f***@corp.io")],
+                vec![json!("Acme Labs"), json!("b***@acme.io"), json!("USD"), json!("u***@corp.io")],
+            ];
+            if res.data.rows != expected || res.left_masks_applied != 1 || res.right_masks_applied != 1 {
+                return Err(format!("PG68 dual-side security mismatch: {:?}", res.data.rows));
+            }
+
+            Ok("Live PG16+CSV dual-side sandboxing (acme=2 rows) + dual-side PII masking (o***@acme.io + f***@corp.io) verified".into())
+        },
+    ));
+
+    // PG-69: Live PG16 Deterministic Natural-Language BI Question Compiler
+    results.push(run_oracle_case(
+        "PG-69",
+        "Live PG16 NL BI Compiler",
+        "Deterministic NL BI questions translated to MBQL & executed LIVE against PostgreSQL 16 (top-N, count-where, last 30 days)",
+        || {
+            // 1. Top 2 tenant_ids by sum of revenue in orders where status = paid
+            let r1 = ask_question_with_driver(
+                &catalog,
+                Some(&admin),
+                &AskDatasetRequest {
+                    database: pg_db.id,
+                    question: "top 2 tenant_ids by sum of revenue in orders where status = paid".into(),
+                    as_of: None,
+                    dry_run: false,
+                },
+                &driver,
+            )
+            .map_err(|e| e.to_string())?;
+            // acme paid=950.0, globex paid=950.0 (both 950.0 -> 2 rows)
+            let ds1 = r1.dataset.ok_or("missing ds1")?;
+            if ds1.row_count != 2 {
+                return Err(format!("PG69 r1 expected 2 rows, got {:?}", ds1.data.rows));
+            }
+
+            // 2. Count customers where tier = enterprise grouped by country
+            let r2 = ask_question_with_driver(
+                &catalog,
+                Some(&admin),
+                &AskDatasetRequest {
+                    database: pg_db.id,
+                    question: "count customers where tier = enterprise grouped by country".into(),
+                    as_of: None,
+                    dry_run: false,
+                },
+                &driver,
+            )
+            .map_err(|e| e.to_string())?;
+            let ds2 = r2.dataset.ok_or("missing ds2")?;
+            if ds2.data.rows != vec![vec![json!("DE"), json!(1)], vec![json!("FR"), json!(1)]] {
+                return Err(format!("PG69 r2 mismatch: {:?}", ds2.data.rows));
+            }
+
+            // 3. Average revenue in orders last 30 days (as_of 2025-03-15 -> [2025-02-13, 2025-03-15): orders 103(300), 104(100), 105(800), 106(150) => avg = 337.5)
+            let r3 = ask_question_with_driver(
+                &catalog,
+                Some(&admin),
+                &AskDatasetRequest {
+                    database: pg_db.id,
+                    question: "average revenue in orders last 30 days".into(),
+                    as_of: Some("2025-03-15".into()),
+                    dry_run: false,
+                },
+                &driver,
+            )
+            .map_err(|e| e.to_string())?;
+            let ds3 = r3.dataset.ok_or("missing ds3")?;
+            let avg = ds3.data.rows[0][0].as_f64().unwrap_or(0.0);
+            if (avg - 337.5).abs() > 1e-6 {
+                return Err(format!("PG69 r3 expected avg=337.5, got {avg} (sql: {})", r3.compiled_sql));
+            }
+
+            Ok("Live PG16 NL BI compiler verified: top-2 sum (2 rows), count-where-grouped (DE=1, FR=1), avg last 30 days (337.5)".into())
+        },
+    ));
+
+    // PG-70: Live PG16 NL BI Compiler Security — Sandboxing + PII Masking + Field Sandbox 403
+    results.push(run_oracle_case(
+        "PG-70",
+        "Live PG16 NL BI Compiler",
+        "Live PG16 NL BI ask enforces tenant sandboxing, PII masking, and field-level 403 denial",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG70 NL Sec", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let grp = p8.create_group("Acme NL PG").map_err(|e| e.to_string())?;
+            let user = p8.create_user("nl70@acme.io", "N", "70", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user.id, grp.id).map_err(|e| e.to_string())?;
+            let user = p8.get_user(user.id).map_err(|e| e.to_string())?;
+            p8.set_user_attribute(user.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_p.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_p.id, "orders", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: Some(vec!["id".into(), "revenue".into(), "status".into()]),
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_p.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let ok_r = ask_question_with_driver(
+                &p8,
+                Some(&user),
+                &AskDatasetRequest {
+                    database: db_p.id,
+                    question: "list name, email in customers order by id asc".into(),
+                    as_of: None,
+                    dry_run: false,
+                },
+                &driver,
+            )
+            .map_err(|e| e.to_string())?;
+            let ds = ok_r.dataset.ok_or("missing ds")?;
+            if ds.row_count != 2 || ds.data.rows[0] != vec![json!("Acme Corp"), json!("o***@acme.io")] {
+                return Err(format!("PG70 NL masked+sandboxed mismatch: {:?}", ds.data.rows));
+            }
+
+            // Disallowed `cost` column rejected with 403 Forbidden!
+            let denied = ask_question_with_driver(
+                &p8,
+                Some(&user),
+                &AskDatasetRequest {
+                    database: db_p.id,
+                    question: "sum of cost in orders".into(),
+                    as_of: None,
+                    dry_run: false,
+                },
+                &driver,
+            );
+            if !matches!(denied, Err(QueryError::Forbidden(_))) {
+                return Err(format!("PG70 expected 403 Forbidden on cost, got {denied:?}"));
+            }
+
+            Ok("Live PG16 NL BI security verified: sandboxed+masked list (2 rows, o***@acme.io) & forbidden column `cost` blocked (403)".into())
+        },
+    ));
+
+    // PG-71: Live PG16 Card & Dashboard Revision History, Rollback & Live Re-Execution
+    results.push(run_oracle_case(
+        "PG-71",
+        "Live PG16 Revision History",
+        "Card/Dashboard immutable WAL revision history, RBAC write guard, audit log & one-click rollback verified live on PG16",
+        || {
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_p = p8
+                .register_postgres_database("PG71 Rev", &guard.config)
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_p.id, &driver)
+                .map_err(|e| e.to_string())?;
+
+            let adm = p8.ensure_admin_user("adm71@pg.local", "pw").map_err(|e| e.to_string())?;
+            let grp_ro = p8.create_group("RO71").map_err(|e| e.to_string())?;
+            let ro_user = p8.create_user("ro71@pg.local", "R", "O", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(ro_user.id, grp_ro.id).map_err(|e| e.to_string())?;
+            let ro_user = p8.get_user(ro_user.id).map_err(|e| e.to_string())?;
+            let col = p8.create_collection("Board71", None, None, None).map_err(|e| e.to_string())?;
+            p8.set_collection_permission(grp_ro.id, col.id, PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+
+            // Rev 1: Paid orders sum revenue on PG16 = 1900.0
+            let card = p8
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG71 Paid Revenue".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        database_id: Some(db_p.id),
+                        dataset_query: json!({
+                            "database": db_p.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "orders",
+                                "filter": ["=", ["field", "status"], "paid"],
+                                "aggregation": [["sum", ["field", "revenue"]]]
+                            }
+                        }),
+                        display: "scalar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(adm.id),
+                )
+                .map_err(|e| e.to_string())?;
+
+            // Rev 2: Edit query to refunded orders only = 100.0
+            let (card_v2, rev2) = p8
+                .update_card(
+                    card.id,
+                    &UpdateCardInput {
+                        name: Some("PG71 Refunded Revenue".into()),
+                        dataset_query: Some(json!({
+                            "database": db_p.id,
+                            "type": "query",
+                            "query": {
+                                "source-table": "orders",
+                                "filter": ["=", ["field", "status"], "refunded"],
+                                "aggregation": [["sum", ["field", "revenue"]]]
+                            }
+                        })),
+                        ..Default::default()
+                    },
+                    Some(&adm),
+                )
+                .map_err(|e| e.to_string())?;
+            let prep_v2 = p8
+                .authorize_and_prepare_query(Some(&adm), db_p.id, &card_v2.dataset_query, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_v2 = driver.execute_compiled(&prep_v2.compiled).map_err(|e| e.to_string())?;
+            if rev2.revision_number != 2 || ds_v2.data.rows != vec![vec![json!(100.0)]] {
+                return Err(format!("PG71 v2 exec mismatch: {:?}", ds_v2.data.rows));
+            }
+
+            // Read-only user cannot revert -> 403 Forbidden
+            if !matches!(
+                p8.revert_card(
+                    card.id,
+                    &RevertEntityInput { revision_number: Some(1), ..Default::default() },
+                    Some(&ro_user),
+                ),
+                Err(QueryError::Forbidden(_))
+            ) {
+                return Err("PG71 expected 403 Forbidden for read-only user revert".into());
+            }
+
+            // Admin reverts to rev #1 -> live PG16 re-execution returns 1900.0 again!
+            let (card_rev, rev3) = p8
+                .revert_card(
+                    card.id,
+                    &RevertEntityInput { revision_number: Some(1), ..Default::default() },
+                    Some(&adm),
+                )
+                .map_err(|e| e.to_string())?;
+            let prep_rev = p8
+                .authorize_and_prepare_query(Some(&adm), db_p.id, &card_rev.dataset_query, Dialect::Postgres)
+                .map_err(|e| e.to_string())?;
+            let ds_rev = driver.execute_compiled(&prep_rev.compiled).map_err(|e| e.to_string())?;
+            if ds_rev.data.rows != vec![vec![json!(1900.0)]]
+                || rev3.revision_number != 3
+                || !rev3.is_reversion
+            {
+                return Err(format!("PG71 reverted live PG16 mismatch: {:?}", ds_rev.data.rows));
+            }
+
+            // Dashboard update + revert
+            let dash = p8
+                .create_dashboard(
+                    &CreateDashboardInput {
+                        name: "PG71 Dash v1".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        parameters: vec![],
+                    },
+                    Some(adm.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = p8
+                .update_dashboard(
+                    dash.id,
+                    &UpdateDashboardInput { name: Some("PG71 Dash v2".into()), ..Default::default() },
+                    Some(&adm),
+                )
+                .map_err(|e| e.to_string())?;
+            let (dash_rev, _) = p8
+                .revert_dashboard(
+                    dash.id,
+                    &RevertEntityInput { revision_number: Some(1), ..Default::default() },
+                    Some(&adm),
+                )
+                .map_err(|e| e.to_string())?;
+            if dash_rev.name != "PG71 Dash v1" {
+                return Err("PG71 dashboard revert failed".into());
+            }
+
+            Ok("Live PG16 card revision rollback verified (v2=100.0 -> revert #1 -> live PG16=1900.0) + RBAC 403 + dashboard revert".into())
+        },
+    ));
+
+    // PG-72: End-to-End Pass 8 Live PostgreSQL 16 Pipeline
+    results.push(run_oracle_case(
+        "PG-72",
+        "E2E Pass 8 Live PG16",
+        "Full Pass 8 Live PG16 E2E: PII Masking + PG16/CSV Federation + NL BI Ask + Card Revision Rollback + Audit",
+        || {
+            let csv_engine = SqliteEngine::in_memory().map_err(|e| e.to_string())?;
+            let csv_bytes = b"country_code,currency,tier_bonus\nFR,EUR,50\nUS,USD,25\nDE,EUR,100\nUK,GBP,10\n";
+            let parsed = parse_and_infer_csv("country_bonuses", csv_bytes, CsvUploadLimits::default())
+                .map_err(|e| e.to_string())?;
+            ingest_csv_sqlite(csv_engine.connection(), &parsed, false)
+                .map_err(|e| e.to_string())?;
+
+            let p8 = Catalog::in_memory().map_err(|e| e.to_string())?;
+            let db_pg = p8
+                .register_postgres_database("PG72 E2E PG16", &guard.config)
+                .map_err(|e| e.to_string())?;
+            let db_csv = p8
+                .register_sqlite_database("PG72 E2E CSV", ":memory:")
+                .map_err(|e| e.to_string())?;
+            p8.sync_postgres_driver(db_pg.id, &driver)
+                .map_err(|e| e.to_string())?;
+            p8.sync_sqlite_connection(db_csv.id, csv_engine.connection())
+                .map_err(|e| e.to_string())?;
+
+            let grp = p8.create_group("Acme E2E").map_err(|e| e.to_string())?;
+            let user = p8.create_user("e2e72@acme.io", "E", "72", "pw", false).map_err(|e| e.to_string())?;
+            p8.add_user_to_group(user.id, grp.id).map_err(|e| e.to_string())?;
+            let user = p8.get_user(user.id).map_err(|e| e.to_string())?;
+            p8.set_user_attribute(user.id, "tenant_id", "acme").map_err(|e| e.to_string())?;
+
+            let col = p8.create_collection("Acme E2E Col", None, None, None).map_err(|e| e.to_string())?;
+            p8.set_collection_permission(grp.id, col.id, PermissionLevel::Write)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_pg.id, "orders", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_pg.id, "customers", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_permission(grp.id, db_csv.id, "country_bonuses", PermissionLevel::Read)
+                .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_table_sandbox(&TableSandboxPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "tenant_id".into(),
+                attribute_key: "tenant_id".into(),
+                allowed_fields: None,
+            })
+            .map_err(|e| e.to_string())?;
+            p8.set_column_masking_policy(&ColumnMaskingPolicy {
+                group_id: grp.id,
+                database_id: db_pg.id,
+                table_name: "customers".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            })
+            .map_err(|e| e.to_string())?;
+
+            // 1. Live PG16 NL BI Question (sandboxed to acme: paid revenue = 950.0)
+            let nl = ask_question_with_driver(
+                &p8,
+                Some(&user),
+                &AskDatasetRequest {
+                    database: db_pg.id,
+                    question: "sum of revenue in orders where status = paid".into(),
+                    as_of: None,
+                    dry_run: false,
+                },
+                &driver,
+            )
+            .map_err(|e| e.to_string())?;
+            if nl.dataset.as_ref().map(|d| &d.data.rows) != Some(&vec![vec![json!(950.0)]]) {
+                return Err(format!("PG72 NL mismatch: {:?}", nl.dataset));
+            }
+
+            // 2. Save Card -> Edit -> Revert -> Audit Verified
+            let card = p8
+                .create_card(
+                    &CreateCardInput {
+                        name: "PG72 Acme Paid Rev".into(),
+                        description: None,
+                        collection_id: Some(col.id),
+                        database_id: Some(db_pg.id),
+                        dataset_query: nl.plan.mbql.clone(),
+                        display: "scalar".into(),
+                        visualization_settings: json!({}),
+                        is_model: false,
+                    },
+                    Some(user.id),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = p8
+                .update_card(
+                    card.id,
+                    &UpdateCardInput { name: Some("PG72 Bad Name".into()), ..Default::default() },
+                    Some(&user),
+                )
+                .map_err(|e| e.to_string())?;
+            let (rev_card, rev3) = p8
+                .revert_card(
+                    card.id,
+                    &RevertEntityInput { revision_number: Some(1), ..Default::default() },
+                    Some(&user),
+                )
+                .map_err(|e| e.to_string())?;
+            if rev_card.name != "PG72 Acme Paid Rev" || rev3.revision_number != 3 {
+                return Err("PG72 card revert failed".into());
+            }
+
+            // 3. Live PG16 + CSV Federation with Sandboxing + PII Masking
+            let fed = execute_federated_query(
+                &p8,
+                Some(&user),
+                &FederatedQueryRequest {
+                    left: FederatedSourceSpec {
+                        database: db_pg.id,
+                        alias: Some("c".into()),
+                        query: json!({
+                            "database": db_pg.id,
+                            "type": "query",
+                            "query": {"source-table": "customers", "fields": [["field", "name"], ["field", "email"], ["field", "country"]]}
+                        }),
+                    },
+                    right: FederatedSourceSpec {
+                        database: db_csv.id,
+                        alias: Some("b".into()),
+                        query: json!({
+                            "database": db_csv.id,
+                            "type": "query",
+                            "query": {"source-table": "country_bonuses"}
+                        }),
+                    },
+                    join: FederatedJoinSpec {
+                        strategy: "inner-join".into(),
+                        left_column: "country".into(),
+                        right_column: "country_code".into(),
+                    },
+                    select: Some(vec!["c.name".into(), "c.email".into(), "b.currency".into(), "b.tier_bonus".into()]),
+                    filter: None,
+                    aggregation: None,
+                    breakout: None,
+                    order_by: Some(vec![json!(["asc", ["field", "name"]])]),
+                    limit: None,
+                    max_rows_per_side: None,
+                },
+                &driver,
+                &csv_engine,
+            )
+            .map_err(|e| e.to_string())?;
+            if fed.row_count != 2
+                || fed.data.rows[0] != vec![json!("Acme Corp"), json!("o***@acme.io"), json!("EUR"), json!(50)]
+            {
+                return Err(format!("PG72 E2E federation mismatch: {:?}", fed.data.rows));
+            }
+
+            Ok("PG16 Pass 8 E2E verified: NL(950.0) -> Card Save/Edit/Revert(#3) -> PG16+CSV Fed(Acme Corp o***@acme.io EUR 50)".into())
         },
     ));
 

@@ -1,0 +1,4 @@
+{
+  "kind": "nl_query_count_where_grouped",
+  "question": "count users where plan = enterprise grouped by country"
+}

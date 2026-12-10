@@ -10,14 +10,18 @@ pub mod embed;
 pub mod engine;
 pub mod error;
 pub mod explain;
+pub mod federation;
 pub mod lineage;
+pub mod masking;
 pub mod mbql;
 pub mod metrics;
 pub mod model_persistence;
 pub mod native;
+pub mod nl_query;
 pub mod permissions_graph;
 pub mod pivot;
 pub mod postgres_driver;
+pub mod revisions;
 pub mod sandbox;
 pub mod security;
 pub mod snippets;
@@ -35,7 +39,7 @@ pub use alerts::{
     CronSchedule, GoalComparison, HttpWebhookSink, NotificationSink, RecordingSink,
     ScheduledAlertRun, UtcDateTime, ValidatedWebhookUrl, WebhookSsrfPolicy,
 };
-pub use cache::{build_query_cache_key, CacheStats, QueryCache};
+pub use cache::{build_query_cache_key, build_query_cache_key_with_masks, CacheStats, QueryCache};
 pub use catalog::{
     apply_parameters_to_dataset_query, AddDashcardInput, AuditLogEntry, CardRecord, Catalog,
     CollectionRecord, CreateCardInput, CreateDashboardInput, DashboardRecord, DashcardRecord,
@@ -74,13 +78,25 @@ pub use explain::{
     extract_filter_columns, parse_postgres_explain_json, parse_sqlite_explain_plan,
     ExplainPlanSummary, IndexRecommendation, SeqScanFinding,
 };
+pub use federation::{
+    build_federated_cache_key, execute_federated_query, federated_to_dataset_response,
+    FederatedDatasetResponse, FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec,
+    DEFAULT_FEDERATED_MAX_ROWS,
+};
 pub use lineage::{
     build_lineage_graph, ImpactReport, ImpactedAsset, LineageEdge, LineageGraph, LineageNode,
     LineageNodeKind, LineageSummary,
 };
+pub use masking::{
+    attach_masking_ctes_to_native_sql, build_masked_table_select, build_native_masking_ctes,
+    check_native_mask_schema_bypass, compile_masked_column_expr, group_masks_by_table,
+    mask_value_in_rust, masked_cte_name, masking_cache_fingerprint, resolve_strictest_masks,
+    ActiveColumnMask, ColumnMaskingPolicy, MaskingStrategy, MASKED_CTE_PREFIX,
+};
 pub use mbql::{
     apply_drill_through, build_drill_through_query, compile_mbql, compile_mbql_to_postgres,
-    compile_mbql_with_ctes, compile_pivot_mbql, compile_pivot_mbql_with_ctes,
+    compile_mbql_with_ctes, compile_mbql_with_ctes_and_masks, compile_pivot_mbql,
+    compile_pivot_mbql_with_ctes, compile_pivot_mbql_with_ctes_and_masks,
     compute_pivot_grouping_sets, extract_mbql_tables, resolve_mbql_ids, resolve_pivot_axes,
     DrillThroughAction, ModelCte, ModelCteSource,
 };
@@ -95,6 +111,10 @@ pub use native::{
     compile_native_sql, compile_native_sql_with_offset, compile_native_template,
     is_valid_iso_date_or_datetime,
 };
+pub use nl_query::{
+    ask_question_with_driver, translate_question_to_mbql, AskDatasetRequest, AskDatasetResponse,
+    NaturalLanguagePlan,
+};
 pub use permissions_graph::{
     get_collection_permission_graph, level_to_graph_str, parse_graph_level,
     update_collection_permission_graph, CollectionPermissionGraph, UpdatePermissionGraphInput,
@@ -106,6 +126,11 @@ pub use postgres_driver::{
     decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,
     encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, pg_type_name_to_base_type,
     pg_type_to_metabase_base_type, PostgresConfig, PostgresDriver,
+};
+pub use revisions::{
+    diff_card_snapshots, diff_dashboard_snapshots, parse_snapshot_dashcards, snapshot_card,
+    snapshot_dashboard, RevertEntityInput, RevisionEntityType, RevisionRecord, UpdateCardInput,
+    UpdateDashboardInput,
 };
 pub use sandbox::{
     apply_mbql_sandboxes, parse_attribute_sql_value, sandbox_cache_fingerprint,

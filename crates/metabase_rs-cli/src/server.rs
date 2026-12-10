@@ -1,22 +1,24 @@
 use crate::ui::INDEX_HTML;
 use metabase_rs_core::{
-    apply_parameters_to_dataset_query, apply_parameters_with_defs, build_drill_through_query,
-    build_lineage_graph, build_pivot_response, combine_dashboard_inputs, dataset_to_csv,
-    dataset_to_json, dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert,
-    evaluate_alert_at, extract_pivot_axes_from_request, generate_session_token,
-    generate_xray_dashboard, get_collection_permission_graph, hash_session_token,
-    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, now_unix_secs,
-    params_for_dashcard, parse_and_infer_csv, persist_model_postgres, persist_model_sqlite,
-    refresh_model_postgres, refresh_model_sqlite, resolve_embed_params, resolve_embed_user,
-    sign_embed_token, unpersist_model_postgres, unpersist_model_sqlite,
+    apply_parameters_to_dataset_query, apply_parameters_with_defs, ask_question_with_driver,
+    build_drill_through_query, build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
+    dataset_to_csv, dataset_to_json, dataset_to_xlsx, embed_params_to_supplied_list,
+    evaluate_alert, evaluate_alert_at, execute_federated_query, extract_pivot_axes_from_request,
+    generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
+    hash_session_token, ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary,
+    now_unix_secs, params_for_dashcard, parse_and_infer_csv, persist_model_postgres,
+    persist_model_sqlite, refresh_model_postgres, refresh_model_sqlite, resolve_embed_params,
+    resolve_embed_user, sign_embed_token, unpersist_model_postgres, unpersist_model_sqlite,
     update_collection_permission_graph, validate_json_nesting_depth, verify_embed_token_for_card,
-    verify_embed_token_for_dashboard, AddDashcardInput, AlertChannelType, Catalog,
-    CreateAlertInput, CreateCardInput, CreateDashboardInput, CreateSnippetInput, CronSchedule,
-    CrossFilterSelection, CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult,
-    DatabaseRecord, DatasetResponse, Dialect, DrillThroughAction, EmbedResource, EmbedTokenClaims,
-    EmbeddedCardExecutionResponse, HttpWebhookSink, MetricsRegistry, NotificationSink,
-    PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryError,
-    RecordingSink, ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UpdatePermissionGraphInput,
+    verify_embed_token_for_dashboard, AddDashcardInput, AlertChannelType, AskDatasetRequest,
+    Catalog, ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
+    CreateSnippetInput, CronSchedule, CrossFilterSelection, CsvUploadLimits,
+    DashboardExecutionResponse, DashcardExecutionResult, DatabaseRecord, DatasetResponse, Dialect,
+    DrillThroughAction, EmbedResource, EmbedTokenClaims, EmbeddedCardExecutionResponse,
+    FederatedQueryRequest, HttpWebhookSink, MaskingStrategy, MetricsRegistry, NotificationSink,
+    PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryDriver,
+    QueryError, RecordingSink, RevertEntityInput, ScheduledAlertRun, SqliteEngine,
+    TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput, UpdatePermissionGraphInput,
     UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID, DEFAULT_SESSION_TTL_SECS,
     MAX_JSON_NESTING_DEPTH,
 };
@@ -809,6 +811,15 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("PUT" | "POST", ["api", "permissions", "sandbox"]) => {
             handle_set_sandbox(current_user.as_ref(), &req.body, state)
         }
+        ("GET", ["api", "permissions", "masking"]) => {
+            handle_list_masking_policies(current_user.as_ref(), req, state)
+        }
+        ("PUT" | "POST", ["api", "permissions", "masking"]) => {
+            handle_set_masking_policy(current_user.as_ref(), &req.body, state)
+        }
+        ("DELETE", ["api", "permissions", "masking"]) => {
+            handle_delete_masking_policy(current_user.as_ref(), &req.body, state)
+        }
 
         // Collections
         ("GET", ["api", "collection"]) => handle_list_collections(current_user.as_ref(), state),
@@ -849,6 +860,15 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("POST", ["api", "card"]) => handle_create_card(current_user.as_ref(), &req.body, state),
         ("GET", ["api", "card", id_str]) => handle_get_card(id_str, current_user.as_ref(), state),
+        ("PUT", ["api", "card", id_str]) => {
+            handle_update_card(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("GET", ["api", "card", id_str, "revisions"]) => {
+            handle_list_card_revisions(id_str, current_user.as_ref(), state)
+        }
+        ("POST", ["api", "card", id_str, "revert"]) => {
+            handle_revert_card(id_str, current_user.as_ref(), &req.body, state)
+        }
         ("DELETE", ["api", "card", id_str]) => {
             handle_delete_card(id_str, current_user.as_ref(), state)
         }
@@ -920,6 +940,15 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", ["api", "dashboard", id_str]) => {
             handle_get_dashboard(id_str, current_user.as_ref(), state)
         }
+        ("PUT", ["api", "dashboard", id_str]) => {
+            handle_update_dashboard(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("GET", ["api", "dashboard", id_str, "revisions"]) => {
+            handle_list_dashboard_revisions(id_str, current_user.as_ref(), state)
+        }
+        ("POST", ["api", "dashboard", id_str, "revert"]) => {
+            handle_revert_dashboard(id_str, current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "dashboard", id_str, "cards"]) => {
             handle_add_dashboard_card(id_str, current_user.as_ref(), &req.body, state)
         }
@@ -959,6 +988,12 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ),
         ("POST", ["api", "dataset", "explain"]) => {
             handle_explain_dataset(current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "dataset", "federated"]) => {
+            handle_federated_dataset(current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "dataset", "ask"]) => {
+            handle_ask_dataset(current_user.as_ref(), &req.body, state)
         }
         ("POST", ["api", "dataset", "pivot"]) => {
             handle_pivot_dataset(current_user.as_ref(), &req.body, state)
@@ -4566,6 +4601,539 @@ fn handle_explain_dataset(
             json_ok(&summary)
         }
         Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn open_driver_for_record(db: &DatabaseRecord) -> Result<Box<dyn QueryDriver>, QueryError> {
+    match db.engine.to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" | "pg" => {
+            let cfg = PostgresConfig::from_details(&db.details)?;
+            let driver = PostgresDriver::connect_config(&cfg)?;
+            Ok(Box::new(driver))
+        }
+        "sqlite" | "sqlite3" => {
+            let engine = SqliteEngine::open(&db.path)?;
+            Ok(Box::new(engine))
+        }
+        other => Err(QueryError::UnsupportedDialect(format!(
+            "unsupported database engine: {other}"
+        ))),
+    }
+}
+
+fn handle_list_masking_policies(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let db_filter = req
+        .query_params
+        .get("database_id")
+        .and_then(|s| s.parse::<i64>().ok());
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_column_masking_policies(db_filter) {
+        Ok(policies) => json_ok(&policies),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_set_masking_policy(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(group_id) = payload.get("group_id").and_then(Value::as_i64) else {
+        return bad_request("missing 'group_id'");
+    };
+    let database_id = payload
+        .get("database_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+    let table_name = payload
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let column_name = payload
+        .get("column_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let strategy_str = payload
+        .get("strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let strategy = match MaskingStrategy::from_str_strategy(strategy_str) {
+        Ok(s) => s,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let salt = payload
+        .get("salt")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let policy = ColumnMaskingPolicy {
+        group_id,
+        database_id,
+        table_name,
+        column_name,
+        strategy,
+        salt,
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.set_column_masking_policy(&policy)
+    };
+    match res {
+        Ok(saved) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(saved.database_id);
+            }
+            state.invalidate_dashboard_cache();
+            state.record_audit(
+                user.map(|u| u.id),
+                "masking.set",
+                Some(saved.database_id),
+                Some("table"),
+                Some(&format!("{}.{}", saved.table_name, saved.column_name)),
+                json!({
+                    "group_id": saved.group_id,
+                    "strategy": saved.strategy.as_str(),
+                }),
+                "ok",
+                0,
+            );
+            json_ok(&saved)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_delete_masking_policy(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let payload: Value = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(group_id) = payload.get("group_id").and_then(Value::as_i64) else {
+        return bad_request("missing 'group_id'");
+    };
+    let database_id = payload
+        .get("database_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+    let table_name = payload
+        .get("table_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let column_name = payload
+        .get("column_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.delete_column_masking_policy(group_id, database_id, table_name, column_name)
+    };
+    match res {
+        Ok(deleted) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(database_id);
+            }
+            state.invalidate_dashboard_cache();
+            state.record_audit(
+                user.map(|u| u.id),
+                "masking.delete",
+                Some(database_id),
+                Some("table"),
+                Some(&format!("{table_name}.{column_name}")),
+                json!({"group_id": group_id, "deleted": deleted}),
+                "ok",
+                0,
+            );
+            json_ok(&json!({"deleted": deleted}))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_card(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: UpdateCardInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid card update payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.update_card(id, &input, user)
+    };
+    match res {
+        Ok((card, revision)) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(card.database_id);
+            }
+            state.invalidate_dashboard_cache();
+            json_ok(&json!({
+                "card": card,
+                "revision": revision,
+            }))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_card_revisions(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_card_revisions(id, user) {
+        Ok(revs) => json_ok(&revs),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_revert_card(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: RevertEntityInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid card revert payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.revert_card(id, &input, user)
+    };
+    match res {
+        Ok((card, revision)) => {
+            if let Ok(mut cache) = state.cache.lock() {
+                cache.invalidate_database(card.database_id);
+            }
+            state.invalidate_dashboard_cache();
+            json_ok(&json!({
+                "card": card,
+                "revision": revision,
+            }))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid dashboard id");
+    };
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: UpdateDashboardInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid dashboard update payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.update_dashboard(id, &input, user)
+    };
+    match res {
+        Ok((dashboard, revision)) => {
+            state.invalidate_dashboard_cache();
+            json_ok(&json!({
+                "dashboard": dashboard,
+                "revision": revision,
+            }))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_dashboard_revisions(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid dashboard id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_dashboard_revisions(id, user) {
+        Ok(revs) => json_ok(&revs),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_revert_dashboard(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid dashboard id");
+    };
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let input: RevertEntityInput = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid dashboard revert payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.revert_dashboard(id, &input, user)
+    };
+    match res {
+        Ok((dashboard, revision)) => {
+            state.invalidate_dashboard_cache();
+            json_ok(&json!({
+                "dashboard": dashboard,
+                "revision": revision,
+            }))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_federated_dataset(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let t0 = Instant::now();
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let req: FederatedQueryRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid federated query payload: {err}")),
+    };
+
+    let (left_db, right_db) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let l = match catalog.get_database(req.left.database) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let r = match catalog.get_database(req.right.database) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        (l, r)
+    };
+
+    let left_driver = match open_driver_for_record(&left_db) {
+        Ok(d) => d,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let right_driver = match open_driver_for_record(&right_db) {
+        Ok(d) => d,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    let fed_res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        execute_federated_query(
+            &catalog,
+            user,
+            &req,
+            left_driver.as_ref(),
+            right_driver.as_ref(),
+        )
+    };
+
+    let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    match fed_res {
+        Ok(resp) => {
+            state.metrics.record_query_ok(false, dur_us);
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset.federated",
+                Some(req.left.database),
+                Some("federation"),
+                Some(&format!("{}+{}", req.left.database, req.right.database)),
+                json!({
+                    "left_rows": resp.left_row_count,
+                    "right_rows": resp.right_row_count,
+                    "joined_rows": resp.row_count,
+                    "left_masks": resp.left_masks_applied,
+                    "right_masks": resp.right_masks_applied,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&resp)
+        }
+        Err(err) => {
+            if matches!(err, QueryError::Forbidden(_)) {
+                state.metrics.record_query_denied(dur_us);
+            } else {
+                state.metrics.record_query_error(dur_us);
+            }
+            HttpResponse::from_error(err)
+        }
+    }
+}
+
+fn handle_ask_dataset(user: Option<&UserRecord>, body: &[u8], state: &ServerState) -> HttpResponse {
+    let t0 = Instant::now();
+    if let Err(err) = validate_json_nesting_depth(body, MAX_JSON_NESTING_DEPTH) {
+        return HttpResponse::from_error(err);
+    }
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => return bad_request(&format!("invalid ask query payload: {err}")),
+    };
+    let db_id = payload
+        .get("database")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+    let question = match payload.get("question").and_then(Value::as_str) {
+        Some(q) => q.to_string(),
+        None => return bad_request("missing 'question' string"),
+    };
+    let as_of = payload
+        .get("as_of")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let dry_run = payload
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let ask_req = AskDatasetRequest {
+        database: db_id,
+        question,
+        as_of,
+        dry_run,
+    };
+
+    let db = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    };
+    let driver = match open_driver_for_record(&db) {
+        Ok(d) => d,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+
+    let ask_res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        ask_question_with_driver(&catalog, user, &ask_req, driver.as_ref())
+    };
+
+    let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    match ask_res {
+        Ok(resp) => {
+            state.metrics.record_query_ok(false, dur_us);
+            state.record_audit(
+                user.map(|u| u.id),
+                "dataset.ask",
+                Some(db_id),
+                Some("table"),
+                Some(&resp.plan.source_table),
+                json!({
+                    "question": resp.plan.question,
+                    "dry_run": dry_run,
+                    "rows": resp.dataset.as_ref().map(|d| d.row_count).unwrap_or(0),
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&resp)
+        }
+        Err(err) => {
+            if matches!(err, QueryError::Forbidden(_)) {
+                state.metrics.record_query_denied(dur_us);
+            } else {
+                state.metrics.record_query_error(dur_us);
+            }
+            HttpResponse::from_error(err)
+        }
     }
 }
 

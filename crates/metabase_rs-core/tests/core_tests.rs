@@ -4748,3 +4748,357 @@ fn test_pass7_explain_advisor_model_persistence_snippets_lineage_and_perm_graph(
     assert_eq!(impact.impacted_alerts.len(), 1);
     assert_eq!(impact.total_impacted, 4);
 }
+
+#[test]
+fn test_pass8_pii_masking_federation_nl_ask_and_revisions() {
+    use metabase_rs_core::{
+        ask_question_with_driver, execute_federated_query, ingest_csv_sqlite, mask_value_in_rust,
+        parse_and_infer_csv, AskDatasetRequest, ColumnMaskingPolicy, CsvUploadLimits,
+        FederatedJoinSpec, FederatedQueryRequest, FederatedSourceSpec, MaskingStrategy,
+        RevertEntityInput, UpdateCardInput, UpdateDashboardInput,
+    };
+
+    let fact = SqliteEngine::in_memory().expect("fact");
+    fact.execute_batch(
+        r#"
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            email TEXT,
+            card_num TEXT,
+            plan TEXT NOT NULL,
+            country TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            amount REAL NOT NULL,
+            total REAL NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO users VALUES
+            (1, 'acme', 'Alice', 'alice@acme.io', '4111-1111-1111-4242', 'enterprise', 'FR'),
+            (2, 'globex', 'Bob', 'bob@globex.de', '5500-0000-0000-9999', 'enterprise', 'DE');
+        INSERT INTO orders VALUES
+            (10, 'acme', 'EMEA', 500.0, 520.0, '2025-03-10'),
+            (11, 'globex', 'DACH', 900.0, 950.0, '2025-03-12');
+        "#,
+    )
+    .expect("seed fact");
+
+    let lookup = SqliteEngine::in_memory().expect("lookup");
+    let csv = b"country_code,currency,quota\nFR,EUR,600\nDE,EUR,1000\n";
+    let parsed =
+        parse_and_infer_csv("country_quotas", csv, CsvUploadLimits::default()).expect("csv");
+    ingest_csv_sqlite(lookup.connection(), &parsed, false).expect("ingest");
+
+    let catalog = Catalog::in_memory().expect("cat");
+    let db1 = catalog
+        .register_sqlite_database("Fact", ":memory:")
+        .expect("db1");
+    let db2 = catalog
+        .register_sqlite_database("Lookup", ":memory:")
+        .expect("db2");
+    catalog
+        .sync_sqlite_connection(db1.id, fact.connection())
+        .expect("sync1");
+    catalog
+        .sync_sqlite_connection(db2.id, lookup.connection())
+        .expect("sync2");
+
+    let admin = catalog
+        .ensure_admin_user("adm@p8.test", "pw")
+        .expect("admin");
+    let grp = catalog.create_group("Masked Acme").expect("grp");
+    let user = catalog
+        .create_user("u@acme.test", "U", "A", "pw", false)
+        .expect("user");
+    catalog.add_user_to_group(user.id, grp.id).expect("mem");
+    let user = catalog.get_user(user.id).expect("reload user");
+    catalog
+        .set_user_attribute(user.id, "tenant_id", "acme")
+        .expect("attr");
+    catalog
+        .set_table_permission(grp.id, db1.id, "users", PermissionLevel::Read)
+        .expect("p1");
+    catalog
+        .set_table_permission(grp.id, db1.id, "orders", PermissionLevel::Read)
+        .expect("p2");
+    catalog
+        .set_table_permission(grp.id, db2.id, "country_quotas", PermissionLevel::Read)
+        .expect("p3");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db1.id,
+            table_name: "users".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: None,
+        })
+        .expect("sb");
+    catalog
+        .set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db1.id,
+            table_name: "users".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        })
+        .expect("m1");
+    catalog
+        .set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db1.id,
+            table_name: "users".into(),
+            column_name: "card_num".into(),
+            strategy: MaskingStrategy::Last4,
+            salt: None,
+        })
+        .expect("m2");
+
+    // 1. Federated join with sandbox + masking
+    let fed = execute_federated_query(
+        &catalog,
+        Some(&user),
+        &FederatedQueryRequest {
+            left: FederatedSourceSpec {
+                database: db1.id,
+                alias: Some("u".into()),
+                query: json!({"database": db1.id, "type": "query", "query": {"source-table": "users", "fields": [["field", "name"], ["field", "email"], ["field", "card_num"], ["field", "country"]]}}),
+            },
+            right: FederatedSourceSpec {
+                database: db2.id,
+                alias: Some("q".into()),
+                query: json!({"database": db2.id, "type": "query", "query": {"source-table": "country_quotas"}}),
+            },
+            join: FederatedJoinSpec {
+                strategy: "inner-join".into(),
+                left_column: "country".into(),
+                right_column: "country_code".into(),
+            },
+            select: Some(vec!["u.name".into(), "u.email".into(), "u.card_num".into(), "q.currency".into()]),
+            filter: None,
+            aggregation: None,
+            breakout: None,
+            order_by: None,
+            limit: None,
+            max_rows_per_side: None,
+        },
+        &fact,
+        &lookup,
+    ).expect("fed");
+    assert_eq!(
+        fed.data.rows,
+        vec![vec![
+            json!("Alice"),
+            json!("a***@acme.io"),
+            json!("****4242"),
+            json!("EUR")
+        ]]
+    );
+
+    // 2. NL BI Question Compiler
+    let ask = ask_question_with_driver(
+        &catalog,
+        Some(&admin),
+        &AskDatasetRequest {
+            database: db1.id,
+            question: "top 5 regions by sum of amount in orders".into(),
+            as_of: None,
+            dry_run: false,
+        },
+        &fact,
+    )
+    .expect("ask");
+    assert_eq!(
+        ask.dataset.expect("ds").data.rows,
+        vec![
+            vec![json!("DACH"), json!(900.0)],
+            vec![json!("EMEA"), json!(500.0)]
+        ]
+    );
+
+    // 3. Card & Dashboard Revision History & Rollback
+    let card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Top Regions v1".into(),
+                description: None,
+                collection_id: None,
+                database_id: Some(db1.id),
+                dataset_query: ask.plan.mbql,
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            Some(admin.id),
+        )
+        .expect("card");
+    let (_, r2) = catalog
+        .update_card(
+            card.id,
+            &UpdateCardInput {
+                name: Some("Top Regions v2".into()),
+                ..Default::default()
+            },
+            Some(&admin),
+        )
+        .expect("upd");
+    assert_eq!(r2.revision_number, 2);
+    let (rev_card, r3) = catalog
+        .revert_card(
+            card.id,
+            &RevertEntityInput {
+                revision_number: Some(1),
+                ..Default::default()
+            },
+            Some(&admin),
+        )
+        .expect("rev");
+    assert_eq!(rev_card.name, "Top Regions v1");
+    assert_eq!(r3.revision_number, 3);
+    assert!(r3.is_reversion);
+
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "D1".into(),
+                description: None,
+                collection_id: None,
+                parameters: vec![],
+            },
+            Some(admin.id),
+        )
+        .expect("dash");
+    let _ = catalog
+        .update_dashboard(
+            dash.id,
+            &UpdateDashboardInput {
+                name: Some("D2".into()),
+                ..Default::default()
+            },
+            Some(&admin),
+        )
+        .expect("dupd");
+    let (rdash, _) = catalog
+        .revert_dashboard(
+            dash.id,
+            &RevertEntityInput {
+                revision_number: Some(1),
+                ..Default::default()
+            },
+            Some(&admin),
+        )
+        .expect("drev");
+    assert_eq!(rdash.name, "D1");
+    assert_eq!(
+        mask_value_in_rust(Some("test@x.io"), MaskingStrategy::EmailMask, None).as_deref(),
+        Some("t***@x.io")
+    );
+}
+
+proptest! {
+    #[test]
+    fn prop_nl_question_compiler_never_panics_on_arbitrary_input(q in ".*") {
+        use metabase_rs_core::{translate_question_to_mbql, DatabaseMetadata, FieldMetadata, TableMetadata};
+        let meta = DatabaseMetadata {
+            id: 1,
+            name: "Test".into(),
+            engine: "sqlite".into(),
+            tables: vec![TableMetadata {
+                id: 1,
+                db_id: 1,
+                schema: Some("main".into()),
+                name: "orders".into(),
+                display_name: "Orders".into(),
+                active: true,
+                row_count: 10,
+                fields: vec![
+                    FieldMetadata {
+                        id: 1, table_id: 1, name: "id".into(), display_name: "Id".into(),
+                        database_type: "INTEGER".into(), base_type: "type/Integer".into(),
+                        effective_type: "type/Integer".into(), semantic_type: Some("type/PK".into()),
+                        fk_target_field_id: None, position: 0,
+                    },
+                    FieldMetadata {
+                        id: 2, table_id: 1, name: "region".into(), display_name: "Region".into(),
+                        database_type: "TEXT".into(), base_type: "type/Text".into(),
+                        effective_type: "type/Text".into(), semantic_type: None,
+                        fk_target_field_id: None, position: 1,
+                    },
+                    FieldMetadata {
+                        id: 3, table_id: 1, name: "amount".into(), display_name: "Amount".into(),
+                        database_type: "REAL".into(), base_type: "type/Float".into(),
+                        effective_type: "type/Float".into(), semantic_type: None,
+                        fk_target_field_id: None, position: 2,
+                    },
+                    FieldMetadata {
+                        id: 4, table_id: 1, name: "created_at".into(), display_name: "Created At".into(),
+                        database_type: "TEXT".into(), base_type: "type/Date".into(),
+                        effective_type: "type/Date".into(), semantic_type: None,
+                        fk_target_field_id: None, position: 3,
+                    },
+                ],
+            }],
+        };
+        if let Ok(plan) = translate_question_to_mbql(&q, &meta, Some("2025-03-25")) {
+            // Whenever translation succeeds, compiled Postgres & SQLite SQL must compile cleanly!
+            let pg = compile_mbql(&plan.mbql, Dialect::Postgres);
+            let sq = compile_mbql(&plan.mbql, Dialect::Sqlite);
+            prop_assert!(pg.is_ok(), "PG compile failed for {:?}: {:?}", plan.mbql, pg);
+            prop_assert!(sq.is_ok(), "SQLite compile failed for {:?}: {:?}", plan.mbql, sq);
+        }
+    }
+
+    #[test]
+    fn prop_pii_masking_never_panics_and_never_leaks_raw_email_local_part(
+        local in "[a-zA-Z0-9]{4,16}",
+        domain in "[a-z]{3,10}\\.[a-z]{2,4}",
+        salt in "[a-z0-9]{0,8}",
+    ) {
+        use metabase_rs_core::{compile_masked_column_expr, mask_value_in_rust, MaskingStrategy};
+        let email = format!("{local}@{domain}");
+        let masked_email = mask_value_in_rust(Some(&email), MaskingStrategy::EmailMask, None).unwrap_or_default();
+        prop_assert!(masked_email.contains("***@"));
+        let expected_suffix = format!("@{domain}");
+        prop_assert!(masked_email.ends_with(&expected_suffix));
+        prop_assert_ne!(&masked_email, &email);
+
+        let masked_l4 = mask_value_in_rust(Some(&email), MaskingStrategy::Last4, None).unwrap_or_default();
+        prop_assert!(masked_l4.starts_with("****"));
+
+        let hashed = mask_value_in_rust(Some(&email), MaskingStrategy::Sha256Hash, Some(&salt)).unwrap_or_default();
+        prop_assert_eq!(hashed.len(), 64);
+
+        let redacted = mask_value_in_rust(Some(&email), MaskingStrategy::RedactNull, None);
+        prop_assert!(redacted.is_none());
+
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+            for strat in [
+                MaskingStrategy::EmailMask,
+                MaskingStrategy::Last4,
+                MaskingStrategy::Sha256Hash,
+                MaskingStrategy::RedactNull,
+            ] {
+                let mut params = Vec::new();
+                let sql = compile_masked_column_expr("\"email\"", strat, Some(&salt), dialect, &mut params, 0);
+                prop_assert!(!sql.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn prop_revision_diff_is_deterministic(a in "[a-zA-Z0-9 ]{1,24}", b in "[a-zA-Z0-9 ]{1,24}") {
+        use metabase_rs_core::diff_card_snapshots;
+        let s1 = json!({"name": a, "display": "table", "database_id": 1, "dataset_query": {}, "description": null, "collection_id": null, "visualization_settings": {}, "is_model": false});
+        let s2 = json!({"name": b, "display": "bar", "database_id": 1, "dataset_query": {}, "description": null, "collection_id": null, "visualization_settings": {}, "is_model": false});
+        let r1 = diff_card_snapshots(&s1, &s2);
+        let r2 = diff_card_snapshots(&s1, &s2);
+        prop_assert_eq!(r1.clone(), r2);
+        prop_assert!(r1.0.contains(&"display".to_string()));
+    }
+}

@@ -2,22 +2,32 @@ use crate::alerts::{
     AlertAttachmentFormat, AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput,
     CronSchedule, GoalComparison,
 };
-use crate::cache::build_query_cache_key;
+use crate::cache::build_query_cache_key_with_masks;
 use crate::dialect::Dialect;
 use crate::engine::{
     compile_dataset_request, extract_native_request_with_params, introspect_sqlite_connection,
     IntrospectedTable, QueryDriver,
 };
 use crate::error::QueryError;
+use crate::masking::{
+    attach_masking_ctes_to_native_sql, build_native_masking_ctes, check_native_mask_schema_bypass,
+    resolve_strictest_masks, ActiveColumnMask, ColumnMaskingPolicy, MaskingStrategy,
+};
 use crate::mbql::{
-    compile_mbql_with_ctes, compile_pivot_mbql_with_ctes, extract_mbql_tables, resolve_mbql_ids,
-    ModelCte, ModelCteSource,
+    compile_mbql_with_ctes_and_masks, compile_pivot_mbql_with_ctes_and_masks, extract_mbql_tables,
+    resolve_mbql_ids, ModelCte, ModelCteSource,
 };
 use crate::model_persistence::{persisted_view_supports_sandboxes, PersistedModelRecord};
+use crate::native::compile_native_sql_with_offset;
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
+use crate::revisions::{
+    diff_card_snapshots, diff_dashboard_snapshots, parse_snapshot_dashcards, snapshot_card,
+    snapshot_dashboard, RevertEntityInput, RevisionEntityType, RevisionRecord, UpdateCardInput,
+    UpdateDashboardInput,
+};
 use crate::sandbox::{
-    apply_mbql_sandboxes, parse_attribute_sql_value, wrap_native_sql_with_sandboxes, ActiveSandbox,
-    TableSandboxPolicy,
+    apply_mbql_sandboxes, parse_attribute_sql_value, wrap_native_sql_with_sandboxes_offset,
+    ActiveSandbox, TableSandboxPolicy,
 };
 use crate::security::{
     analyze_native_sql, dummy_password_verify, extract_sql_identifiers, generate_session_token,
@@ -231,12 +241,13 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
-/// Fully authorized, ID/model-resolved, sandbox-injected, and compiled query ready for execution.
+/// Fully authorized, ID/model-resolved, sandbox- and PII-masking-injected, and compiled query ready for execution.
 #[derive(Debug, Clone)]
 pub struct PreparedQuery {
     pub resolved_query: Value,
     pub compiled: CompiledSql,
     pub sandboxes: Vec<ActiveSandbox>,
+    pub masks: Vec<ActiveColumnMask>,
     pub cache_key: String,
     pub used_persisted_models: Vec<i64>,
 }
@@ -557,6 +568,38 @@ impl Catalog {
                     meta_key TEXT PRIMARY KEY,
                     meta_value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS column_masking_policies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id INTEGER NOT NULL REFERENCES permission_groups(id) ON DELETE CASCADE,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    table_name TEXT NOT NULL,
+                    column_name TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    salt TEXT,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(group_id, database_id, table_name, column_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS entity_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    revision_number INTEGER NOT NULL,
+                    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    user_email TEXT,
+                    is_creation INTEGER NOT NULL DEFAULT 0,
+                    is_reversion INTEGER NOT NULL DEFAULT 0,
+                    reverted_from_revision INTEGER,
+                    message TEXT,
+                    diff_summary TEXT NOT NULL,
+                    changed_fields_json TEXT NOT NULL DEFAULT '[]',
+                    snapshot_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(entity_type, entity_id, revision_number)
+                );
+                CREATE INDEX IF NOT EXISTS idx_entity_revisions_lookup
+                    ON entity_revisions (entity_type, entity_id, revision_number DESC);
 
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (1, 'All Users');
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (2, 'Administrators');
@@ -2050,7 +2093,28 @@ impl Catalog {
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         let id = self.conn.last_insert_rowid();
-        self.get_card(id)
+        let card = self.get_card(id)?;
+        let actor_email = creator_id.and_then(|uid| self.get_user(uid).ok().map(|u| u.email));
+        let snap = snapshot_card(&card);
+        let _ = self.insert_revision_snapshot(
+            RevisionEntityType::Card,
+            card.id,
+            creator_id,
+            actor_email.as_deref(),
+            true,
+            false,
+            None,
+            None,
+            &format!("Created card '{}'", card.name),
+            &[
+                "database_id".to_string(),
+                "dataset_query".to_string(),
+                "display".to_string(),
+                "name".to_string(),
+            ],
+            &snap,
+        )?;
+        Ok(card)
     }
 
     pub fn get_card(&self, id: i64) -> Result<CardRecord, QueryError> {
@@ -2139,6 +2203,353 @@ impl Catalog {
         Ok(())
     }
 
+    /// Update an existing Saved Question / Model and append an immutable revision snapshot with
+    /// deterministic field-level diff summary and audit log entry.
+    pub fn update_card(
+        &self,
+        id: i64,
+        input: &UpdateCardInput,
+        actor: Option<&UserRecord>,
+    ) -> Result<(CardRecord, RevisionRecord), QueryError> {
+        let existing = self.get_card(id)?;
+        let is_admin =
+            actor.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+
+        if let Some(u) = actor {
+            if !is_admin {
+                let allowed = match existing.collection_id {
+                    Some(cid) => {
+                        self.effective_collection_permission(u, cid)? >= PermissionLevel::Write
+                    }
+                    None => existing.creator_id == Some(u.id),
+                };
+                if !allowed {
+                    let _ = self.record_audit_event(
+                        Some(u.id),
+                        "card.update.denied",
+                        Some(existing.database_id),
+                        Some("card"),
+                        Some(&id.to_string()),
+                        &json!({"collection_id": existing.collection_id}),
+                        "forbidden",
+                        0,
+                    );
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' does not have write permission to update card {id}",
+                        u.email
+                    )));
+                }
+                if let Some(Some(target_cid)) = input.collection_id {
+                    let target_perm = self.effective_collection_permission(u, target_cid)?;
+                    if target_perm < PermissionLevel::Write {
+                        let _ = self.record_audit_event(
+                            Some(u.id),
+                            "card.update.denied",
+                            Some(existing.database_id),
+                            Some("card"),
+                            Some(&id.to_string()),
+                            &json!({"target_collection_id": target_cid}),
+                            "forbidden",
+                            0,
+                        );
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' does not have write permission on target collection {target_cid}",
+                            u.email
+                        )));
+                    }
+                }
+            }
+        }
+
+        let new_name = match &input.name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(QueryError::InvalidMbql(
+                        "card name cannot be empty".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => existing.name.clone(),
+        };
+        let new_description = match &input.description {
+            Some(d) => d.clone(),
+            None => existing.description.clone(),
+        };
+        let new_collection_id = match input.collection_id {
+            Some(cid) => cid,
+            None => existing.collection_id,
+        };
+        let new_database_id = match input.database_id {
+            Some(db_id) => {
+                let _ = self.get_database(db_id)?;
+                db_id
+            }
+            None => existing.database_id,
+        };
+        let new_dataset_query = input
+            .dataset_query
+            .clone()
+            .unwrap_or_else(|| existing.dataset_query.clone());
+        let new_display = input
+            .display
+            .clone()
+            .unwrap_or_else(|| existing.display.clone());
+        let new_viz = input
+            .visualization_settings
+            .clone()
+            .unwrap_or_else(|| existing.visualization_settings.clone());
+        let new_is_model = input.is_model.unwrap_or(existing.is_model);
+
+        let before_snap = snapshot_card(&existing);
+        let dq_json = serde_json::to_string(&new_dataset_query)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let viz_json = serde_json::to_string(&new_viz)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE cards
+                 SET name = ?1, description = ?2, collection_id = ?3, database_id = ?4,
+                     dataset_query_json = ?5, display = ?6, visualization_settings_json = ?7,
+                     is_model = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    new_name,
+                    new_description,
+                    new_collection_id,
+                    new_database_id,
+                    dq_json,
+                    new_display,
+                    viz_json,
+                    if new_is_model { 1i64 } else { 0i64 },
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let updated = self.get_card(id)?;
+        let after_snap = snapshot_card(&updated);
+        let (changed_fields, diff_summary) = diff_card_snapshots(&before_snap, &after_snap);
+
+        let rev = self.insert_revision_snapshot(
+            RevisionEntityType::Card,
+            id,
+            actor.map(|u| u.id),
+            actor.map(|u| u.email.as_str()),
+            false,
+            false,
+            None,
+            input.revision_message.as_deref(),
+            &diff_summary,
+            &changed_fields,
+            &after_snap,
+        )?;
+
+        let _ = self.record_audit_event(
+            actor.map(|u| u.id),
+            "card.update",
+            Some(updated.database_id),
+            Some("card"),
+            Some(&id.to_string()),
+            &json!({
+                "revision_number": rev.revision_number,
+                "changed_fields": changed_fields,
+                "diff_summary": diff_summary,
+            }),
+            "ok",
+            0,
+        );
+
+        Ok((updated, rev))
+    }
+
+    /// List immutable revision snapshots for a card (newest first), enforcing collection read RBAC.
+    pub fn list_card_revisions(
+        &self,
+        card_id: i64,
+        actor: Option<&UserRecord>,
+    ) -> Result<Vec<RevisionRecord>, QueryError> {
+        let card = self.get_card(card_id)?;
+        if let Some(u) = actor {
+            self.authorize_collection_access(Some(u), card.collection_id, PermissionLevel::Read)?;
+        }
+        self.list_entity_revisions(RevisionEntityType::Card, card_id)
+    }
+
+    /// Revert a card to an earlier immutable revision snapshot (by `revision_id` or `revision_number`),
+    /// enforcing collection write RBAC on both current and target collections, appending a new
+    /// immutable reversion revision, and writing an audit log entry.
+    pub fn revert_card(
+        &self,
+        card_id: i64,
+        input: &RevertEntityInput,
+        actor: Option<&UserRecord>,
+    ) -> Result<(CardRecord, RevisionRecord), QueryError> {
+        let existing = self.get_card(card_id)?;
+        let is_admin =
+            actor.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+
+        if let Some(u) = actor {
+            if !is_admin {
+                let allowed = match existing.collection_id {
+                    Some(cid) => {
+                        self.effective_collection_permission(u, cid)? >= PermissionLevel::Write
+                    }
+                    None => existing.creator_id == Some(u.id),
+                };
+                if !allowed {
+                    let _ = self.record_audit_event(
+                        Some(u.id),
+                        "card.revert.denied",
+                        Some(existing.database_id),
+                        Some("card"),
+                        Some(&card_id.to_string()),
+                        &json!({"collection_id": existing.collection_id}),
+                        "forbidden",
+                        0,
+                    );
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' does not have write permission to revert card {card_id}",
+                        u.email
+                    )));
+                }
+            }
+        }
+
+        let target_rev = self.resolve_target_revision(RevisionEntityType::Card, card_id, input)?;
+        let snap = &target_rev.snapshot;
+
+        let target_collection_id = snap.get("collection_id").and_then(Value::as_i64);
+        if let Some(u) = actor {
+            if !is_admin && target_collection_id != existing.collection_id {
+                if let Some(target_cid) = target_collection_id {
+                    let target_perm = self.effective_collection_permission(u, target_cid)?;
+                    if target_perm < PermissionLevel::Write {
+                        let _ = self.record_audit_event(
+                            Some(u.id),
+                            "card.revert.denied",
+                            Some(existing.database_id),
+                            Some("card"),
+                            Some(&card_id.to_string()),
+                            &json!({"target_collection_id": target_cid}),
+                            "forbidden",
+                            0,
+                        );
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' does not have write permission on target collection {target_cid}",
+                            u.email
+                        )));
+                    }
+                }
+            }
+        }
+
+        let restored_name = snap
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| QueryError::Serialization("revision snapshot missing card name".into()))?
+            .to_string();
+        let restored_description = snap
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let restored_db_id = snap
+            .get("database_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(existing.database_id);
+        let _ = self.get_database(restored_db_id)?;
+        let restored_dq = snap
+            .get("dataset_query")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let restored_display = snap
+            .get("display")
+            .and_then(Value::as_str)
+            .unwrap_or("table")
+            .to_string();
+        let restored_viz = snap
+            .get("visualization_settings")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let restored_is_model = snap
+            .get("is_model")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let before_snap = snapshot_card(&existing);
+        let dq_json = serde_json::to_string(&restored_dq)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let viz_json = serde_json::to_string(&restored_viz)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE cards
+                 SET name = ?1, description = ?2, collection_id = ?3, database_id = ?4,
+                     dataset_query_json = ?5, display = ?6, visualization_settings_json = ?7,
+                     is_model = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    restored_name,
+                    restored_description,
+                    target_collection_id,
+                    restored_db_id,
+                    dq_json,
+                    restored_display,
+                    viz_json,
+                    if restored_is_model { 1i64 } else { 0i64 },
+                    now,
+                    card_id
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let restored = self.get_card(card_id)?;
+        let after_snap = snapshot_card(&restored);
+        let (changed_fields, field_diff) = diff_card_snapshots(&before_snap, &after_snap);
+        let diff_summary = format!(
+            "Reverted card to revision #{} ({field_diff})",
+            target_rev.revision_number
+        );
+
+        let rev = self.insert_revision_snapshot(
+            RevisionEntityType::Card,
+            card_id,
+            actor.map(|u| u.id),
+            actor.map(|u| u.email.as_str()),
+            false,
+            true,
+            Some(target_rev.revision_number),
+            input.message.as_deref(),
+            &diff_summary,
+            &changed_fields,
+            &after_snap,
+        )?;
+
+        let _ = self.record_audit_event(
+            actor.map(|u| u.id),
+            "card.revert",
+            Some(restored.database_id),
+            Some("card"),
+            Some(&card_id.to_string()),
+            &json!({
+                "reverted_from_revision": target_rev.revision_number,
+                "new_revision_number": rev.revision_number,
+                "changed_fields": changed_fields,
+                "diff_summary": diff_summary,
+            }),
+            "ok",
+            0,
+        );
+
+        Ok((restored, rev))
+    }
+
     // -------------------------------------------------------------------------
     // Dashboards & Dashcards
     // -------------------------------------------------------------------------
@@ -2174,7 +2585,23 @@ impl Catalog {
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         let id = self.conn.last_insert_rowid();
-        self.get_dashboard(id)
+        let dash = self.get_dashboard(id)?;
+        let actor_email = creator_id.and_then(|uid| self.get_user(uid).ok().map(|u| u.email));
+        let snap = snapshot_dashboard(&dash);
+        let _ = self.insert_revision_snapshot(
+            RevisionEntityType::Dashboard,
+            dash.id,
+            creator_id,
+            actor_email.as_deref(),
+            true,
+            false,
+            None,
+            None,
+            &format!("Created dashboard '{}'", dash.name),
+            &["name".to_string(), "parameters".to_string()],
+            &snap,
+        )?;
+        Ok(dash)
     }
 
     pub fn get_dashboard(&self, id: i64) -> Result<DashboardRecord, QueryError> {
@@ -2287,7 +2714,7 @@ impl Catalog {
             .map_err(|e| QueryError::Database(e.to_string()))?;
 
         let id = self.conn.last_insert_rowid();
-        Ok(DashcardRecord {
+        let dashcard = DashcardRecord {
             id,
             dashboard_id,
             card_id: input.card_id,
@@ -2297,7 +2724,533 @@ impl Catalog {
             size_y: input.size_y,
             parameter_mappings: input.parameter_mappings.clone(),
             visualization_settings: input.visualization_settings.clone(),
+        };
+        if let Ok(updated_dash) = self.get_dashboard(dashboard_id) {
+            let snap = snapshot_dashboard(&updated_dash);
+            let _ = self.insert_revision_snapshot(
+                RevisionEntityType::Dashboard,
+                dashboard_id,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                &format!(
+                    "Added card #{} to dashboard ({} total cards)",
+                    input.card_id,
+                    updated_dash.dashcards.len()
+                ),
+                &["dashcards".to_string()],
+                &snap,
+            );
+        }
+        Ok(dashcard)
+    }
+
+    /// Update dashboard metadata and append an immutable revision snapshot + audit log entry.
+    pub fn update_dashboard(
+        &self,
+        id: i64,
+        input: &UpdateDashboardInput,
+        actor: Option<&UserRecord>,
+    ) -> Result<(DashboardRecord, RevisionRecord), QueryError> {
+        let existing = self.get_dashboard(id)?;
+        let is_admin =
+            actor.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+
+        if let Some(u) = actor {
+            if !is_admin {
+                let allowed = match existing.collection_id {
+                    Some(cid) => {
+                        self.effective_collection_permission(u, cid)? >= PermissionLevel::Write
+                    }
+                    None => existing.creator_id == Some(u.id),
+                };
+                if !allowed {
+                    let _ = self.record_audit_event(
+                        Some(u.id),
+                        "dashboard.update.denied",
+                        None,
+                        Some("dashboard"),
+                        Some(&id.to_string()),
+                        &json!({"collection_id": existing.collection_id}),
+                        "forbidden",
+                        0,
+                    );
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' does not have write permission to update dashboard {id}",
+                        u.email
+                    )));
+                }
+                if let Some(Some(target_cid)) = input.collection_id {
+                    let target_perm = self.effective_collection_permission(u, target_cid)?;
+                    if target_perm < PermissionLevel::Write {
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' does not have write permission on target collection {target_cid}",
+                            u.email
+                        )));
+                    }
+                }
+            }
+        }
+
+        let new_name = match &input.name {
+            Some(n) => {
+                let trimmed = n.trim();
+                if trimmed.is_empty() {
+                    return Err(QueryError::InvalidMbql(
+                        "dashboard name cannot be empty".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => existing.name.clone(),
+        };
+        let new_description = match &input.description {
+            Some(d) => d.clone(),
+            None => existing.description.clone(),
+        };
+        let new_collection_id = match input.collection_id {
+            Some(cid) => cid,
+            None => existing.collection_id,
+        };
+        let new_parameters = input
+            .parameters
+            .clone()
+            .unwrap_or_else(|| existing.parameters.clone());
+
+        let before_snap = snapshot_dashboard(&existing);
+        let params_json = serde_json::to_string(&new_parameters)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE dashboards
+                 SET name = ?1, description = ?2, collection_id = ?3, parameters_json = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    new_name,
+                    new_description,
+                    new_collection_id,
+                    params_json,
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let updated = self.get_dashboard(id)?;
+        let after_snap = snapshot_dashboard(&updated);
+        let (changed_fields, diff_summary) = diff_dashboard_snapshots(&before_snap, &after_snap);
+
+        let rev = self.insert_revision_snapshot(
+            RevisionEntityType::Dashboard,
+            id,
+            actor.map(|u| u.id),
+            actor.map(|u| u.email.as_str()),
+            false,
+            false,
+            None,
+            input.revision_message.as_deref(),
+            &diff_summary,
+            &changed_fields,
+            &after_snap,
+        )?;
+
+        let _ = self.record_audit_event(
+            actor.map(|u| u.id),
+            "dashboard.update",
+            None,
+            Some("dashboard"),
+            Some(&id.to_string()),
+            &json!({
+                "revision_number": rev.revision_number,
+                "changed_fields": changed_fields,
+                "diff_summary": diff_summary,
+            }),
+            "ok",
+            0,
+        );
+
+        Ok((updated, rev))
+    }
+
+    /// List immutable revision snapshots for a dashboard (newest first), enforcing collection read RBAC.
+    pub fn list_dashboard_revisions(
+        &self,
+        dashboard_id: i64,
+        actor: Option<&UserRecord>,
+    ) -> Result<Vec<RevisionRecord>, QueryError> {
+        let dash = self.get_dashboard(dashboard_id)?;
+        if let Some(u) = actor {
+            self.authorize_collection_access(Some(u), dash.collection_id, PermissionLevel::Read)?;
+        }
+        self.list_entity_revisions(RevisionEntityType::Dashboard, dashboard_id)
+    }
+
+    /// Revert a dashboard (metadata + dashcards) to an immutable revision snapshot, enforcing write RBAC.
+    pub fn revert_dashboard(
+        &self,
+        dashboard_id: i64,
+        input: &RevertEntityInput,
+        actor: Option<&UserRecord>,
+    ) -> Result<(DashboardRecord, RevisionRecord), QueryError> {
+        let existing = self.get_dashboard(dashboard_id)?;
+        let is_admin =
+            actor.is_none_or(|u| u.is_superuser || u.group_ids.contains(&ADMIN_GROUP_ID));
+
+        if let Some(u) = actor {
+            if !is_admin {
+                let allowed = match existing.collection_id {
+                    Some(cid) => {
+                        self.effective_collection_permission(u, cid)? >= PermissionLevel::Write
+                    }
+                    None => existing.creator_id == Some(u.id),
+                };
+                if !allowed {
+                    let _ = self.record_audit_event(
+                        Some(u.id),
+                        "dashboard.revert.denied",
+                        None,
+                        Some("dashboard"),
+                        Some(&dashboard_id.to_string()),
+                        &json!({"collection_id": existing.collection_id}),
+                        "forbidden",
+                        0,
+                    );
+                    return Err(QueryError::Forbidden(format!(
+                        "user '{}' does not have write permission to revert dashboard {dashboard_id}",
+                        u.email
+                    )));
+                }
+            }
+        }
+
+        let target_rev =
+            self.resolve_target_revision(RevisionEntityType::Dashboard, dashboard_id, input)?;
+        let snap = &target_rev.snapshot;
+
+        let target_collection_id = snap.get("collection_id").and_then(Value::as_i64);
+        if let Some(u) = actor {
+            if !is_admin && target_collection_id != existing.collection_id {
+                if let Some(target_cid) = target_collection_id {
+                    let target_perm = self.effective_collection_permission(u, target_cid)?;
+                    if target_perm < PermissionLevel::Write {
+                        return Err(QueryError::Forbidden(format!(
+                            "user '{}' does not have write permission on target collection {target_cid}",
+                            u.email
+                        )));
+                    }
+                }
+            }
+        }
+
+        let restored_name = snap
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                QueryError::Serialization("revision snapshot missing dashboard name".into())
+            })?
+            .to_string();
+        let restored_description = snap
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let restored_parameters: Vec<Value> = snap
+            .get("parameters")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let restored_dashcards = parse_snapshot_dashcards(snap)?;
+
+        let before_snap = snapshot_dashboard(&existing);
+        let params_json = serde_json::to_string(&restored_parameters)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE dashboards
+                 SET name = ?1, description = ?2, collection_id = ?3, parameters_json = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    restored_name,
+                    restored_description,
+                    target_collection_id,
+                    params_json,
+                    now,
+                    dashboard_id
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        self.conn
+            .execute(
+                "DELETE FROM dashboard_cards WHERE dashboard_id = ?1",
+                params![dashboard_id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        for dc in &restored_dashcards {
+            if self.get_card(dc.card_id).is_ok() {
+                let mappings_json = serde_json::to_string(&dc.parameter_mappings)
+                    .map_err(|e| QueryError::Serialization(e.to_string()))?;
+                let viz_json = serde_json::to_string(&dc.visualization_settings)
+                    .map_err(|e| QueryError::Serialization(e.to_string()))?;
+                self.conn
+                    .execute(
+                        "INSERT INTO dashboard_cards
+                            (dashboard_id, card_id, row, col, size_x, size_y, parameter_mappings_json, visualization_settings_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            dashboard_id,
+                            dc.card_id,
+                            dc.row,
+                            dc.col,
+                            dc.size_x,
+                            dc.size_y,
+                            mappings_json,
+                            viz_json
+                        ],
+                    )
+                    .map_err(|e| QueryError::Database(e.to_string()))?;
+            }
+        }
+
+        let restored = self.get_dashboard(dashboard_id)?;
+        let after_snap = snapshot_dashboard(&restored);
+        let (changed_fields, field_diff) = diff_dashboard_snapshots(&before_snap, &after_snap);
+        let diff_summary = format!(
+            "Reverted dashboard to revision #{} ({field_diff})",
+            target_rev.revision_number
+        );
+
+        let rev = self.insert_revision_snapshot(
+            RevisionEntityType::Dashboard,
+            dashboard_id,
+            actor.map(|u| u.id),
+            actor.map(|u| u.email.as_str()),
+            false,
+            true,
+            Some(target_rev.revision_number),
+            input.message.as_deref(),
+            &diff_summary,
+            &changed_fields,
+            &after_snap,
+        )?;
+
+        let _ = self.record_audit_event(
+            actor.map(|u| u.id),
+            "dashboard.revert",
+            None,
+            Some("dashboard"),
+            Some(&dashboard_id.to_string()),
+            &json!({
+                "reverted_from_revision": target_rev.revision_number,
+                "new_revision_number": rev.revision_number,
+                "changed_fields": changed_fields,
+                "diff_summary": diff_summary,
+            }),
+            "ok",
+            0,
+        );
+
+        Ok((restored, rev))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_revision_snapshot(
+        &self,
+        entity_type: RevisionEntityType,
+        entity_id: i64,
+        user_id: Option<i64>,
+        user_email: Option<&str>,
+        is_creation: bool,
+        is_reversion: bool,
+        reverted_from_revision: Option<i64>,
+        message: Option<&str>,
+        diff_summary: &str,
+        changed_fields: &[String],
+        snapshot: &Value,
+    ) -> Result<RevisionRecord, QueryError> {
+        let next_num: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(revision_number), 0) + 1
+                 FROM entity_revisions
+                 WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type.as_str(), entity_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let changed_json = serde_json::to_string(changed_fields)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let snap_json = serde_json::to_string(snapshot)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO entity_revisions
+                    (entity_type, entity_id, revision_number, user_id, user_email, is_creation,
+                     is_reversion, reverted_from_revision, message, diff_summary, changed_fields_json,
+                     snapshot_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    entity_type.as_str(),
+                    entity_id,
+                    next_num,
+                    user_id,
+                    user_email,
+                    if is_creation { 1i64 } else { 0i64 },
+                    if is_reversion { 1i64 } else { 0i64 },
+                    reverted_from_revision,
+                    message,
+                    diff_summary,
+                    changed_json,
+                    snap_json,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let id = self.conn.last_insert_rowid();
+        Ok(RevisionRecord {
+            id,
+            entity_type,
+            entity_id,
+            revision_number: next_num,
+            user_id,
+            user_email: user_email.map(ToString::to_string),
+            is_creation,
+            is_reversion,
+            reverted_from_revision,
+            message: message.map(ToString::to_string),
+            diff_summary: diff_summary.to_string(),
+            changed_fields: changed_fields.to_vec(),
+            snapshot: snapshot.clone(),
+            created_at: now,
         })
+    }
+
+    fn list_entity_revisions(
+        &self,
+        entity_type: RevisionEntityType,
+        entity_id: i64,
+    ) -> Result<Vec<RevisionRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, entity_type, entity_id, revision_number, user_id, user_email,
+                        is_creation, is_reversion, reverted_from_revision, message,
+                        diff_summary, changed_fields_json, snapshot_json, created_at
+                 FROM entity_revisions
+                 WHERE entity_type = ?1 AND entity_id = ?2
+                 ORDER BY revision_number DESC, id DESC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![entity_type.as_str(), entity_id], |r| {
+                let et_str: String = r.get(1)?;
+                let changed_str: String = r.get(11)?;
+                let snap_str: String = r.get(12)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    et_str,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                    r.get::<_, i64>(7)? != 0,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(10)?,
+                    changed_str,
+                    snap_str,
+                    r.get::<_, i64>(13)?,
+                ))
+            })
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                et_str,
+                eid,
+                rev_num,
+                uid,
+                uemail,
+                is_creation,
+                is_reversion,
+                reverted_from,
+                message,
+                diff_summary,
+                changed_str,
+                snap_str,
+                created_at,
+            ) = row.map_err(|e| QueryError::Database(e.to_string()))?;
+            let et = RevisionEntityType::from_str_entity(&et_str)?;
+            let changed_fields: Vec<String> =
+                serde_json::from_str(&changed_str).unwrap_or_default();
+            let snapshot: Value = serde_json::from_str(&snap_str).unwrap_or_else(|_| json!({}));
+            out.push(RevisionRecord {
+                id,
+                entity_type: et,
+                entity_id: eid,
+                revision_number: rev_num,
+                user_id: uid,
+                user_email: uemail,
+                is_creation,
+                is_reversion,
+                reverted_from_revision: reverted_from,
+                message,
+                diff_summary,
+                changed_fields,
+                snapshot,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_target_revision(
+        &self,
+        entity_type: RevisionEntityType,
+        entity_id: i64,
+        input: &RevertEntityInput,
+    ) -> Result<RevisionRecord, QueryError> {
+        let revisions = self.list_entity_revisions(entity_type, entity_id)?;
+        if let Some(rev_id) = input.revision_id {
+            return revisions
+                .into_iter()
+                .find(|r| r.id == rev_id)
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "revision id {rev_id} not found for {} {entity_id}",
+                        entity_type.as_str()
+                    ))
+                });
+        }
+        if let Some(rev_num) = input.revision_number {
+            return revisions
+                .into_iter()
+                .find(|r| r.revision_number == rev_num)
+                .ok_or_else(|| {
+                    QueryError::NotFound(format!(
+                        "revision #{rev_num} not found for {} {entity_id}",
+                        entity_type.as_str()
+                    ))
+                });
+        }
+        Err(QueryError::InvalidMbql(
+            "revert requires 'revision_id' or 'revision_number'".into(),
+        ))
     }
 
     // -------------------------------------------------------------------------
@@ -2651,6 +3604,173 @@ impl Catalog {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Dynamic Column-Level PII Masking & Redaction Policies
+    // -------------------------------------------------------------------------
+
+    pub fn set_column_masking_policy(
+        &self,
+        policy: &ColumnMaskingPolicy,
+    ) -> Result<ColumnMaskingPolicy, QueryError> {
+        let table = policy.table_name.trim();
+        let col = policy.column_name.trim();
+        if table.is_empty() || col.is_empty() {
+            return Err(QueryError::InvalidMbql(
+                "masking policy table_name and column_name cannot be empty".into(),
+            ));
+        }
+        if table.contains('\0') || col.contains('\0') {
+            return Err(QueryError::InvalidMbql(
+                "masking policy identifiers cannot contain NUL bytes".into(),
+            ));
+        }
+        let _ = self.get_database(policy.database_id)?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO column_masking_policies
+                    (group_id, database_id, table_name, column_name, strategy, salt, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(group_id, database_id, table_name, column_name)
+                 DO UPDATE SET strategy = excluded.strategy, salt = excluded.salt, created_at = excluded.created_at",
+                params![
+                    policy.group_id,
+                    policy.database_id,
+                    table,
+                    col,
+                    policy.strategy.as_str(),
+                    policy.salt,
+                    now
+                ],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+
+        Ok(ColumnMaskingPolicy {
+            group_id: policy.group_id,
+            database_id: policy.database_id,
+            table_name: table.to_string(),
+            column_name: col.to_string(),
+            strategy: policy.strategy,
+            salt: policy.salt.clone(),
+        })
+    }
+
+    pub fn delete_column_masking_policy(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<bool, QueryError> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM column_masking_policies
+                 WHERE group_id = ?1 AND database_id = ?2
+                   AND LOWER(table_name) = LOWER(?3) AND LOWER(column_name) = LOWER(?4)",
+                params![group_id, database_id, table_name.trim(), column_name.trim()],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn list_column_masking_policies(
+        &self,
+        database_id: Option<i64>,
+    ) -> Result<Vec<ColumnMaskingPolicy>, QueryError> {
+        type MaskRow = (i64, i64, String, String, String, Option<String>);
+        let extract_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MaskRow> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        };
+
+        let raw_rows: Vec<MaskRow> = if let Some(db_id) = database_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT group_id, database_id, table_name, column_name, strategy, salt
+                     FROM column_masking_policies
+                     WHERE database_id = ?1
+                     ORDER BY database_id ASC, group_id ASC, table_name ASC, column_name ASC",
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![db_id], extract_row)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let mut acc = Vec::new();
+            for r in rows {
+                acc.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+            }
+            acc
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT group_id, database_id, table_name, column_name, strategy, salt
+                     FROM column_masking_policies
+                     ORDER BY database_id ASC, group_id ASC, table_name ASC, column_name ASC",
+                )
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], extract_row)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let mut acc = Vec::new();
+            for r in rows {
+                acc.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+            }
+            acc
+        };
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (gid, dbid, tbl, col, strat_str, salt) in raw_rows {
+            let strategy = MaskingStrategy::from_str_strategy(&strat_str)?;
+            out.push(ColumnMaskingPolicy {
+                group_id: gid,
+                database_id: dbid,
+                table_name: tbl,
+                column_name: col,
+                strategy,
+                salt,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve all active column-level PII masking policies applicable to `user` on `tables` in
+    /// `database_id`. Administrators bypass masking; multi-group non-admin users receive the
+    /// strictest policy per `(table, column)`.
+    pub fn active_masks_for_user(
+        &self,
+        user: &UserRecord,
+        database_id: i64,
+        tables: &BTreeSet<String>,
+    ) -> Result<Vec<ActiveColumnMask>, QueryError> {
+        if user.is_superuser || user.group_ids.contains(&ADMIN_GROUP_ID) || tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table_set_lower: BTreeSet<String> = tables
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let user_groups: BTreeSet<i64> = user.group_ids.iter().copied().collect();
+        let all_policies = self.list_column_masking_policies(Some(database_id))?;
+        let matching: Vec<ColumnMaskingPolicy> = all_policies
+            .into_iter()
+            .filter(|p| {
+                user_groups.contains(&p.group_id)
+                    && table_set_lower.contains(&p.table_name.trim().to_ascii_lowercase())
+            })
+            .collect();
+        Ok(resolve_strictest_masks(&matching))
+    }
+
     fn table_columns_map(&self, database_id: i64) -> BTreeMap<String, BTreeSet<String>> {
         let mut map = BTreeMap::new();
         if let Ok(meta) = self.get_database_metadata(database_id) {
@@ -2664,6 +3784,26 @@ impl Catalog {
             }
         }
         map
+    }
+
+    fn table_ordered_columns_and_schemas(
+        &self,
+        database_id: i64,
+    ) -> (
+        BTreeMap<String, Vec<String>>,
+        BTreeMap<String, Option<String>>,
+    ) {
+        let mut cols_map = BTreeMap::new();
+        let mut schemas_map = BTreeMap::new();
+        if let Ok(meta) = self.get_database_metadata(database_id) {
+            for tbl in meta.tables {
+                let key = tbl.name.to_ascii_lowercase();
+                let ordered: Vec<String> = tbl.fields.into_iter().map(|f| f.name).collect();
+                cols_map.insert(key.clone(), ordered);
+                schemas_map.insert(key, tbl.schema);
+            }
+        }
+        (cols_map, schemas_map)
     }
 
     /// Full authorization + CTE saved-model compilation + ID resolution + transitive row/field
@@ -2697,7 +3837,7 @@ impl Catalog {
                 ));
             }
 
-            let sandboxes = if let Some(u) = user {
+            let (sandboxes, masks) = if let Some(u) = user {
                 if !is_admin {
                     let native_perm =
                         self.effective_table_permission(u, database_id, NATIVE_PERMISSION_TARGET)?;
@@ -2727,12 +3867,14 @@ impl Catalog {
                             )));
                         }
                     }
-                    self.active_sandboxes_for_user(u, database_id, &analysis.tables)?
+                    let sbs = self.active_sandboxes_for_user(u, database_id, &analysis.tables)?;
+                    let mks = self.active_masks_for_user(u, database_id, &analysis.tables)?;
+                    (sbs, mks)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
 
             if !sandboxes.is_empty() {
@@ -2740,19 +3882,45 @@ impl Catalog {
                 validate_native_field_sandboxes(&compiled_base.sql, &table_cols, &sandboxes)?;
             }
 
-            let compiled = wrap_native_sql_with_sandboxes(&compiled_base, &sandboxes);
-            let cache_key = build_query_cache_key(
+            let compiled = if !masks.is_empty() {
+                check_native_mask_schema_bypass(&compiled_base.sql, &masks)?;
+                let (ordered_cols, table_schemas) =
+                    self.table_ordered_columns_and_schemas(database_id);
+                let (mask_ctes, mask_params) =
+                    build_native_masking_ctes(&masks, &ordered_cols, &table_schemas, dialect, 0)?;
+                let expanded_obj = expanded_req.as_object().ok_or_else(|| {
+                    QueryError::InvalidMbql("native query payload must be a JSON object".into())
+                })?;
+                let parsed = extract_native_request_with_params(expanded_obj)?;
+                let native_offset = mask_params.len();
+                let recompiled = compile_native_sql_with_offset(
+                    &parsed.template,
+                    &parsed.vars,
+                    &parsed.tags,
+                    dialect,
+                    native_offset,
+                )?;
+                let sandboxed =
+                    wrap_native_sql_with_sandboxes_offset(&recompiled, &sandboxes, native_offset);
+                attach_masking_ctes_to_native_sql(&mask_ctes, mask_params, sandboxed)
+            } else {
+                wrap_native_sql_with_sandboxes_offset(&compiled_base, &sandboxes, 0)
+            };
+
+            let cache_key = build_query_cache_key_with_masks(
                 database_id,
                 dialect,
                 &compiled,
                 &group_ids,
                 is_admin,
                 &sandboxes,
+                &masks,
             );
             Ok(PreparedQuery {
                 resolved_query: expanded_req,
                 compiled,
                 sandboxes,
+                masks,
                 cache_key,
                 used_persisted_models: Vec::new(),
             })
@@ -2860,8 +4028,8 @@ impl Catalog {
                 }
             }
 
-            // 3. Enforce table-level RBAC and resolve transitive sandboxes on ALL physical tables.
-            let sandboxes = if let Some(u) = user {
+            // 3. Enforce table-level RBAC and resolve transitive sandboxes & PII masks on ALL physical tables.
+            let (sandboxes, masks) = if let Some(u) = user {
                 if !is_admin {
                     if physical_tables.is_empty() {
                         return Err(QueryError::Forbidden(
@@ -2877,12 +4045,14 @@ impl Catalog {
                             )));
                         }
                     }
-                    self.active_sandboxes_for_user(u, database_id, &physical_tables)?
+                    let sbs = self.active_sandboxes_for_user(u, database_id, &physical_tables)?;
+                    let mks = self.active_masks_for_user(u, database_id, &physical_tables)?;
+                    (sbs, mks)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
 
             let table_cols = if !sandboxes.is_empty() {
@@ -2890,11 +4060,15 @@ impl Catalog {
             } else {
                 BTreeMap::new()
             };
+            let (ordered_cols, table_schemas) = if !masks.is_empty() {
+                self.table_ordered_columns_and_schemas(database_id)
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            };
 
-            // 4. Build sandbox-enforced SQL CTEs for every referenced Saved Model, automatically
-            //    routing to materialized views/tables when persisted AND strictly enforcing
-            //    row-level + field-level sandboxes on top (falling back to live CTE if a required
-            //    sandbox filter column is not exposed by the persisted view).
+            // 4. Build sandbox- and PII-mask-enforced SQL CTEs for every referenced Saved Model,
+            //    automatically routing to materialized views/tables when persisted AND strictly
+            //    enforcing row-level, field-level sandboxes, and column PII masks on top.
             let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
             let mut used_persisted_models: Vec<i64> = Vec::new();
             for (card_id, cte_name, model_phys, body) in parsed_models {
@@ -2912,6 +4086,13 @@ impl Catalog {
                             })
                             .cloned()
                             .collect();
+                        let model_masks: Vec<ActiveColumnMask> = masks
+                            .iter()
+                            .filter(|m| {
+                                relevant_tables.contains(&m.table_name.to_ascii_lowercase())
+                            })
+                            .cloned()
+                            .collect();
                         if persisted_view_supports_sandboxes(&persisted.output_columns, &model_sbs)
                         {
                             used_persisted_models.push(card_id);
@@ -2922,6 +4103,7 @@ impl Catalog {
                                     view_name: persisted.view_name,
                                     output_columns: persisted.output_columns,
                                     sandboxes: model_sbs,
+                                    masks: model_masks,
                                 },
                             });
                             continue;
@@ -2951,8 +4133,16 @@ impl Catalog {
                             .filter(|sb| tables_lower.contains(&sb.table_name.to_ascii_lowercase()))
                             .cloned()
                             .collect();
+                        let model_masks: Vec<ActiveColumnMask> = masks
+                            .iter()
+                            .filter(|m| tables_lower.contains(&m.table_name.to_ascii_lowercase()))
+                            .cloned()
+                            .collect();
                         if !model_sbs.is_empty() {
                             validate_native_field_sandboxes(&base_sql, &table_cols, &model_sbs)?;
+                        }
+                        if !model_masks.is_empty() {
+                            check_native_mask_schema_bypass(&base_sql, &model_masks)?;
                         }
                         model_ctes.push(ModelCte {
                             name: cte_name,
@@ -2961,6 +4151,9 @@ impl Catalog {
                                 vars,
                                 tags,
                                 sandboxes: model_sbs,
+                                masks: model_masks,
+                                table_columns: ordered_cols.clone(),
+                                table_schemas: table_schemas.clone(),
                             },
                         });
                     }
@@ -2977,20 +4170,28 @@ impl Catalog {
                 )?;
             }
 
-            // 6. Compile outer query + model CTEs (`WITH "card__1" AS (...)`) in a single pass.
-            let compiled = compile_mbql_with_ctes(&sandboxed_query, dialect, &model_ctes)?;
-            let cache_key = build_query_cache_key(
+            // 6. Compile outer query + masked physical CTEs + model CTEs in a single pass.
+            let compiled = compile_mbql_with_ctes_and_masks(
+                &sandboxed_query,
+                dialect,
+                &model_ctes,
+                &masks,
+                &ordered_cols,
+            )?;
+            let cache_key = build_query_cache_key_with_masks(
                 database_id,
                 dialect,
                 &compiled,
                 &group_ids,
                 is_admin,
                 &sandboxes,
+                &masks,
             );
             Ok(PreparedQuery {
                 resolved_query: sandboxed_query,
                 compiled,
                 sandboxes,
+                masks,
                 cache_key,
                 used_persisted_models,
             })
@@ -3119,7 +4320,7 @@ impl Catalog {
             }
         }
 
-        let sandboxes = if let Some(u) = user {
+        let (sandboxes, masks) = if let Some(u) = user {
             if !is_admin {
                 if physical_tables.is_empty() {
                     return Err(QueryError::Forbidden(
@@ -3135,18 +4336,25 @@ impl Catalog {
                         )));
                     }
                 }
-                self.active_sandboxes_for_user(u, database_id, &physical_tables)?
+                let sbs = self.active_sandboxes_for_user(u, database_id, &physical_tables)?;
+                let mks = self.active_masks_for_user(u, database_id, &physical_tables)?;
+                (sbs, mks)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let table_cols = if !sandboxes.is_empty() {
             self.table_columns_map(database_id)
         } else {
             BTreeMap::new()
+        };
+        let (ordered_cols, table_schemas) = if !masks.is_empty() {
+            self.table_ordered_columns_and_schemas(database_id)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
         };
 
         let mut model_ctes: Vec<ModelCte> = Vec::with_capacity(parsed_models.len());
@@ -3164,6 +4372,11 @@ impl Catalog {
                         .filter(|sb| relevant_tables.contains(&sb.table_name.to_ascii_lowercase()))
                         .cloned()
                         .collect();
+                    let model_masks: Vec<ActiveColumnMask> = masks
+                        .iter()
+                        .filter(|m| relevant_tables.contains(&m.table_name.to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
                     if persisted_view_supports_sandboxes(&persisted.output_columns, &model_sbs) {
                         used_persisted_models.push(card_id);
                         model_ctes.push(ModelCte {
@@ -3173,6 +4386,7 @@ impl Catalog {
                                 view_name: persisted.view_name,
                                 output_columns: persisted.output_columns,
                                 sandboxes: model_sbs,
+                                masks: model_masks,
                             },
                         });
                         continue;
@@ -3202,8 +4416,16 @@ impl Catalog {
                         .filter(|sb| tables_lower.contains(&sb.table_name.to_ascii_lowercase()))
                         .cloned()
                         .collect();
+                    let model_masks: Vec<ActiveColumnMask> = masks
+                        .iter()
+                        .filter(|m| tables_lower.contains(&m.table_name.to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
                     if !model_sbs.is_empty() {
                         validate_native_field_sandboxes(&base_sql, &table_cols, &model_sbs)?;
+                    }
+                    if !model_masks.is_empty() {
+                        check_native_mask_schema_bypass(&base_sql, &model_masks)?;
                     }
                     model_ctes.push(ModelCte {
                         name: cte_name,
@@ -3212,6 +4434,9 @@ impl Catalog {
                             vars,
                             tags,
                             sandboxes: model_sbs,
+                            masks: model_masks,
+                            table_columns: ordered_cols.clone(),
+                            table_schemas: table_schemas.clone(),
                         },
                     });
                 }
@@ -3223,25 +4448,29 @@ impl Catalog {
             validate_transitive_model_disallowed_fields(&sandboxed_query, &table_cols, &sandboxes)?;
         }
 
-        let compiled = compile_pivot_mbql_with_ctes(
+        let compiled = compile_pivot_mbql_with_ctes_and_masks(
             &sandboxed_query,
             pivot_rows,
             pivot_cols,
             dialect,
             &model_ctes,
+            &masks,
+            &ordered_cols,
         )?;
-        let cache_key = build_query_cache_key(
+        let cache_key = build_query_cache_key_with_masks(
             database_id,
             dialect,
             &compiled,
             &group_ids,
             is_admin,
             &sandboxes,
+            &masks,
         );
         Ok(PreparedQuery {
             resolved_query: sandboxed_query,
             compiled,
             sandboxes,
+            masks,
             cache_key,
             used_persisted_models,
         })

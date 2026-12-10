@@ -3234,3 +3234,570 @@ fn test_pass7_http_explain_model_persist_lineage_snippets_and_permission_graph()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pass8_http_pii_masking_federation_nl_ask_and_revisions() {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("metabase_rs_pass8_http_{ts}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("fact.sqlite");
+    let ref_db_path = dir.join("ref_csv.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+
+    let fact_eng = SqliteEngine::open(&db_path).expect("fact sqlite");
+    fact_eng
+        .execute_batch(
+            r#"
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                card_number TEXT NOT NULL,
+                country TEXT NOT NULL
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                region TEXT NOT NULL,
+                country TEXT NOT NULL,
+                status TEXT NOT NULL,
+                amount REAL NOT NULL,
+                total REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO customers VALUES
+                (1, 'acme', 'Acme FR', 'ops@acme.io', '4111-1111-1111-4242', 'FR'),
+                (2, 'globex', 'Globex DE', 'ceo@globex.de', '5500-0000-0000-9999', 'DE');
+            INSERT INTO orders VALUES
+                (101, 'acme', 'EMEA', 'FR', 'paid', 400.0, 420.0, '2025-03-05'),
+                (102, 'acme', 'EMEA', 'FR', 'paid', 250.0, 260.0, '2025-03-10'),
+                (103, 'globex', 'DACH', 'DE', 'paid', 850.0, 900.0, '2025-03-15');
+            "#,
+        )
+        .expect("seed fact");
+    drop(fact_eng);
+
+    // Seed second SQLite DB with reference lookup table
+    let ref_eng = SqliteEngine::open(&ref_db_path).expect("ref sqlite");
+    ref_eng
+        .execute_batch(
+            r#"
+            CREATE TABLE country_quotas (
+                country_code TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                quota INTEGER NOT NULL
+            );
+            INSERT INTO country_quotas VALUES ('FR', 'EUR', 600), ('DE', 'EUR', 1000);
+            "#,
+        )
+        .expect("seed ref");
+    drop(ref_eng);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@pass8.local",
+            "--admin-password",
+            "pass8secret",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), ref_db_path.clone(), meta_path.clone()],
+    };
+
+    // Login admin
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@pass8.local", "password": "pass8secret"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Register second SQLite DB for cross-DB federation
+    let reg_db2 = http_call(
+        port,
+        "POST",
+        "/api/database",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Reference CSV DB",
+            "engine": "sqlite",
+            "details": {"db": ref_db_path.to_str().expect("ref")}
+        })),
+    );
+    assert_eq!(reg_db2.status, 200);
+    let db2_id = serde_json::from_slice::<Value>(&reg_db2.body).expect("db2")["id"]
+        .as_i64()
+        .expect("db2_id");
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/database/{db2_id}/sync_schema"),
+            Some(&admin_tok),
+            Some(&json!({})),
+        )
+        .status,
+        200
+    );
+
+    // Create Group A (unmasked) and Group B (masked + sandboxed) + Read-Only viewer
+    let grp_a_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Group A Raw"})),
+        )
+        .body,
+    )
+    .expect("ga")["id"]
+        .as_i64()
+        .expect("gaid");
+    let grp_b_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Group B Masked"})),
+        )
+        .body,
+    )
+    .expect("gb")["id"]
+        .as_i64()
+        .expect("gbid");
+
+    let ua_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({"email": "ua@pass8.local", "first_name": "U", "last_name": "A", "password": "pw"})),
+        )
+        .body,
+    )
+    .expect("ua")["id"]
+        .as_i64()
+        .expect("uaid");
+    let ub_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({"email": "ub@pass8.local", "first_name": "U", "last_name": "B", "password": "pw"})),
+        )
+        .body,
+    )
+    .expect("ub")["id"]
+        .as_i64()
+        .expect("ubid");
+
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/permissions/membership",
+            Some(&admin_tok),
+            Some(&json!({"user_id": ua_id, "group_id": grp_a_id}))
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/permissions/membership",
+            Some(&admin_tok),
+            Some(&json!({"user_id": ub_id, "group_id": grp_b_id}))
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{ub_id}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"tenant_id": "acme"}))
+        )
+        .status,
+        200
+    );
+
+    for (gid, db_id, tbl) in [
+        (grp_a_id, 1, "customers"),
+        (grp_b_id, 1, "customers"),
+        (grp_b_id, 1, "orders"),
+        (grp_b_id, db2_id, "country_quotas"),
+    ] {
+        assert_eq!(
+            http_call(
+                port,
+                "PUT",
+                "/api/permissions/table",
+                Some(&admin_tok),
+                Some(&json!({"group_id": gid, "database_id": db_id, "table_name": tbl, "access": "read"})),
+            )
+            .status,
+            200
+        );
+    }
+
+    // Set row sandbox & PII masking policy for Group B via HTTP
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_b_id, "database_id": 1, "table_name": "customers", "column_name": "tenant_id", "attribute_key": "tenant_id"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/masking",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_b_id, "database_id": 1, "table_name": "customers", "column_name": "email", "strategy": "email_mask"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/masking",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_b_id, "database_id": 1, "table_name": "customers", "column_name": "card_number", "strategy": "last4"})),
+        )
+        .status,
+        200
+    );
+    let mask_list = http_call(
+        port,
+        "GET",
+        "/api/permissions/masking?database_id=1",
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(mask_list.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mask_list.body)
+            .expect("ml")
+            .as_array()
+            .expect("arr")
+            .len(),
+        2
+    );
+
+    let tok_a = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "ua@pass8.local", "password": "pw"})),
+        )
+        .body,
+    )
+    .expect("ta")["id"]
+        .as_str()
+        .expect("ta")
+        .to_string();
+    let tok_b = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "ub@pass8.local", "password": "pw"})),
+        )
+        .body,
+    )
+    .expect("tb")["id"]
+        .as_str()
+        .expect("tb")
+        .to_string();
+
+    // 1. Group A warms cache (unmasked) -> Group B NEVER gets Group A's cached rows!
+    let cust_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {
+            "source-table": "customers",
+            "fields": [["field", "id"], ["field", "email"], ["field", "card_number"]],
+            "order-by": [["asc", ["field", "id"]]]
+        }
+    });
+    let res_a = http_call(port, "POST", "/api/dataset", Some(&tok_a), Some(&cust_q));
+    assert_eq!(res_a.status, 200);
+    let json_a: Value = serde_json::from_slice(&res_a.body).expect("ja");
+    assert_eq!(json_a["data"]["rows"][0][1], json!("ops@acme.io"));
+
+    let res_b = http_call(port, "POST", "/api/dataset", Some(&tok_b), Some(&cust_q));
+    assert_eq!(res_b.status, 200);
+    let json_b: Value = serde_json::from_slice(&res_b.body).expect("jb");
+    assert_eq!(
+        json_b["data"]["rows"],
+        json!([[1, "o***@acme.io", "****4242"]])
+    );
+
+    // 2. POST /api/dataset/federated (Sandboxed + PII-Masked Fact DB + Reference CSV DB)
+    let fed_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/federated",
+        Some(&tok_b),
+        Some(&json!({
+            "left": {
+                "database": 1,
+                "alias": "c",
+                "query": {"database": 1, "type": "query", "query": {"source-table": "customers", "fields": [["field", "name"], ["field", "email"], ["field", "country"]]}}
+            },
+            "right": {
+                "database": db2_id,
+                "alias": "q",
+                "query": {"database": db2_id, "type": "query", "query": {"source-table": "country_quotas"}}
+            },
+            "join": {"strategy": "inner-join", "left_column": "country", "right_column": "country_code"},
+            "select": ["c.name", "c.email", "q.currency", "q.quota"]
+        })),
+    );
+    assert_eq!(fed_resp.status, 200);
+    let fed_json: Value = serde_json::from_slice(&fed_resp.body).expect("fedj");
+    assert_eq!(
+        fed_json["data"]["rows"],
+        json!([["Acme FR", "o***@acme.io", "EUR", 600]])
+    );
+    assert_eq!(fed_json["left_masks_applied"], json!(2));
+
+    // 3. POST /api/dataset/ask (Deterministic NL BI Question Compiler)
+    let ask_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/ask",
+        Some(&admin_tok),
+        Some(&json!({
+            "database": 1,
+            "question": "top 5 regions by sum of amount in orders"
+        })),
+    );
+    assert_eq!(ask_resp.status, 200);
+    let ask_json: Value = serde_json::from_slice(&ask_resp.body).expect("askj");
+    assert_eq!(
+        ask_json["dataset"]["data"]["rows"],
+        json!([["DACH", 850.0], ["EMEA", 650.0]])
+    );
+
+    // 4. Card Revision History (`PUT /api/card/:id`, `GET /api/card/:id/revisions`, `POST /api/card/:id/revert`)
+    let col_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/collection",
+            Some(&admin_tok),
+            Some(&json!({"name": "Board Revs"})),
+        )
+        .body,
+    )
+    .expect("col")["id"]
+        .as_i64()
+        .expect("cid");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/collection",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_b_id, "collection_id": col_id, "access": "read"}))
+        )
+        .status,
+        200
+    );
+
+    let card_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/card",
+            Some(&admin_tok),
+            Some(&json!({
+                "name": "HTTP Card v1",
+                "collection_id": col_id,
+                "database_id": 1,
+                "dataset_query": ask_json["plan"]["mbql"],
+                "display": "bar"
+            })),
+        )
+        .body,
+    )
+    .expect("card")["id"]
+        .as_i64()
+        .expect("cardid");
+
+    // Read-only Group B user CANNOT update or revert -> 403!
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/card/{card_id}"),
+            Some(&tok_b),
+            Some(&json!({"name": "Illegal Edit"})),
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            &format!("/api/card/{card_id}/revert"),
+            Some(&tok_b),
+            Some(&json!({"revision_number": 1})),
+        )
+        .status,
+        403
+    );
+
+    // Admin updates -> rev #2, then reverts -> rev #3!
+    let upd = http_call(
+        port,
+        "PUT",
+        &format!("/api/card/{card_id}"),
+        Some(&admin_tok),
+        Some(&json!({"name": "HTTP Card v2", "display": "line"})),
+    );
+    assert_eq!(upd.status, 200);
+    let rev_list = http_call(
+        port,
+        "GET",
+        &format!("/api/card/{card_id}/revisions"),
+        Some(&tok_b),
+        None,
+    );
+    assert_eq!(rev_list.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rev_list.body)
+            .expect("rl")
+            .as_array()
+            .expect("arr")
+            .len(),
+        2
+    );
+
+    let rev_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/card/{card_id}/revert"),
+        Some(&admin_tok),
+        Some(&json!({"revision_number": 1, "message": "Revert via HTTP"})),
+    );
+    assert_eq!(rev_resp.status, 200);
+    let rev_json: Value = serde_json::from_slice(&rev_resp.body).expect("rvj");
+    assert_eq!(rev_json["card"]["name"], json!("HTTP Card v1"));
+    assert_eq!(rev_json["card"]["display"], json!("bar"));
+    assert_eq!(rev_json["revision"]["revision_number"], json!(3));
+    assert_eq!(rev_json["revision"]["is_reversion"], json!(true));
+
+    // 5. Dashboard revisions + revert over HTTP
+    let dash_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/dashboard",
+            Some(&admin_tok),
+            Some(&json!({"name": "Dash v1", "collection_id": col_id})),
+        )
+        .body,
+    )
+    .expect("dash")["id"]
+        .as_i64()
+        .expect("did");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/dashboard/{dash_id}"),
+            Some(&admin_tok),
+            Some(&json!({"name": "Dash v2"}))
+        )
+        .status,
+        200
+    );
+    let d_rev = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/revert"),
+        Some(&admin_tok),
+        Some(&json!({"revision_number": 1})),
+    );
+    assert_eq!(d_rev.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&d_rev.body).expect("dr")["dashboard"]["name"],
+        json!("Dash v1")
+    );
+
+    // Delete masking policy via HTTP
+    let del_mask = http_call(
+        port,
+        "DELETE",
+        "/api/permissions/masking",
+        Some(&admin_tok),
+        Some(
+            &json!({"group_id": grp_b_id, "database_id": 1, "table_name": "customers", "column_name": "card_number"}),
+        ),
+    );
+    assert_eq!(del_mask.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&del_mask.body).expect("dm")["deleted"],
+        json!(true)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

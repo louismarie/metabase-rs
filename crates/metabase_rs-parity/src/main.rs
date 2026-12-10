@@ -2,6 +2,7 @@
 
 mod pass6_eval;
 mod pass7_eval;
+mod pass8_eval;
 mod pg_oracle;
 
 use clap::{Parser, Subcommand};
@@ -2447,6 +2448,8 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
             if let Some(res) = pass6_eval::eval_pass6_kind(other, fixture) {
                 res
             } else if let Some(res) = pass7_eval::eval_pass7_kind(other, fixture) {
+                res
+            } else if let Some(res) = pass8_eval::eval_pass8_kind(other, fixture) {
                 res
             } else {
                 Err(format!("unknown fixture kind: {other}").into())

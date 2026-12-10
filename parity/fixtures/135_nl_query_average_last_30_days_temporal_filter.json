@@ -1,0 +1,4 @@
+{
+  "kind": "nl_query_avg_last_30_days_and_by_month",
+  "question": "average total in orders last 30 days"
+}

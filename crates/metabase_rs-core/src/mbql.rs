@@ -1,5 +1,9 @@
 use crate::dialect::{Dialect, TemporalUnit};
 use crate::error::QueryError;
+use crate::masking::{
+    attach_masking_ctes_to_native_sql, build_masked_table_select, build_native_masking_ctes,
+    compile_masked_column_expr, group_masks_by_table, masked_cte_name, ActiveColumnMask,
+};
 use crate::native::{compile_native_sql_with_offset, is_valid_iso_date_or_datetime};
 use crate::sandbox::{wrap_native_sql_with_sandboxes_offset, ActiveSandbox};
 use crate::types::{CompiledSql, SqlValue, TemplateTag};
@@ -9,25 +13,29 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEPTH: usize = 32;
 
-/// Source definition for a pre-authorized, sandbox-enforced Saved Model CTE.
+/// Source definition for a pre-authorized, sandbox- and masking-enforced Saved Model CTE.
 #[derive(Debug, Clone)]
 pub enum ModelCteSource {
     /// Already-sandboxed MBQL query JSON compiled directly into the shared parameter stream.
     Mbql(Value),
-    /// Native SQL model compiled with exact parameter offset and sandbox-wrapped.
+    /// Native SQL model compiled with exact parameter offset, PII masking, and sandbox wrapping.
     Native {
         template: String,
         vars: BTreeMap<String, Value>,
         tags: BTreeMap<String, TemplateTag>,
         sandboxes: Vec<ActiveSandbox>,
+        masks: Vec<ActiveColumnMask>,
+        table_columns: BTreeMap<String, Vec<String>>,
+        table_schemas: BTreeMap<String, Option<String>>,
     },
-    /// Materialized view / cache table backing a persisted Saved Model, with row-level and
-    /// field-level sandboxes strictly applied on top (zero sandbox bypass).
+    /// Materialized view / cache table backing a persisted Saved Model, with row-level,
+    /// field-level sandboxes, and column-level PII masking strictly applied on top (zero bypass).
     PersistedView {
         schema: Option<String>,
         view_name: String,
         output_columns: Vec<String>,
         sandboxes: Vec<ActiveSandbox>,
+        masks: Vec<ActiveColumnMask>,
     },
 }
 
@@ -83,6 +91,7 @@ fn compile_persisted_view_cte(
     view_name: &str,
     output_columns: &[String],
     sandboxes: &[ActiveSandbox],
+    masks: &[ActiveColumnMask],
     ctx: &mut CompilerCtx,
 ) -> Result<String, QueryError> {
     validate_identifier(view_name, "persisted view name")?;
@@ -98,7 +107,19 @@ fn compile_persisted_view_cte(
         _ => ctx.dialect.quote_ident(view_name),
     };
 
-    if sandboxes.is_empty() {
+    // Map lowercase column name -> strictest active column mask applicable to this persisted model.
+    let mut col_masks: BTreeMap<String, &ActiveColumnMask> = BTreeMap::new();
+    for m in masks {
+        let key = m.column_name.trim().to_ascii_lowercase();
+        match col_masks.get(&key) {
+            Some(existing) if existing.strategy > m.strategy => {}
+            _ => {
+                col_masks.insert(key, m);
+            }
+        }
+    }
+
+    if sandboxes.is_empty() && col_masks.is_empty() {
         return Ok(format!("SELECT * FROM {relation}"));
     }
 
@@ -117,14 +138,14 @@ fn compile_persisted_view_cte(
         }
     }
 
-    let projection = if let Some(allowed) = allowed_set {
+    let projected_cols: Option<Vec<String>> = if let Some(allowed) = allowed_set {
         let cols: Vec<String> = if output_columns.is_empty() {
-            allowed.iter().map(|c| ctx.dialect.quote_ident(c)).collect()
+            allowed.into_iter().collect()
         } else {
             output_columns
                 .iter()
                 .filter(|c| allowed.contains(&c.trim().to_ascii_lowercase()))
-                .map(|c| ctx.dialect.quote_ident(c))
+                .cloned()
                 .collect()
         };
         if cols.is_empty() {
@@ -132,7 +153,37 @@ fn compile_persisted_view_cte(
                 "field-level sandbox hides all columns of persisted model".into(),
             ));
         }
-        cols.join(", ")
+        Some(cols)
+    } else if !col_masks.is_empty() {
+        if output_columns.is_empty() {
+            return Err(QueryError::Forbidden(
+                "cannot enforce PII masking on persisted model without known output columns".into(),
+            ));
+        }
+        Some(output_columns.to_vec())
+    } else {
+        None
+    };
+
+    let projection = if let Some(cols) = projected_cols {
+        let mut items = Vec::with_capacity(cols.len());
+        for col in cols {
+            let qcol = ctx.dialect.quote_ident(&col);
+            if let Some(mask) = col_masks.get(&col.trim().to_ascii_lowercase()) {
+                let expr = compile_masked_column_expr(
+                    &qcol,
+                    mask.strategy,
+                    mask.salt.as_deref(),
+                    ctx.dialect,
+                    &mut ctx.params,
+                    0,
+                );
+                items.push(format!("{expr} AS {qcol}"));
+            } else {
+                items.push(qcol);
+            }
+        }
+        items.join(", ")
     } else {
         "*".to_string()
     };
@@ -165,6 +216,114 @@ fn compile_persisted_view_cte(
     }
 }
 
+fn compile_prefix_ctes_and_masks(
+    model_ctes: &[ModelCte],
+    masks: &[ActiveColumnMask],
+    table_columns: &BTreeMap<String, Vec<String>>,
+    ctx: &mut CompilerCtx,
+    prefix_ctes: &mut Vec<String>,
+) -> Result<(), QueryError> {
+    // 1. Emit masked physical table CTEs FIRST so every downstream model CTE, join, subquery,
+    //    stage, and outer query transparently reads pre-masked columns (zero inference leak).
+    if !masks.is_empty() {
+        let grouped = group_masks_by_table(masks);
+        for (tbl_lower, col_masks) in &grouped {
+            let Some(cols) = table_columns.get(tbl_lower) else {
+                return Err(QueryError::Forbidden(format!(
+                    "cannot enforce PII masking policy on unintrospected table '{tbl_lower}'; run schema sync first"
+                )));
+            };
+            let canonical_table = col_masks
+                .values()
+                .next()
+                .map(|m| m.table_name.as_str())
+                .unwrap_or(tbl_lower.as_str());
+            validate_identifier(canonical_table, "masked table name")?;
+            let cte_name = masked_cte_name(canonical_table);
+            let source_rel = ctx.dialect.quote_ident(canonical_table);
+            let cte_select = build_masked_table_select(
+                &source_rel,
+                cols,
+                col_masks,
+                ctx.dialect,
+                &mut ctx.params,
+                0,
+            )?;
+            prefix_ctes.push(format!(
+                "{} AS ({cte_select})",
+                ctx.dialect.quote_ident(&cte_name)
+            ));
+            ctx.masked_table_rewrites
+                .insert(tbl_lower.clone(), cte_name);
+        }
+    }
+
+    // 2. Compile every Saved Model CTE (`card__<id>`) in topological order.
+    for cte in model_ctes {
+        validate_identifier(&cte.name, "CTE name")?;
+        let cte_sql = match &cte.source {
+            ModelCteSource::Mbql(inner_mbql) => {
+                if let Some(stages) = extract_stages_array(inner_mbql)? {
+                    compile_stages(stages, ctx, 0, prefix_ctes)?
+                } else {
+                    let query_obj = extract_query_object(inner_mbql)?;
+                    compile_query_inner(query_obj, ctx, 0)?
+                }
+            }
+            ModelCteSource::Native {
+                template,
+                vars,
+                tags,
+                sandboxes,
+                masks: native_masks,
+                table_columns: native_tcols,
+                table_schemas: native_tschemas,
+            } => {
+                let base_offset = ctx.params.len();
+                let (mask_ctes, mask_params) = build_native_masking_ctes(
+                    native_masks,
+                    native_tcols,
+                    native_tschemas,
+                    ctx.dialect,
+                    base_offset,
+                )?;
+                let native_offset = base_offset + mask_params.len();
+                let compiled_base = compile_native_sql_with_offset(
+                    template,
+                    vars,
+                    tags,
+                    ctx.dialect,
+                    native_offset,
+                )?;
+                let sandboxed =
+                    wrap_native_sql_with_sandboxes_offset(&compiled_base, sandboxes, native_offset);
+                let final_native =
+                    attach_masking_ctes_to_native_sql(&mask_ctes, mask_params, sandboxed);
+                ctx.params.extend(final_native.params);
+                final_native.sql
+            }
+            ModelCteSource::PersistedView {
+                schema,
+                view_name,
+                output_columns,
+                sandboxes,
+                masks: view_masks,
+            } => compile_persisted_view_cte(
+                schema.as_deref(),
+                view_name,
+                output_columns,
+                sandboxes,
+                view_masks,
+                ctx,
+            )?,
+        };
+        let quoted_cte = ctx.dialect.quote_ident(&cte.name);
+        prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));
+    }
+
+    Ok(())
+}
+
 /// Compile a Metabase MBQL JSON query into parameterized SQL for the requested dialect.
 /// Supports both classic single-stage (`{"query": {...}}`) and multi-stage CTE pipelines
 /// (`{"stages": [...]}` or `{"query": {"stages": [...]}}`).
@@ -179,50 +338,22 @@ pub fn compile_mbql_with_ctes(
     dialect: Dialect,
     model_ctes: &[ModelCte],
 ) -> Result<CompiledSql, QueryError> {
-    let mut ctx = CompilerCtx::new(dialect);
-    let mut prefix_ctes: Vec<String> = Vec::with_capacity(model_ctes.len());
+    compile_mbql_with_ctes_and_masks(mbql, dialect, model_ctes, &[], &BTreeMap::new())
+}
 
-    for cte in model_ctes {
-        validate_identifier(&cte.name, "CTE name")?;
-        let cte_sql = match &cte.source {
-            ModelCteSource::Mbql(inner_mbql) => {
-                if let Some(stages) = extract_stages_array(inner_mbql)? {
-                    compile_stages(stages, &mut ctx, 0, &mut prefix_ctes)?
-                } else {
-                    let query_obj = extract_query_object(inner_mbql)?;
-                    compile_query_inner(query_obj, &mut ctx, 0)?
-                }
-            }
-            ModelCteSource::Native {
-                template,
-                vars,
-                tags,
-                sandboxes,
-            } => {
-                let offset = ctx.params.len();
-                let compiled_base =
-                    compile_native_sql_with_offset(template, vars, tags, dialect, offset)?;
-                let wrapped =
-                    wrap_native_sql_with_sandboxes_offset(&compiled_base, sandboxes, offset);
-                ctx.params.extend(wrapped.params);
-                wrapped.sql
-            }
-            ModelCteSource::PersistedView {
-                schema,
-                view_name,
-                output_columns,
-                sandboxes,
-            } => compile_persisted_view_cte(
-                schema.as_deref(),
-                view_name,
-                output_columns,
-                sandboxes,
-                &mut ctx,
-            )?,
-        };
-        let quoted_cte = ctx.dialect.quote_ident(&cte.name);
-        prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));
-    }
+/// Compile an MBQL query together with pre-authorized Saved Model CTEs and dynamic column-level
+/// PII masking policies (`__mb_masked_<table>` CTEs), maintaining exact `$1..$N` / `?` order.
+pub fn compile_mbql_with_ctes_and_masks(
+    mbql: &Value,
+    dialect: Dialect,
+    model_ctes: &[ModelCte],
+    masks: &[ActiveColumnMask],
+    table_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<CompiledSql, QueryError> {
+    let mut ctx = CompilerCtx::new(dialect);
+    let mut prefix_ctes: Vec<String> = Vec::with_capacity(model_ctes.len() + masks.len());
+
+    compile_prefix_ctes_and_masks(model_ctes, masks, table_columns, &mut ctx, &mut prefix_ctes)?;
 
     let main_sql = if let Some(stages) = extract_stages_array(mbql)? {
         compile_stages(stages, &mut ctx, 0, &mut prefix_ctes)?
@@ -341,50 +472,31 @@ pub fn compile_pivot_mbql_with_ctes(
     dialect: Dialect,
     model_ctes: &[ModelCte],
 ) -> Result<CompiledSql, QueryError> {
-    let mut ctx = CompilerCtx::new(dialect);
-    let mut prefix_ctes: Vec<String> = Vec::with_capacity(model_ctes.len());
+    compile_pivot_mbql_with_ctes_and_masks(
+        mbql,
+        pivot_rows,
+        pivot_cols,
+        dialect,
+        model_ctes,
+        &[],
+        &BTreeMap::new(),
+    )
+}
 
-    for cte in model_ctes {
-        validate_identifier(&cte.name, "CTE name")?;
-        let cte_sql = match &cte.source {
-            ModelCteSource::Mbql(inner_mbql) => {
-                if let Some(stages) = extract_stages_array(inner_mbql)? {
-                    compile_stages(stages, &mut ctx, 0, &mut prefix_ctes)?
-                } else {
-                    let query_obj = extract_query_object(inner_mbql)?;
-                    compile_query_inner(query_obj, &mut ctx, 0)?
-                }
-            }
-            ModelCteSource::Native {
-                template,
-                vars,
-                tags,
-                sandboxes,
-            } => {
-                let offset = ctx.params.len();
-                let compiled_base =
-                    compile_native_sql_with_offset(template, vars, tags, dialect, offset)?;
-                let wrapped =
-                    wrap_native_sql_with_sandboxes_offset(&compiled_base, sandboxes, offset);
-                ctx.params.extend(wrapped.params);
-                wrapped.sql
-            }
-            ModelCteSource::PersistedView {
-                schema,
-                view_name,
-                output_columns,
-                sandboxes,
-            } => compile_persisted_view_cte(
-                schema.as_deref(),
-                view_name,
-                output_columns,
-                sandboxes,
-                &mut ctx,
-            )?,
-        };
-        let quoted_cte = ctx.dialect.quote_ident(&cte.name);
-        prefix_ctes.push(format!("{quoted_cte} AS ({cte_sql})"));
-    }
+/// Compile a server-side Pivot Table MBQL query together with Saved Model CTEs and PII masks.
+pub fn compile_pivot_mbql_with_ctes_and_masks(
+    mbql: &Value,
+    pivot_rows: &[usize],
+    pivot_cols: &[usize],
+    dialect: Dialect,
+    model_ctes: &[ModelCte],
+    masks: &[ActiveColumnMask],
+    table_columns: &BTreeMap<String, Vec<String>>,
+) -> Result<CompiledSql, QueryError> {
+    let mut ctx = CompilerCtx::new(dialect);
+    let mut prefix_ctes: Vec<String> = Vec::with_capacity(model_ctes.len() + masks.len());
+
+    compile_prefix_ctes_and_masks(model_ctes, masks, table_columns, &mut ctx, &mut prefix_ctes)?;
 
     let final_stage_owned: serde_json::Map<String, Value>;
     let target_q = if let Some(stages) = extract_stages_array(mbql)? {
@@ -602,7 +714,7 @@ fn compile_pivot_postgres(
     ));
 
     let from_clause = if let Some(table_name) = source_table_name {
-        ctx.dialect.quote_ident(&table_name)
+        ctx.format_table_source(&table_name, None)
     } else if let Some(sq_val) = q.get("source-query") {
         let sq_obj = sq_val.as_object().ok_or_else(|| {
             QueryError::InvalidMbql("'source-query' must be a JSON object".into())
@@ -722,7 +834,7 @@ fn compile_pivot_union(
         ));
 
         let from_clause = if let Some(table_name) = source_table_name {
-            ctx.dialect.quote_ident(&table_name)
+            ctx.format_table_source(&table_name, None)
         } else if let Some(sq_val) = q.get("source-query") {
             let sq_obj = sq_val.as_object().ok_or_else(|| {
                 QueryError::InvalidMbql("'source-query' must be a JSON object".into())
@@ -880,6 +992,7 @@ struct CompilerCtx {
     dialect: Dialect,
     params: Vec<SqlValue>,
     subquery_counter: usize,
+    masked_table_rewrites: BTreeMap<String, String>,
 }
 
 impl CompilerCtx {
@@ -888,6 +1001,29 @@ impl CompilerCtx {
             dialect,
             params: Vec::new(),
             subquery_counter: 0,
+            masked_table_rewrites: BTreeMap::new(),
+        }
+    }
+
+    fn format_table_source(&self, table_name: &str, explicit_alias: Option<&str>) -> String {
+        if let Some(cte_name) = self
+            .masked_table_rewrites
+            .get(&table_name.to_ascii_lowercase())
+        {
+            let alias = explicit_alias.unwrap_or(table_name);
+            format!(
+                "{} AS {}",
+                self.dialect.quote_ident(cte_name),
+                self.dialect.quote_ident(alias)
+            )
+        } else if let Some(alias) = explicit_alias {
+            format!(
+                "{} AS {}",
+                self.dialect.quote_ident(table_name),
+                self.dialect.quote_ident(alias)
+            )
+        } else {
+            self.dialect.quote_ident(table_name)
         }
     }
 
@@ -1087,7 +1223,7 @@ fn compile_query_inner(
 
     // 2. Compile FROM clause (in exact SQL left-to-right order).
     let from_clause = if let Some(table_name) = source_table_name {
-        ctx.dialect.quote_ident(&table_name)
+        ctx.format_table_source(&table_name, None)
     } else if let Some(sq_val) = q.get("source-query") {
         let sq_obj = sq_val.as_object().ok_or_else(|| {
             QueryError::InvalidMbql("'source-query' must be a JSON object".into())
@@ -1250,12 +1386,7 @@ fn compile_join(
 
     let target_sql = if let Some(st) = obj.get("source-table") {
         let table = parse_table_ident(st)?;
-        let quoted_table = ctx.dialect.quote_ident(&table);
-        if let Some(alias) = explicit_alias {
-            format!("{quoted_table} AS {}", ctx.dialect.quote_ident(&alias))
-        } else {
-            quoted_table
-        }
+        ctx.format_table_source(&table, explicit_alias.as_deref())
     } else if let Some(sq) = obj.get("source-query") {
         let sq_obj = sq.as_object().ok_or_else(|| {
             QueryError::InvalidMbql("join 'source-query' must be a JSON object".into())

@@ -1,0 +1,4 @@
+{
+  "kind": "nl_query_top_n_sum_grouped",
+  "question": "top 5 regions by sum of amount in orders"
+}

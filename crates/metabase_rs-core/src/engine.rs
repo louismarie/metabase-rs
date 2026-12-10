@@ -902,14 +902,39 @@ impl Aggregate<PercentileAcc, Option<f64>> for MedianAgg {
     }
 }
 
-/// Register deterministic continuous `PERCENTILE(val, p)` and `MEDIAN(val)` aggregate functions
-/// on a SQLite connection so MBQL `median` and `percentile` queries execute with exact
-/// PostgreSQL `PERCENTILE_CONT` linear-interpolation parity.
+/// Register deterministic continuous `PERCENTILE(val, p)`, `MEDIAN(val)`, and `SHA256_HEX(val)`
+/// functions on a SQLite connection so MBQL analytical aggregations and dynamic SQL PII masking
+/// execute with exact PostgreSQL 16 parity.
 pub fn register_sqlite_analytical_functions(conn: &Connection) -> Result<(), QueryError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_aggregate_function("PERCENTILE", 2, flags, PercentileAgg)
         .map_err(|e| QueryError::Database(e.to_string()))?;
     conn.create_aggregate_function("MEDIAN", 1, flags, MedianAgg)
         .map_err(|e| QueryError::Database(e.to_string()))?;
+    conn.create_scalar_function("SHA256_HEX", 1, flags, |ctx| {
+        let raw = ctx.get_raw(0);
+        match raw {
+            rusqlite::types::ValueRef::Null => Ok(None::<String>),
+            rusqlite::types::ValueRef::Text(bytes) => {
+                let digest = crate::security::sha256(bytes);
+                Ok(Some(crate::security::hex_encode(&digest)))
+            }
+            rusqlite::types::ValueRef::Blob(bytes) => {
+                let digest = crate::security::sha256(bytes);
+                Ok(Some(crate::security::hex_encode(&digest)))
+            }
+            rusqlite::types::ValueRef::Integer(i) => {
+                let s = i.to_string();
+                let digest = crate::security::sha256(s.as_bytes());
+                Ok(Some(crate::security::hex_encode(&digest)))
+            }
+            rusqlite::types::ValueRef::Real(f) => {
+                let s = f.to_string();
+                let digest = crate::security::sha256(s.as_bytes());
+                Ok(Some(crate::security::hex_encode(&digest)))
+            }
+        }
+    })
+    .map_err(|e| QueryError::Database(e.to_string()))?;
     Ok(())
 }

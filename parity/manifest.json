@@ -734,6 +734,126 @@
       "category": "E2E Pass 7",
       "description": "End-to-end Pass 7 pipeline: Permission Graph -> SQL Snippet -> Persisted Model -> Sandboxed Query -> EXPLAIN Advisor -> Lineage Impact",
       "fixture": "fixtures/122_e2e_pass7_snippet_model_persist_lineage_explain_graph.json"
+    },
+    {
+      "id": "123_pii_masking_all_strategies_multidialect_sql",
+      "category": "PII Masking",
+      "description": "Parameterized SQL compilation of email_mask, last4, salted sha256_hash, and redact_null across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/123_pii_masking_all_strategies_multidialect_sql.json"
+    },
+    {
+      "id": "124_pii_masking_live_sqlite_mbql_all_strategies",
+      "category": "PII Masking",
+      "description": "Live SQLite MBQL execution of all 4 PII masking strategies with exact NULL preservation and admin bypass",
+      "fixture": "fixtures/124_pii_masking_live_sqlite_mbql_all_strategies.json"
+    },
+    {
+      "id": "125_pii_masking_nested_cte_models_and_materialized_views",
+      "category": "Security / PII Masking",
+      "description": "PII masking enforced across 2-hop nested card__<id> CTE models, persisted materialized views, and WHERE inference probes (0 rows)",
+      "fixture": "fixtures/125_pii_masking_nested_cte_models_and_materialized_views.json"
+    },
+    {
+      "id": "126_pii_masking_cache_key_isolation_group_a_vs_b",
+      "category": "Security / PII Masking",
+      "description": "Query cache isolation ensuring masked Group B never hits unmasked Group A cached rows, plus multi-group strictest-mask precedence",
+      "fixture": "fixtures/126_pii_masking_cache_key_isolation_group_a_vs_b.json"
+    },
+    {
+      "id": "127_pii_masking_exports_csv_xlsx_and_native_bypass_guard",
+      "category": "Security / PII Masking",
+      "description": "Masked CSV/XLSX formula-safe exports, native SQL masking CTEs, and 403 rejection of explicit schema bypass (main.users)",
+      "fixture": "fixtures/127_pii_masking_exports_csv_xlsx_and_native_bypass_guard.json"
+    },
+    {
+      "id": "128_pii_masking_combined_with_row_and_field_sandboxing",
+      "category": "Security / PII Masking",
+      "description": "Combined row-level tenant sandbox + field-level allowed_fields + dynamic PII masking on the same table with zero bypass",
+      "fixture": "fixtures/128_pii_masking_combined_with_row_and_field_sandboxing.json"
+    },
+    {
+      "id": "129_federation_multidb_sqlite_and_csv_lookup_join",
+      "category": "Cross-DB Federation",
+      "description": "Federated LEFT JOIN combining fact orders DB with uploaded CSV country_quotas lookup DB and post-join currency rollup",
+      "fixture": "fixtures/129_federation_multidb_sqlite_and_csv_lookup_join.json"
+    },
+    {
+      "id": "130_federation_join_strategies_inner_left_right_full",
+      "category": "Cross-DB Federation",
+      "description": "Cross-DB federation supporting inner-join, left-join, right-join, and full-join with exact row cardinality parity",
+      "fixture": "fixtures/130_federation_join_strategies_inner_left_right_full.json"
+    },
+    {
+      "id": "131_federation_rbac_sandbox_and_pii_masking_both_sides",
+      "category": "Security / Cross-DB Federation",
+      "description": "Cross-DB federation enforcing table RBAC (403), row sandboxing, and dynamic PII masking simultaneously on BOTH databases",
+      "fixture": "fixtures/131_federation_rbac_sandbox_and_pii_masking_both_sides.json"
+    },
+    {
+      "id": "132_federation_row_cap_and_distinct_cache_keys",
+      "category": "Cross-DB Federation",
+      "description": "Federation safety row cap (413 PayloadTooLarge) and deterministic colliding column disambiguation (b.id)",
+      "fixture": "fixtures/132_federation_row_cap_and_distinct_cache_keys.json"
+    },
+    {
+      "id": "133_nl_query_top_n_sum_grouped_live_sqlite",
+      "category": "NL BI Compiler",
+      "description": "Deterministic translation of 'top 5 regions by sum of amount in orders' into validated MBQL + live SQLite execution",
+      "fixture": "fixtures/133_nl_query_top_n_sum_grouped_live_sqlite.json"
+    },
+    {
+      "id": "134_nl_query_count_where_grouped_by_live_sqlite",
+      "category": "NL BI Compiler",
+      "description": "Deterministic translation of 'count users where plan = enterprise grouped by country' into MBQL + live SQLite execution",
+      "fixture": "fixtures/134_nl_query_count_where_grouped_by_live_sqlite.json"
+    },
+    {
+      "id": "135_nl_query_average_last_30_days_temporal_filter",
+      "category": "NL BI Compiler",
+      "description": "Deterministic translation of 'average total in orders last 30 days' and 'sum total in orders by month' temporal queries",
+      "fixture": "fixtures/135_nl_query_average_last_30_days_temporal_filter.json"
+    },
+    {
+      "id": "136_nl_query_complex_filters_in_contains_null_and_median",
+      "category": "NL BI Compiler",
+      "description": "NL BI compiler supporting compound AND, !=, >=, IN (...), is not null, count distinct, and bottom N ranking",
+      "fixture": "fixtures/136_nl_query_complex_filters_in_contains_null_and_median.json"
+    },
+    {
+      "id": "137_nl_query_rbac_sandbox_pii_masking_and_sqli_defense",
+      "category": "Security / NL BI Compiler",
+      "description": "NL BI ask pipeline enforcing tenant sandboxing, PII masking, field-level 403 denial, and parameterized SQLi defense",
+      "fixture": "fixtures/137_nl_query_rbac_sandbox_pii_masking_and_sqli_defense.json"
+    },
+    {
+      "id": "138_card_revisions_create_edit_diff_and_revert",
+      "category": "Revision History",
+      "description": "Card immutable revision snapshots on create/update with deterministic field-level diff summary and one-click revert",
+      "fixture": "fixtures/138_card_revisions_create_edit_diff_and_revert.json"
+    },
+    {
+      "id": "139_dashboard_revisions_dashcards_edit_and_revert",
+      "category": "Revision History",
+      "description": "Dashboard immutable revision snapshots tracking dashcard additions/edits and lossless one-click rollback of layout & cards",
+      "fixture": "fixtures/139_dashboard_revisions_dashcards_edit_and_revert.json"
+    },
+    {
+      "id": "140_revisions_rbac_write_guard_and_audit_log",
+      "category": "Security / Revision History",
+      "description": "Revision RBAC enforcement blocking read-only viewers from edits/reverts (403) and recording all update/revert/denied audit entries",
+      "fixture": "fixtures/140_revisions_rbac_write_guard_and_audit_log.json"
+    },
+    {
+      "id": "141_revisions_invalid_target_and_cross_entity_isolation",
+      "category": "Security / Revision History",
+      "description": "SQLite WAL revision durability across disk reopen and 404 isolation against cross-entity revision_id rollback",
+      "fixture": "fixtures/141_revisions_invalid_target_and_cross_entity_isolation.json"
+    },
+    {
+      "id": "142_e2e_pass8_pii_masking_federation_nl_ask_and_revisions",
+      "category": "E2E Pass 8",
+      "description": "End-to-end Pass 8 pipeline: NL BI Ask -> Card Save/Edit/Revert -> Sandboxed + PII-Masked Multi-DB CSV Federation",
+      "fixture": "fixtures/142_e2e_pass8_pii_masking_federation_nl_ask_and_revisions.json"
     }
   ]
 }

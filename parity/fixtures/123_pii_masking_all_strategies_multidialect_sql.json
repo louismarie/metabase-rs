@@ -1,0 +1,4 @@
+{
+  "kind": "pii_masking_multidialect_sql",
+  "expected_email_mask": "a***@acme.io"
+}
