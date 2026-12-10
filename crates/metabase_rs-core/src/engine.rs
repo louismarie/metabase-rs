@@ -1021,6 +1021,214 @@ pub fn write_dataset_json<W: Write>(
     Ok(())
 }
 
+/// Default maximum number of rows streamed in a single NDJSON export (bounded memory & payload).
+pub const DEFAULT_NDJSON_MAX_ROWS: usize = 100_000;
+/// Hard ceiling on `max_rows` accepted by NDJSON export options.
+pub const MAX_NDJSON_ROWS: usize = 500_000;
+/// Default maximum byte budget for a single streaming NDJSON export (32 MiB).
+pub const DEFAULT_NDJSON_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Options controlling bounded streaming `application/x-ndjson` (and Parquet-style schema-annotated)
+/// dataset exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NdjsonExportOptions {
+    /// Neutralize leading formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`) in exported string
+    /// values and column keys by prefixing a single quote (`'`), matching CSV/XLSX formula safety.
+    pub neutralize_formulas: bool,
+    /// Maximum number of data rows emitted before stopping (bounded by `MAX_NDJSON_ROWS`).
+    pub max_rows: usize,
+    /// Hard maximum output byte cap; exceeding this returns `QueryError::PayloadTooLarge` (HTTP 413).
+    pub max_bytes: usize,
+    /// When `true`, emit a Parquet-style schema metadata header line as line 1:
+    /// `{"__schema__":[...],"__row_count__":N,"__truncated__":bool}\n`.
+    pub include_schema_header: bool,
+}
+
+impl Default for NdjsonExportOptions {
+    fn default() -> Self {
+        Self {
+            neutralize_formulas: true,
+            max_rows: DEFAULT_NDJSON_MAX_ROWS,
+            max_bytes: DEFAULT_NDJSON_MAX_BYTES,
+            include_schema_header: false,
+        }
+    }
+}
+
+/// Summary statistics returned by `write_dataset_ndjson_with_options`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NdjsonExportStats {
+    pub rows_emitted: usize,
+    pub total_rows: usize,
+    pub truncated: bool,
+    pub bytes_written: usize,
+}
+
+struct BoundedByteWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: usize,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl<'a, W: Write> BoundedByteWriter<'a, W> {
+    fn new(inner: &'a mut W, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes,
+            overflowed: false,
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedByteWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "ndjson byte limit exceeded",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stream a `DatasetResponse` line-by-line as bounded `application/x-ndjson` records in
+/// deterministic column order, preserving CSV/XLSX formula-neutralization and optional
+/// Parquet-style `__schema__` header framing.
+pub fn write_dataset_ndjson_with_options<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+    options: NdjsonExportOptions,
+) -> Result<NdjsonExportStats, QueryError> {
+    let effective_max_rows = options.max_rows.min(MAX_NDJSON_ROWS);
+    let total_rows = dataset.data.rows.len();
+    let rows_to_emit = total_rows.min(effective_max_rows);
+    let truncated = total_rows > rows_to_emit;
+
+    let mut bw = BoundedByteWriter::new(writer, options.max_bytes);
+    let map_write_err = |overflowed: bool, err_msg: String, max_bytes: usize| -> QueryError {
+        if overflowed {
+            QueryError::PayloadTooLarge(format!(
+                "NDJSON export exceeded maximum byte limit of {max_bytes} bytes"
+            ))
+        } else {
+            QueryError::Io(err_msg)
+        }
+    };
+
+    if options.include_schema_header {
+        let schema_cols: Vec<serde_json::Value> = dataset
+            .data
+            .cols
+            .iter()
+            .map(|c| {
+                let name = if options.neutralize_formulas {
+                    sanitize_spreadsheet_cell(&c.display_name).into_owned()
+                } else {
+                    c.display_name.clone()
+                };
+                serde_json::json!({
+                    "name": name,
+                    "base_type": c.base_type,
+                    "effective_type": c.effective_type,
+                })
+            })
+            .collect();
+        let header = serde_json::json!({
+            "__schema__": schema_cols,
+            "__row_count__": rows_to_emit,
+            "__total_rows__": total_rows,
+            "__truncated__": truncated,
+        });
+        serde_json::to_writer(&mut bw, &header)
+            .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+        bw.write_all(b"\n")
+            .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+    }
+
+    let safe_col_names: Vec<String> = dataset
+        .data
+        .cols
+        .iter()
+        .map(|c| {
+            if options.neutralize_formulas {
+                sanitize_spreadsheet_cell(&c.display_name).into_owned()
+            } else {
+                c.display_name.clone()
+            }
+        })
+        .collect();
+
+    for row in dataset.data.rows.iter().take(rows_to_emit) {
+        bw.write_all(b"{")
+            .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+        for (col_idx, col_name) in safe_col_names.iter().enumerate() {
+            if col_idx > 0 {
+                bw.write_all(b",")
+                    .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+            }
+            serde_json::to_writer(&mut bw, col_name)
+                .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+            bw.write_all(b":")
+                .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+            let val = row.get(col_idx).unwrap_or(&Value::Null);
+            match val {
+                Value::String(s) if options.neutralize_formulas => {
+                    let safe = sanitize_spreadsheet_cell(s);
+                    serde_json::to_writer(&mut bw, &safe).map_err(|e| {
+                        map_write_err(bw.overflowed, e.to_string(), options.max_bytes)
+                    })?;
+                }
+                _ => {
+                    serde_json::to_writer(&mut bw, val).map_err(|e| {
+                        map_write_err(bw.overflowed, e.to_string(), options.max_bytes)
+                    })?;
+                }
+            }
+        }
+        bw.write_all(b"}\n")
+            .map_err(|e| map_write_err(bw.overflowed, e.to_string(), options.max_bytes))?;
+    }
+
+    Ok(NdjsonExportStats {
+        rows_emitted: rows_to_emit,
+        total_rows,
+        truncated,
+        bytes_written: bw.written,
+    })
+}
+
+pub fn write_dataset_ndjson<W: Write>(
+    dataset: &DatasetResponse,
+    writer: &mut W,
+) -> Result<NdjsonExportStats, QueryError> {
+    write_dataset_ndjson_with_options(dataset, writer, NdjsonExportOptions::default())
+}
+
+pub fn dataset_to_ndjson(dataset: &DatasetResponse) -> Result<String, QueryError> {
+    dataset_to_ndjson_with_options(dataset, NdjsonExportOptions::default()).map(|(s, _)| s)
+}
+
+pub fn dataset_to_ndjson_with_options(
+    dataset: &DatasetResponse,
+    options: NdjsonExportOptions,
+) -> Result<(String, NdjsonExportStats), QueryError> {
+    let mut buf = Vec::new();
+    let stats = write_dataset_ndjson_with_options(dataset, &mut buf, options)?;
+    let text = String::from_utf8(buf).map_err(|e| QueryError::Serialization(e.to_string()))?;
+    Ok((text, stats))
+}
+
 pub fn dataset_to_json(dataset: &DatasetResponse) -> Result<String, QueryError> {
     let mut buf = Vec::new();
     write_dataset_json(dataset, &mut buf)?;

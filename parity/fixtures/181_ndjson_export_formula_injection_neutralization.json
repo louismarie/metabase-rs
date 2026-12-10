@@ -1,0 +1,4 @@
+{
+  "kind": "p10_ndjson_formula_injection_defense",
+  "description": "Spreadsheet formula injection neutralization (=, +, -, @) in streaming NDJSON export matching CSV/XLSX semantics"
+}

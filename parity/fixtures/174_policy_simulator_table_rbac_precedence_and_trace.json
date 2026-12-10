@@ -1,0 +1,4 @@
+{
+  "kind": "p10_policy_sim_table_rbac_precedence",
+  "description": "RBAC Policy Simulator table precedence (superuser bypass, exact Deny > exact Grant > wildcard '*' > default Deny) with ordered reason chain"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_metrics_net_arr_gross_margin_churn",
+  "description": "Governed Metrics (Net ARR, Gross Margin %, 30-Day Churn Rate) with compound arithmetic & filter pushdown executed live on SQLite"
+}

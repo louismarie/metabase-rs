@@ -1,7 +1,69 @@
 use crate::cache::CacheStats;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Per-database live connectivity & latency probe reported by `GET /api/health/detailed`.
+/// Never exposes credentials, passwords, or raw connection URIs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DatabaseHealthProbe {
+    pub id: i64,
+    pub name: String,
+    pub engine: String,
+    pub status: String,
+    pub latency_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Summary of currently running queries reported by `GET /api/health/detailed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveQueriesHealthSummary {
+    pub count: usize,
+    pub max_running_ms: u64,
+}
+
+/// Cache telemetry snapshot reported by `GET /api/health/detailed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CacheHealthSummary {
+    pub entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+    pub hit_ratio: f64,
+}
+
+impl CacheHealthSummary {
+    pub fn from_stats(s: CacheStats) -> Self {
+        let total = s.hits.saturating_add(s.misses);
+        let hit_ratio = if total > 0 {
+            (s.hits as f64) / (total as f64)
+        } else {
+            0.0
+        };
+        Self {
+            entries: s.entries,
+            hits: s.hits,
+            misses: s.misses,
+            evictions: s.evictions,
+            invalidations: s.invalidations,
+            hit_ratio,
+        }
+    }
+}
+
+/// Structured operational health report returned by `GET /api/health/detailed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DetailedHealthReport {
+    pub status: String,
+    pub uptime_secs: u64,
+    pub databases: Vec<DatabaseHealthProbe>,
+    pub cache: CacheHealthSummary,
+    pub active_queries: ActiveQueriesHealthSummary,
+    pub catalog_counts: BTreeMap<String, i64>,
+}
 
 /// Fixed latency histogram upper bounds in seconds (1 ms to 5 s).
 pub const QUERY_LATENCY_BUCKETS_SECS: &[f64] = &[

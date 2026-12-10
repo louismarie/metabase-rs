@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_segments_crud_and_expansion",
+  "description": "Governed Segments CRUD, nested segment composition, ID/name resolution, table mismatch guard & archive enforcement"
+}

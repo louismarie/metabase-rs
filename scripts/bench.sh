@@ -4,7 +4,7 @@ set -euo pipefail
 cargo build --release -p metabase_rs-cli
 BIN="./target/release/metabase-rs"
 
-echo "==> Benchmarking $BIN on parity fixtures (166 offline cases)"
+echo "==> Benchmarking $BIN on parity fixtures (186 offline cases)"
 START_NS=$(date +%s%N)
 "$BIN" --version
 CLI_END_NS=$(date +%s%N)

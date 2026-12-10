@@ -1,0 +1,4 @@
+{
+  "kind": "p10_policy_sim_card_models_and_field_violation",
+  "description": "Policy Simulator on Saved Cards tracing transitive Saved Model CTEs and catching field-level sandbox violations"
+}

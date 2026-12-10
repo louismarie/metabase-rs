@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_nl_ask_metrics_and_segments",
+  "description": "/api/dataset/ask natural-language questions referencing Net ARR, Gross Margin % & Active Enterprise Orders with RBAC + sandboxing"
+}

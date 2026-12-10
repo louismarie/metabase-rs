@@ -1,0 +1,4 @@
+{
+  "kind": "p10_ndjson_sandboxed_and_pii_masked_parity",
+  "description": "4-format export parity (NDJSON/CSV/JSON/XLSX) on row-sandboxed + PII-masked live SQLite datasets with zero leak"
+}

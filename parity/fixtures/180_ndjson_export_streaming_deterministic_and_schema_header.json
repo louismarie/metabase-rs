@@ -1,0 +1,4 @@
+{
+  "kind": "p10_ndjson_streaming_and_schema_header",
+  "description": "Bounded streaming application/x-ndjson export with deterministic column order and Parquet-style __schema__ metadata header"
+}

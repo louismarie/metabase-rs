@@ -1,0 +1,4 @@
+{
+  "kind": "p10_policy_sim_dashboard_multicard",
+  "description": "Policy Simulator on multi-card Dashboards returning per-card allow/deny verdicts, union of sandboxes/masks & overall verdict"
+}

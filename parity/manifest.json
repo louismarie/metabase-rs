@@ -998,6 +998,126 @@
       "category": "E2E Pass 9",
       "description": "End-to-end Pass 9 offline pipeline: 3-dialect regex+window compile -> guarded SQLite exec -> Bar & KPI Sparkline SVGs",
       "fixture": "fixtures/166_e2e_pass9_multidialect_timeout_cancel_and_svg.json"
+    },
+    {
+      "id": "167_semantic_segments_crud_and_mbql_expansion",
+      "category": "Semantic Metrics Layer",
+      "description": "Governed Segments CRUD, nested segment composition, ID/name resolution, table mismatch guard & archive enforcement",
+      "fixture": "fixtures/167_semantic_segments_crud_and_mbql_expansion.json"
+    },
+    {
+      "id": "168_semantic_metrics_net_arr_gross_margin_churn",
+      "category": "Semantic Metrics Layer",
+      "description": "Governed Metrics (Net ARR, Gross Margin %, 30-Day Churn Rate) with compound arithmetic & filter pushdown executed live on SQLite",
+      "fixture": "fixtures/168_semantic_metrics_net_arr_gross_margin_churn.json"
+    },
+    {
+      "id": "169_semantic_metrics_segments_multidialect_pg_sqlite_mysql",
+      "category": "Semantic Metrics Layer",
+      "description": "Multi-dialect (PostgreSQL, SQLite, MySQL) SQL compilation of governed Metrics & Segments with NULLIF, ROUND, and CASE WHEN",
+      "fixture": "fixtures/169_semantic_metrics_segments_multidialect_pg_sqlite_mysql.json"
+    },
+    {
+      "id": "170_semantic_metrics_and_segments_on_nested_cte_models",
+      "category": "Semantic Metrics Layer",
+      "description": "Nested Saved Model CTEs (card__<id>) using governed Segments internally and queried by outer governed Metrics",
+      "fixture": "fixtures/170_semantic_metrics_and_segments_on_nested_cte_models.json"
+    },
+    {
+      "id": "171_semantic_metrics_cycle_detection_and_depth_guard",
+      "category": "Security / Semantic Layer",
+      "description": "Cycle detection (A -> B -> A) and recursion depth guards for both governed Segments and governed Metrics",
+      "fixture": "fixtures/171_semantic_metrics_cycle_detection_and_depth_guard.json"
+    },
+    {
+      "id": "172_semantic_metrics_sandbox_and_pii_masking_zero_bypass",
+      "category": "Security / Semantic Layer",
+      "description": "Governed Metrics & Segments strictly preserve row-level sandboxes, field-level allowed_fields (403 on hidden cols) & PII masks",
+      "fixture": "fixtures/172_semantic_metrics_sandbox_and_pii_masking_zero_bypass.json"
+    },
+    {
+      "id": "173_semantic_nl_ask_metrics_and_segments_live",
+      "category": "Natural Language / Semantic Layer",
+      "description": "/api/dataset/ask natural-language questions referencing Net ARR, Gross Margin % & Active Enterprise Orders with RBAC + sandboxing",
+      "fixture": "fixtures/173_semantic_nl_ask_metrics_and_segments_live.json"
+    },
+    {
+      "id": "174_policy_simulator_table_rbac_precedence_and_trace",
+      "category": "RBAC Policy Simulator",
+      "description": "RBAC Policy Simulator table precedence (superuser bypass, exact Deny > exact Grant > wildcard '*' > default Deny) with ordered reason chain",
+      "fixture": "fixtures/174_policy_simulator_table_rbac_precedence_and_trace.json"
+    },
+    {
+      "id": "175_policy_simulator_group_whatif_sandbox_and_missing_attr",
+      "category": "RBAC Policy Simulator",
+      "description": "Policy Simulator group what-if simulation with simulated_attributes, PG $1 SQL predicate preview & fail-closed missing attribute denial",
+      "fixture": "fixtures/175_policy_simulator_group_whatif_sandbox_and_missing_attr.json"
+    },
+    {
+      "id": "176_policy_simulator_pii_masks_strictest_resolution",
+      "category": "RBAC Policy Simulator",
+      "description": "Policy Simulator strictest PII column mask resolution across multiple groups with dialect-specific SQL masking expressions",
+      "fixture": "fixtures/176_policy_simulator_pii_masks_strictest_resolution.json"
+    },
+    {
+      "id": "177_policy_simulator_card_transitive_models_and_field_violation",
+      "category": "RBAC Policy Simulator",
+      "description": "Policy Simulator on Saved Cards tracing transitive Saved Model CTEs and catching field-level sandbox violations",
+      "fixture": "fixtures/177_policy_simulator_card_transitive_models_and_field_violation.json"
+    },
+    {
+      "id": "178_policy_simulator_dashboard_multicard_breakdown",
+      "category": "RBAC Policy Simulator",
+      "description": "Policy Simulator on multi-card Dashboards returning per-card allow/deny verdicts, union of sandboxes/masks & overall verdict",
+      "fixture": "fixtures/178_policy_simulator_dashboard_multicard_breakdown.json"
+    },
+    {
+      "id": "179_policy_simulator_collection_hierarchy_and_personal_owner",
+      "category": "RBAC Policy Simulator",
+      "description": "Policy Simulator collection ancestry evaluation covering personal collection ownership isolation and child group overrides",
+      "fixture": "fixtures/179_policy_simulator_collection_hierarchy_and_personal_owner.json"
+    },
+    {
+      "id": "180_ndjson_export_streaming_deterministic_and_schema_header",
+      "category": "Streaming NDJSON Export",
+      "description": "Bounded streaming application/x-ndjson export with deterministic column order and Parquet-style __schema__ metadata header",
+      "fixture": "fixtures/180_ndjson_export_streaming_deterministic_and_schema_header.json"
+    },
+    {
+      "id": "181_ndjson_export_formula_injection_neutralization",
+      "category": "Security / NDJSON Export",
+      "description": "Spreadsheet formula injection neutralization (=, +, -, @) in streaming NDJSON export matching CSV/XLSX semantics",
+      "fixture": "fixtures/181_ndjson_export_formula_injection_neutralization.json"
+    },
+    {
+      "id": "182_ndjson_export_bounded_row_and_byte_caps_413",
+      "category": "Security / NDJSON Export",
+      "description": "NDJSON export bounded max_rows truncation metadata and hard max_bytes cap returning 413 PayloadTooLarge",
+      "fixture": "fixtures/182_ndjson_export_bounded_row_and_byte_caps_413.json"
+    },
+    {
+      "id": "183_ndjson_export_sandboxed_and_pii_masked_parity",
+      "category": "Security / NDJSON Export",
+      "description": "4-format export parity (NDJSON/CSV/JSON/XLSX) on row-sandboxed + PII-masked live SQLite datasets with zero leak",
+      "fixture": "fixtures/183_ndjson_export_sandboxed_and_pii_masked_parity.json"
+    },
+    {
+      "id": "184_detailed_health_probe_db_latency_cache_active_counts",
+      "category": "Observability / Health",
+      "description": "GET /api/health/detailed telemetry reporting DB ping latency, cache hit ratio, active query count & catalog counts with zero secret leak",
+      "fixture": "fixtures/184_detailed_health_probe_db_latency_cache_active_counts.json"
+    },
+    {
+      "id": "185_compound_agg_zero_division_and_null_safety_all_dialects",
+      "category": "Semantic Metrics Layer",
+      "description": "Zero-row and zero-denominator compound aggregation safety (NULLIF(..., 0) -> NULL) across PostgreSQL, SQLite, and MySQL",
+      "fixture": "fixtures/185_compound_agg_zero_division_and_null_safety_all_dialects.json"
+    },
+    {
+      "id": "186_e2e_pass10_semantic_simulator_ndjson_and_health",
+      "category": "E2E Pass 10",
+      "description": "End-to-end Pass 10 offline pipeline: governed Metrics & Segments -> sandboxed NL Ask -> Policy Simulator -> schema-header NDJSON -> Health",
+      "fixture": "fixtures/186_e2e_pass10_semantic_simulator_ndjson_and_health.json"
     }
   ]
 }

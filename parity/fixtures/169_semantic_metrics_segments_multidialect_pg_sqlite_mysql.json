@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_multidialect_pg_sqlite_mysql",
+  "description": "Multi-dialect (PostgreSQL, SQLite, MySQL) SQL compilation of governed Metrics & Segments with NULLIF, ROUND, and CASE WHEN"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p10_ndjson_bounded_row_and_byte_caps_413",
+  "description": "NDJSON export bounded max_rows truncation metadata and hard max_bytes cap returning 413 PayloadTooLarge"
+}

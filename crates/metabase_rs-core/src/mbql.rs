@@ -1924,7 +1924,49 @@ fn is_agg_operator(tag: &str) -> bool {
             | "cum-count"
             | "offset"
             | "aggregation-options"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "coalesce"
+            | "round"
+            | "abs"
+            | "floor"
+            | "ceil"
     )
+}
+
+fn compile_agg_operand(
+    node: &Value,
+    group_by_items: &[String],
+    scope: &QueryScope,
+    ctx: &mut CompilerCtx,
+    depth: usize,
+) -> Result<String, QueryError> {
+    if depth >= MAX_DEPTH {
+        return Err(QueryError::InvalidMbql(
+            "maximum aggregation operand nesting depth exceeded".into(),
+        ));
+    }
+    match node {
+        Value::Number(_) | Value::Null => {
+            let mut visiting = BTreeSet::new();
+            compile_value_expr(node, scope, ctx, &mut visiting, depth + 1)
+        }
+        Value::Array(arr) => {
+            let op = arr.first().and_then(Value::as_str).unwrap_or("");
+            if is_agg_operator(op) {
+                Ok(compile_aggregation_raw(node, group_by_items, scope, ctx, depth + 1)?.sql_expr)
+            } else {
+                let mut visiting = BTreeSet::new();
+                compile_value_expr(node, scope, ctx, &mut visiting, depth + 1)
+            }
+        }
+        _ => {
+            let mut visiting = BTreeSet::new();
+            compile_value_expr(node, scope, ctx, &mut visiting, depth + 1)
+        }
+    }
 }
 
 fn compile_aggregation_raw(
@@ -2178,6 +2220,101 @@ fn compile_aggregation_raw(
             Ok(CompiledAgg {
                 sql_expr,
                 alias: "offset".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "+" | "-" | "*" | "/" => {
+            let operands = arr.get(1..).unwrap_or(&[]);
+            if operands.len() < 2 {
+                return Err(QueryError::InvalidMbql(format!(
+                    "compound aggregation operator '{op}' requires at least 2 operands"
+                )));
+            }
+            let mut compiled_ops = Vec::with_capacity(operands.len());
+            for operand in operands {
+                compiled_ops.push(compile_agg_operand(
+                    operand,
+                    group_by_items,
+                    scope,
+                    ctx,
+                    depth + 1,
+                )?);
+            }
+            let sql_expr = if op == "/" {
+                let mut iter = compiled_ops.into_iter();
+                let first = iter.next().ok_or_else(|| {
+                    QueryError::InvalidMbql("division aggregation missing first operand".into())
+                })?;
+                let mut acc = ctx.float_cast(&first);
+                for next in iter {
+                    acc = format!("({acc} / NULLIF({next}, 0))");
+                }
+                acc
+            } else {
+                format!("({})", compiled_ops.join(&format!(" {op} ")))
+            };
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: "metric".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "coalesce" => {
+            let operands = arr.get(1..).unwrap_or(&[]);
+            if operands.len() < 2 {
+                return Err(QueryError::InvalidMbql(
+                    "coalesce aggregation requires at least 2 operands".into(),
+                ));
+            }
+            let mut compiled_ops = Vec::with_capacity(operands.len());
+            for operand in operands {
+                compiled_ops.push(compile_agg_operand(
+                    operand,
+                    group_by_items,
+                    scope,
+                    ctx,
+                    depth + 1,
+                )?);
+            }
+            Ok(CompiledAgg {
+                sql_expr: format!("COALESCE({})", compiled_ops.join(", ")),
+                alias: "metric".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "abs" | "floor" | "ceil" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql(format!("'{op}' aggregation requires 1 operand"))
+            })?;
+            let arg_sql = compile_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let fn_name = match op {
+                "abs" => "ABS",
+                "floor" => "FLOOR",
+                _ => "CEIL",
+            };
+            Ok(CompiledAgg {
+                sql_expr: format!("{fn_name}({arg_sql})"),
+                alias: "metric".to_string(),
+                raw_node: node.clone(),
+            })
+        }
+        "round" => {
+            let arg = arr.get(1).ok_or_else(|| {
+                QueryError::InvalidMbql("'round' aggregation requires at least 1 operand".into())
+            })?;
+            let arg_sql = compile_agg_operand(arg, group_by_items, scope, ctx, depth + 1)?;
+            let sql_expr = if let Some(digits) = arr.get(2) {
+                let d_sql = compile_agg_operand(digits, group_by_items, scope, ctx, depth + 1)?;
+                match ctx.dialect {
+                    Dialect::Postgres => format!("ROUND(CAST({arg_sql} AS NUMERIC), {d_sql})"),
+                    Dialect::Sqlite | Dialect::Mysql => format!("ROUND({arg_sql}, {d_sql})"),
+                }
+            } else {
+                format!("ROUND({arg_sql})")
+            };
+            Ok(CompiledAgg {
+                sql_expr,
+                alias: "metric".to_string(),
                 raw_node: node.clone(),
             })
         }

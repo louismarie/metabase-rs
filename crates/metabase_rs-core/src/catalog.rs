@@ -17,6 +17,12 @@ use crate::mbql::{
     compile_mbql_with_ctes_and_masks, compile_pivot_mbql_with_ctes_and_masks, extract_mbql_tables,
     resolve_mbql_ids, ModelCte, ModelCteSource,
 };
+use crate::metrics_layer::{
+    expand_semantic_mbql_with_model_tables, validate_and_normalize_metric_definition,
+    validate_and_normalize_segment_definition, validate_semantic_name,
+    validate_semantic_table_name, CreateMetricInput, CreateSegmentInput, ExpandedSemanticQuery,
+    MetricRecord, SegmentRecord, UpdateMetricInput, UpdateSegmentInput,
+};
 use crate::model_persistence::{persisted_view_supports_sandboxes, PersistedModelRecord};
 use crate::native::compile_native_sql_with_offset;
 use crate::postgres_driver::{PostgresConfig, PostgresDriver};
@@ -600,6 +606,34 @@ impl Catalog {
                 );
                 CREATE INDEX IF NOT EXISTS idx_entity_revisions_lookup
                     ON entity_revisions (entity_type, entity_id, revision_number DESC);
+
+                CREATE TABLE IF NOT EXISTS semantic_segments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    table_name TEXT NOT NULL,
+                    definition_json TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(database_id, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS semantic_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    database_id INTEGER NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                    table_name TEXT NOT NULL,
+                    definition_json TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(database_id, name)
+                );
 
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (1, 'All Users');
                 INSERT OR IGNORE INTO permission_groups (id, name) VALUES (2, 'Administrators');
@@ -4113,7 +4147,14 @@ impl Catalog {
 
                 match body {
                     ParsedModelBody::Mbql(model_mbql) => {
-                        let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
+                        let expanded_model = self.expand_semantics_for_database(
+                            database_id,
+                            &model_mbql,
+                            &transitive_tables_by_cte,
+                        )?;
+                        let resolved_model =
+                            resolve_mbql_ids(&expanded_model.query, &table_ids, &field_ids);
+                        let sandboxed_model = apply_mbql_sandboxes(&resolved_model, &sandboxes)?;
                         model_ctes.push(ModelCte {
                             name: cte_name,
                             source: ModelCteSource::Mbql(sandboxed_model),
@@ -4160,8 +4201,17 @@ impl Catalog {
                 }
             }
 
-            // 5. Apply sandboxes to outer query + transitive field-level enforcement across models.
-            let sandboxed_query = apply_mbql_sandboxes(&resolved, &sandboxes)?;
+            // 5. Expand governed Semantic Metrics & Segments BEFORE sandboxing so every column
+            //    introduced by a metric or segment is strictly subject to row/field sandboxes & PII masks.
+            let expanded_outer = self.expand_semantics_for_database(
+                database_id,
+                &resolved,
+                &transitive_tables_by_cte,
+            )?;
+            let semantic_resolved = resolve_mbql_ids(&expanded_outer.query, &table_ids, &field_ids);
+
+            // 6. Apply sandboxes to outer query + transitive field-level enforcement across models.
+            let sandboxed_query = apply_mbql_sandboxes(&semantic_resolved, &sandboxes)?;
             if !model_ctes.is_empty() && !sandboxes.is_empty() {
                 validate_transitive_model_disallowed_fields(
                     &sandboxed_query,
@@ -4170,7 +4220,7 @@ impl Catalog {
                 )?;
             }
 
-            // 6. Compile outer query + masked physical CTEs + model CTEs in a single pass.
+            // 7. Compile outer query + masked physical CTEs + model CTEs in a single pass.
             let compiled = compile_mbql_with_ctes_and_masks(
                 &sandboxed_query,
                 dialect,
@@ -4396,7 +4446,14 @@ impl Catalog {
 
             match body {
                 ParsedPivotModel::Mbql(model_mbql) => {
-                    let sandboxed_model = apply_mbql_sandboxes(&model_mbql, &sandboxes)?;
+                    let expanded_model = self.expand_semantics_for_database(
+                        database_id,
+                        &model_mbql,
+                        &transitive_tables_by_cte,
+                    )?;
+                    let resolved_model =
+                        resolve_mbql_ids(&expanded_model.query, &table_ids, &field_ids);
+                    let sandboxed_model = apply_mbql_sandboxes(&resolved_model, &sandboxes)?;
                     model_ctes.push(ModelCte {
                         name: cte_name,
                         source: ModelCteSource::Mbql(sandboxed_model),
@@ -4443,7 +4500,10 @@ impl Catalog {
             }
         }
 
-        let sandboxed_query = apply_mbql_sandboxes(&resolved, &sandboxes)?;
+        let expanded_outer =
+            self.expand_semantics_for_database(database_id, &resolved, &transitive_tables_by_cte)?;
+        let semantic_resolved = resolve_mbql_ids(&expanded_outer.query, &table_ids, &field_ids);
+        let sandboxed_query = apply_mbql_sandboxes(&semantic_resolved, &sandboxes)?;
         if !model_ctes.is_empty() && !sandboxes.is_empty() {
             validate_transitive_model_disallowed_fields(&sandboxed_query, &table_cols, &sandboxes)?;
         }
@@ -5480,6 +5540,560 @@ impl Catalog {
         }
         Ok(out)
     }
+
+    // -------------------------------------------------------------------------
+    // Governed Semantic Segments & Metrics Layer
+    // -------------------------------------------------------------------------
+
+    fn resolve_semantic_table(
+        &self,
+        database_id: Option<i64>,
+        table_name: Option<&str>,
+        table_id: Option<i64>,
+    ) -> Result<(i64, String), QueryError> {
+        if let Some(tid) = table_id {
+            let tbl = self.get_table_metadata(tid)?;
+            if let Some(db_id) = database_id {
+                if db_id != tbl.db_id {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "table_id {tid} belongs to database {}, not {db_id}",
+                        tbl.db_id
+                    )));
+                }
+            }
+            return Ok((tbl.db_id, tbl.name));
+        }
+        let db_id = database_id.ok_or_else(|| {
+            QueryError::InvalidMbql("database_id (or table_id) is required".into())
+        })?;
+        // Verify database exists.
+        let _ = self.get_database(db_id)?;
+        let raw_table = table_name.ok_or_else(|| {
+            QueryError::InvalidMbql("table_name (or table_id) is required".into())
+        })?;
+        let clean = validate_semantic_table_name(raw_table)?;
+        Ok((db_id, clean))
+    }
+
+    pub fn create_segment(
+        &self,
+        input: &CreateSegmentInput,
+        creator_id: Option<i64>,
+    ) -> Result<SegmentRecord, QueryError> {
+        let name = validate_semantic_name(&input.name, "segment")?;
+        let (db_id, table_name) = self.resolve_semantic_table(
+            input.database_id,
+            input.table_name.as_deref(),
+            input.table_id,
+        )?;
+        let normalized_def = validate_and_normalize_segment_definition(&input.definition)?;
+        let def_json = serde_json::to_string(&normalized_def)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO semantic_segments
+                 (name, description, database_id, table_name, definition_json, archived, creator_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7)",
+                params![name, input.description, db_id, table_name, def_json, creator_id, now],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    QueryError::Conflict(format!(
+                        "segment '{name}' already exists on database {db_id}"
+                    ))
+                } else {
+                    QueryError::Database(msg)
+                }
+            })?;
+        let id = self.conn.last_insert_rowid();
+        self.get_segment(id)
+    }
+
+    pub fn get_segment(&self, id: i64) -> Result<SegmentRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_segments WHERE id = ?1",
+                params![id],
+                row_to_segment,
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("segment {id} not found")))
+    }
+
+    pub fn get_segment_by_name(
+        &self,
+        database_id: i64,
+        name: &str,
+    ) -> Result<SegmentRecord, QueryError> {
+        let trimmed = name.trim();
+        self.conn
+            .query_row(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_segments
+                 WHERE database_id = ?1 AND lower(name) = lower(?2)",
+                params![database_id, trimmed],
+                row_to_segment,
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| {
+                QueryError::NotFound(format!(
+                    "segment '{trimmed}' not found on database {database_id}"
+                ))
+            })
+    }
+
+    pub fn list_segments(
+        &self,
+        database_id: Option<i64>,
+        table_name: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SegmentRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_segments
+                 WHERE (?1 IS NULL OR database_id = ?1)
+                   AND (?2 IS NULL OR lower(table_name) = lower(?2))
+                   AND (?3 = 1 OR archived = 0)
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    database_id,
+                    table_name,
+                    if include_archived { 1 } else { 0 }
+                ],
+                row_to_segment,
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_segment(
+        &self,
+        id: i64,
+        input: &UpdateSegmentInput,
+    ) -> Result<SegmentRecord, QueryError> {
+        let current = self.get_segment(id)?;
+        let new_name = match &input.name {
+            Some(n) => validate_semantic_name(n, "segment")?,
+            None => current.name,
+        };
+        let new_desc = match &input.description {
+            Some(d) => d.clone(),
+            None => current.description,
+        };
+        let new_table = match &input.table_name {
+            Some(t) => validate_semantic_table_name(t)?,
+            None => current.table_name,
+        };
+        let new_def = match &input.definition {
+            Some(d) => validate_and_normalize_segment_definition(d)?,
+            None => current.definition,
+        };
+        let new_archived = input.archived.unwrap_or(current.archived);
+        let def_json = serde_json::to_string(&new_def)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE semantic_segments
+                 SET name = ?1, description = ?2, table_name = ?3, definition_json = ?4,
+                     archived = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    new_name,
+                    new_desc,
+                    new_table,
+                    def_json,
+                    if new_archived { 1 } else { 0 },
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    QueryError::Conflict(format!("segment '{new_name}' already exists"))
+                } else {
+                    QueryError::Database(msg)
+                }
+            })?;
+        self.get_segment(id)
+    }
+
+    pub fn delete_segment(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM semantic_segments WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("segment {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn create_metric(
+        &self,
+        input: &CreateMetricInput,
+        creator_id: Option<i64>,
+    ) -> Result<MetricRecord, QueryError> {
+        let name = validate_semantic_name(&input.name, "metric")?;
+        let (db_id, table_name) = self.resolve_semantic_table(
+            input.database_id,
+            input.table_name.as_deref(),
+            input.table_id,
+        )?;
+        let normalized_def = validate_and_normalize_metric_definition(&input.definition)?;
+        let def_json = serde_json::to_string(&normalized_def)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "INSERT INTO semantic_metrics
+                 (name, description, database_id, table_name, definition_json, archived, creator_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7)",
+                params![name, input.description, db_id, table_name, def_json, creator_id, now],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    QueryError::Conflict(format!(
+                        "metric '{name}' already exists on database {db_id}"
+                    ))
+                } else {
+                    QueryError::Database(msg)
+                }
+            })?;
+        let id = self.conn.last_insert_rowid();
+        self.get_metric(id)
+    }
+
+    pub fn get_metric(&self, id: i64) -> Result<MetricRecord, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_metrics WHERE id = ?1",
+                params![id],
+                row_to_metric,
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("metric {id} not found")))
+    }
+
+    pub fn get_metric_by_name(
+        &self,
+        database_id: i64,
+        name: &str,
+    ) -> Result<MetricRecord, QueryError> {
+        let trimmed = name.trim();
+        self.conn
+            .query_row(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_metrics
+                 WHERE database_id = ?1 AND lower(name) = lower(?2)",
+                params![database_id, trimmed],
+                row_to_metric,
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| {
+                QueryError::NotFound(format!(
+                    "metric '{trimmed}' not found on database {database_id}"
+                ))
+            })
+    }
+
+    pub fn list_metrics(
+        &self,
+        database_id: Option<i64>,
+        table_name: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<MetricRecord>, QueryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, description, database_id, table_name, definition_json,
+                        archived, creator_id, created_at, updated_at
+                 FROM semantic_metrics
+                 WHERE (?1 IS NULL OR database_id = ?1)
+                   AND (?2 IS NULL OR lower(table_name) = lower(?2))
+                   AND (?3 = 1 OR archived = 0)
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    database_id,
+                    table_name,
+                    if include_archived { 1 } else { 0 }
+                ],
+                row_to_metric,
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_metric(
+        &self,
+        id: i64,
+        input: &UpdateMetricInput,
+    ) -> Result<MetricRecord, QueryError> {
+        let current = self.get_metric(id)?;
+        let new_name = match &input.name {
+            Some(n) => validate_semantic_name(n, "metric")?,
+            None => current.name,
+        };
+        let new_desc = match &input.description {
+            Some(d) => d.clone(),
+            None => current.description,
+        };
+        let new_table = match &input.table_name {
+            Some(t) => validate_semantic_table_name(t)?,
+            None => current.table_name,
+        };
+        let new_def = match &input.definition {
+            Some(d) => validate_and_normalize_metric_definition(d)?,
+            None => current.definition,
+        };
+        let new_archived = input.archived.unwrap_or(current.archived);
+        let def_json = serde_json::to_string(&new_def)
+            .map_err(|e| QueryError::Serialization(e.to_string()))?;
+        let now = now_unix_secs();
+
+        self.conn
+            .execute(
+                "UPDATE semantic_metrics
+                 SET name = ?1, description = ?2, table_name = ?3, definition_json = ?4,
+                     archived = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![
+                    new_name,
+                    new_desc,
+                    new_table,
+                    def_json,
+                    if new_archived { 1 } else { 0 },
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    QueryError::Conflict(format!("metric '{new_name}' already exists"))
+                } else {
+                    QueryError::Database(msg)
+                }
+            })?;
+        self.get_metric(id)
+    }
+
+    pub fn delete_metric(&self, id: i64) -> Result<(), QueryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM semantic_metrics WHERE id = ?1", params![id])
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        if affected == 0 {
+            return Err(QueryError::NotFound(format!("metric {id} not found")));
+        }
+        Ok(())
+    }
+
+    /// Expand all governed `["segment", ...]` and `["metric", ...]` references for `database_id`.
+    pub fn expand_semantics_for_database(
+        &self,
+        database_id: i64,
+        mbql: &Value,
+        model_underlying_tables: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<ExpandedSemanticQuery, QueryError> {
+        let segments = self.list_segments(Some(database_id), None, true)?;
+        let metrics = self.list_metrics(Some(database_id), None, true)?;
+        expand_semantic_mbql_with_model_tables(mbql, &segments, &metrics, model_underlying_tables)
+    }
+
+    // -------------------------------------------------------------------------
+    // Introspection Helpers for Policy Simulator & Detailed Health
+    // -------------------------------------------------------------------------
+
+    pub fn get_group(&self, group_id: i64) -> Result<PermissionGroup, QueryError> {
+        self.conn
+            .query_row(
+                "SELECT id, name FROM permission_groups WHERE id = ?1",
+                params![group_id],
+                |r| {
+                    Ok(PermissionGroup {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?
+            .ok_or_else(|| QueryError::NotFound(format!("permission group {group_id} not found")))
+    }
+
+    /// Return explicit table permission rule for `(group_id, database_id, table_name)` if configured.
+    pub fn get_explicit_table_permission(
+        &self,
+        group_id: i64,
+        database_id: i64,
+        table_name: &str,
+    ) -> Result<Option<PermissionLevel>, QueryError> {
+        let norm_table = table_name.trim().to_ascii_lowercase();
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT access FROM table_permissions
+                 WHERE group_id = ?1 AND database_id = ?2 AND table_name = ?3",
+                params![group_id, database_id, norm_table],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        match row {
+            Some(s) => Ok(Some(PermissionLevel::from_str_level(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Return all sandbox policies matching `(group_ids, database_id, tables)` without requiring
+    /// user attributes yet (used by the RBAC & Sandbox Policy Simulator to report missing attributes).
+    pub fn matching_sandbox_policies(
+        &self,
+        group_ids: &[i64],
+        database_id: i64,
+        tables: &BTreeSet<String>,
+    ) -> Result<Vec<TableSandboxPolicy>, QueryError> {
+        let all = self.list_table_sandboxes(Some(database_id))?;
+        let tables_lower: BTreeSet<String> = tables
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let group_set: BTreeSet<i64> = group_ids.iter().copied().collect();
+        let mut matched: Vec<TableSandboxPolicy> = all
+            .into_iter()
+            .filter(|p| {
+                group_set.contains(&p.group_id)
+                    && tables_lower.contains(&p.table_name.trim().to_ascii_lowercase())
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            a.table_name
+                .cmp(&b.table_name)
+                .then_with(|| a.group_id.cmp(&b.group_id))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+        });
+        Ok(matched)
+    }
+
+    /// Return resolved column masking policies for `(group_ids, database_id, tables)`.
+    pub fn active_masks_for_groups(
+        &self,
+        group_ids: &[i64],
+        database_id: i64,
+        tables: &BTreeSet<String>,
+    ) -> Result<Vec<ActiveColumnMask>, QueryError> {
+        if group_ids.is_empty() || tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tables_lower: BTreeSet<String> = tables
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .collect();
+        let group_set: BTreeSet<i64> = group_ids.iter().copied().collect();
+        let matched: Vec<ColumnMaskingPolicy> = self
+            .list_column_masking_policies(Some(database_id))?
+            .into_iter()
+            .filter(|p| {
+                group_set.contains(&p.group_id)
+                    && tables_lower.contains(&p.table_name.trim().to_ascii_lowercase())
+            })
+            .collect();
+        Ok(resolve_strictest_masks(&matched))
+    }
+
+    /// Summary entity counts for `/api/health/detailed`.
+    pub fn entity_counts(&self) -> Result<BTreeMap<String, i64>, QueryError> {
+        let mut counts = BTreeMap::new();
+        for (label, table) in [
+            ("databases", "databases"),
+            ("tables", "tables"),
+            ("users", "users"),
+            ("cards", "cards"),
+            ("dashboards", "dashboards"),
+            ("alerts", "alerts"),
+            ("snippets", "sql_snippets"),
+            ("segments", "semantic_segments"),
+            ("metrics", "semantic_metrics"),
+        ] {
+            let count: i64 = self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            counts.insert(label.to_string(), count);
+        }
+        Ok(counts)
+    }
+}
+
+fn row_to_segment(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentRecord> {
+    let def_str: String = r.get(5)?;
+    let archived_int: i64 = r.get(6)?;
+    Ok(SegmentRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        database_id: r.get(3)?,
+        table_name: r.get(4)?,
+        definition: serde_json::from_str(&def_str).unwrap_or_else(|_| json!({})),
+        archived: archived_int != 0,
+        creator_id: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn row_to_metric(r: &rusqlite::Row<'_>) -> rusqlite::Result<MetricRecord> {
+    let def_str: String = r.get(5)?;
+    let archived_int: i64 = r.get(6)?;
+    Ok(MetricRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        database_id: r.get(3)?,
+        table_name: r.get(4)?,
+        definition: serde_json::from_str(&def_str).unwrap_or_else(|_| json!({})),
+        archived: archived_int != 0,
+        creator_id: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
 }
 
 /// Apply dashboard-level or card-execution `parameters` onto a card's `dataset_query`, honoring

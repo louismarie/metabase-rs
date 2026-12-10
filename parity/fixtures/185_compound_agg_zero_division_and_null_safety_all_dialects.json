@@ -1,0 +1,4 @@
+{
+  "kind": "p10_compound_agg_zero_division_all_dialects",
+  "description": "Zero-row and zero-denominator compound aggregation safety (NULLIF(..., 0) -> NULL) across PostgreSQL, SQLite, and MySQL"
+}

@@ -3801,3 +3801,382 @@ fn test_pass8_http_pii_masking_federation_nl_ask_and_revisions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pass10_http_semantic_metrics_policy_simulator_ndjson_and_detailed_health() {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("metabase_rs_pass10_http_{ts}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("analytics.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+
+    {
+        let eng = SqliteEngine::open(&db_path).expect("open sqlite");
+        eng.execute_batch(
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY, tenant_id TEXT, name TEXT, email TEXT, tier TEXT, is_active INTEGER);
+             CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT, status TEXT, revenue REAL, cost REAL, note TEXT);
+             INSERT INTO customers VALUES
+                (1, 'acme',   'Acme Corp',   'ops@acme.io',       'enterprise', 1),
+                (2, 'acme',   'Acme Labs',   'billing@acme.io',   'pro',        1),
+                (3, 'globex', 'Globex GmbH', 'finance@globex.de', 'enterprise', 1);
+             INSERT INTO orders VALUES
+                (101, 'acme',   'paid',     400.0, 120.0, '=CMD|calc!A0'),
+                (102, 'acme',   'refunded', 100.0,  30.0, 'refund'),
+                (103, 'globex', 'paid',     800.0, 240.0, '+SUM(A1:A2)');",
+        )
+        .expect("seed");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@metabase.local",
+            "--admin-password",
+            "metabase",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    let admin_login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "metabase"})),
+    );
+    assert_eq!(admin_login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&admin_login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Create sandboxed Acme analyst user
+    let grp_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/permissions/group",
+            Some(&admin_tok),
+            Some(&json!({"name": "Acme Analysts P10"})),
+        )
+        .body,
+    )
+    .expect("grp")["id"]
+        .as_i64()
+        .expect("gid");
+    let user_id = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/user",
+            Some(&admin_tok),
+            Some(&json!({
+                "email": "alice@acme.io",
+                "first_name": "Alice",
+                "last_name": "P10",
+                "password": "alice-password-123",
+                "is_superuser": false,
+                "group_ids": [grp_id]
+            })),
+        )
+        .body,
+    )
+    .expect("user")["id"]
+        .as_i64()
+        .expect("uid");
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            &format!("/api/user/{user_id}/attributes"),
+            Some(&admin_tok),
+            Some(&json!({"attributes": {"tenant_id": "acme"}})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "orders", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "customers", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id"
+            })),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/masking",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "customers",
+                "column_name": "email",
+                "strategy": "email_mask"
+            })),
+        )
+        .status,
+        200
+    );
+    let alice_login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "alice@acme.io", "password": "alice-password-123"})),
+    );
+    assert_eq!(alice_login.status, 200);
+    let alice_tok = serde_json::from_slice::<Value>(&alice_login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 1. Governed Segment & Metric CRUD (`POST`/`GET /api/segment`, `/api/metric`) + Admin RBAC (non-admin -> 403)
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/metric",
+            Some(&alice_tok),
+            Some(&json!({"name": "Illegal", "table_name": "orders", "definition": {"aggregation": ["count"]}})),
+        )
+        .status,
+        403
+    );
+
+    let seg_resp = http_call(
+        port,
+        "POST",
+        "/api/segment",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Active Enterprise Customers",
+            "table_name": "customers",
+            "definition": {"filter": ["and", ["=", ["field", "is_active"], 1], ["=", ["field", "tier"], "enterprise"]]}
+        })),
+    );
+    assert_eq!(seg_resp.status, 200);
+    let seg_id = serde_json::from_slice::<Value>(&seg_resp.body).expect("seg")["id"]
+        .as_i64()
+        .expect("sid");
+
+    let met_resp = http_call(
+        port,
+        "POST",
+        "/api/metric",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Net ARR",
+            "table_name": "orders",
+            "definition": {
+                "aggregation": [
+                    "-",
+                    ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                    ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "refunded"]]
+                ]
+            }
+        })),
+    );
+    assert_eq!(met_resp.status, 200);
+    let met_id = serde_json::from_slice::<Value>(&met_resp.body).expect("met")["id"]
+        .as_i64()
+        .expect("mid");
+
+    assert_eq!(
+        http_call(port, "GET", "/api/metric", Some(&alice_tok), None).status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "GET",
+            &format!("/api/segment/{seg_id}"),
+            Some(&alice_tok),
+            None
+        )
+        .status,
+        200
+    );
+
+    // 2. Query governed Metric via `/api/dataset` (admin sees 1100, sandboxed Alice sees 300)
+    let met_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {"source-table": "orders", "aggregation": [["metric", met_id]]}
+    });
+    let r_admin = http_call(port, "POST", "/api/dataset", Some(&admin_tok), Some(&met_q));
+    assert_eq!(r_admin.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_admin.body).expect("ra")["data"]["rows"][0][0],
+        json!(1100.0)
+    );
+    let r_alice = http_call(port, "POST", "/api/dataset", Some(&alice_tok), Some(&met_q));
+    assert_eq!(r_alice.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_alice.body).expect("ral")["data"]["rows"][0][0],
+        json!(300.0)
+    );
+
+    // 3. Natural-language `/api/dataset/ask` with governed Metric under Alice's sandbox
+    let ask_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/ask",
+        Some(&alice_tok),
+        Some(&json!({"database": 1, "question": "Net ARR by tenant_id"})),
+    );
+    assert_eq!(ask_resp.status, 200);
+    let ask_json: Value = serde_json::from_slice(&ask_resp.body).expect("ask");
+    assert_eq!(
+        ask_json["dataset"]["data"]["rows"],
+        json!([["acme", 300.0]])
+    );
+
+    // 4. `POST /api/permissions/simulate` (non-admin -> 403; admin -> full trace + sandbox + mask!)
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/permissions/simulate",
+            Some(&alice_tok),
+            Some(&json!({"user_id": user_id, "database_id": 1, "table_name": "orders"})),
+        )
+        .status,
+        403
+    );
+    let sim_resp = http_call(
+        port,
+        "POST",
+        "/api/permissions/simulate",
+        Some(&admin_tok),
+        Some(&json!({"user_id": user_id, "database_id": 1, "table_name": "orders"})),
+    );
+    assert_eq!(sim_resp.status, 200);
+    let sim_json: Value = serde_json::from_slice(&sim_resp.body).expect("sim");
+    assert_eq!(sim_json["allowed"], json!(true));
+    assert_eq!(
+        sim_json["injected_sandboxes"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(!sim_json["reason_chain"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .is_empty());
+
+    // 5. Streaming NDJSON export (`POST /api/dataset/export/ndjson`) with formula defense, schema header & 413 cap
+    let nd_resp = http_call(
+        port,
+        "POST",
+        "/api/dataset/export/ndjson?schema=true&max_rows=1",
+        Some(&alice_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {"source-table": "orders", "fields": [["field", "id"], ["field", "note"]], "order-by": [["asc", ["field", "id"]]]}
+        })),
+    );
+    assert_eq!(nd_resp.status, 200);
+    let nd_text = String::from_utf8(nd_resp.body).expect("utf8");
+    let nd_lines: Vec<&str> = nd_text.lines().collect();
+    assert_eq!(nd_lines.len(), 2);
+    assert!(nd_lines[0].contains("__schema__"));
+    assert!(nd_lines[1].contains("'=CMD|calc!A0"));
+    assert_eq!(
+        nd_resp
+            .headers
+            .get("x-metabase-truncated")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Byte cap exceeded -> 413 Payload Too Large
+    let nd_413 = http_call(
+        port,
+        "POST",
+        "/api/dataset/export/ndjson?max_bytes=12",
+        Some(&alice_tok),
+        Some(&json!({
+            "database": 1,
+            "type": "query",
+            "query": {"source-table": "orders", "fields": [["field", "id"], ["field", "note"]]}
+        })),
+    );
+    assert_eq!(nd_413.status, 413);
+
+    // 6. `GET /api/health/detailed` reports DB latency, cache stats, active queries & entity counts
+    let health = http_call(port, "GET", "/api/health/detailed", None, None);
+    assert_eq!(health.status, 200);
+    let h_json: Value = serde_json::from_slice(&health.body).expect("health");
+    assert_eq!(h_json["status"], json!("ok"));
+    assert_eq!(h_json["databases"][0]["status"], json!("ok"));
+    assert!(h_json["databases"][0]["latency_ms"].as_f64().is_some());
+    assert_eq!(h_json["active_queries"]["count"], json!(0));
+    assert_eq!(h_json["catalog_counts"]["metrics"], json!(1));
+    assert_eq!(h_json["catalog_counts"]["segments"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

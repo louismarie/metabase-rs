@@ -1,0 +1,4 @@
+{
+  "kind": "p10_policy_sim_group_whatif_and_missing_attr",
+  "description": "Policy Simulator group what-if simulation with simulated_attributes, PG $1 SQL predicate preview & fail-closed missing attribute denial"
+}

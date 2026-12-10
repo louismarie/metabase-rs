@@ -3,26 +3,30 @@ use metabase_rs_core::{
     apply_parameters_to_dataset_query, apply_parameters_with_defs, ask_question_with_driver,
     build_drill_through_query, build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
     compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at,
-    execute_federated_query, extract_pivot_axes_from_request, generate_session_token,
-    generate_xray_dashboard, get_collection_permission_graph, hash_session_token, infer_chart_type,
-    ingest_csv_postgres, ingest_csv_sqlite, notification_audit_summary, now_unix_secs,
-    params_for_dashcard, parse_and_infer_csv, persist_model_postgres, persist_model_sqlite,
-    refresh_model_postgres, refresh_model_sqlite, render_dataset_svg, resolve_embed_params,
-    resolve_embed_user, sign_embed_token, unpersist_model_postgres, unpersist_model_sqlite,
+    dataset_to_ndjson_with_options, dataset_to_xlsx, embed_params_to_supplied_list, evaluate_alert,
+    evaluate_alert_at, execute_federated_query, extract_pivot_axes_from_request,
+    generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
+    hash_session_token, infer_chart_type, ingest_csv_postgres, ingest_csv_sqlite,
+    notification_audit_summary, now_unix_secs, params_for_dashcard, parse_and_infer_csv,
+    persist_model_postgres, persist_model_sqlite, refresh_model_postgres, refresh_model_sqlite,
+    render_dataset_svg, resolve_embed_params, resolve_embed_user, sign_embed_token,
+    simulate_policy_access, unpersist_model_postgres, unpersist_model_sqlite,
     update_collection_permission_graph, validate_json_nesting_depth, validate_query_id,
     validate_statement_timeout_ms, verify_embed_token_for_card, verify_embed_token_for_dashboard,
-    ActiveQueryRegistry, AddDashcardInput, AlertChannelType, AskDatasetRequest, Catalog,
-    ChartOptions, ChartTheme, ChartType, ColumnMaskingPolicy, CreateAlertInput, CreateCardInput,
-    CreateDashboardInput, CreateSnippetInput, CronSchedule, CrossFilterSelection, CsvUploadLimits,
-    DashboardExecutionResponse, DashcardExecutionResult, DatabaseRecord, DatasetResponse, Dialect,
-    DrillThroughAction, EmbedResource, EmbedTokenClaims, EmbeddedCardExecutionResponse,
-    FederatedQueryRequest, HttpWebhookSink, MaskingStrategy, MetricsRegistry, NotificationSink,
-    PermissionLevel, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache, QueryDriver,
-    QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput, ScheduledAlertRun,
-    SqliteEngine, TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput,
-    UpdatePermissionGraphInput, UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID,
-    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH,
+    ActiveQueriesHealthSummary, ActiveQueryRegistry, AddDashcardInput, AlertChannelType,
+    AskDatasetRequest, CacheHealthSummary, Catalog, ChartOptions, ChartTheme, ChartType,
+    ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
+    CreateMetricInput, CreateSegmentInput, CreateSnippetInput, CronSchedule, CrossFilterSelection,
+    CsvUploadLimits, DashboardExecutionResponse, DashcardExecutionResult, DatabaseHealthProbe,
+    DatabaseRecord, DatasetResponse, DetailedHealthReport, Dialect, DrillThroughAction,
+    EmbedResource, EmbedTokenClaims, EmbeddedCardExecutionResponse, FederatedQueryRequest,
+    HttpWebhookSink, MaskingStrategy, MetricsRegistry, NdjsonExportOptions, NotificationSink,
+    PermissionLevel, PolicySimulationRequest, PostgresConfig, PostgresDriver, PreparedQuery,
+    QueryCache, QueryDriver, QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput,
+    ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput,
+    UpdateMetricInput, UpdatePermissionGraphInput, UpdateSegmentInput, UpdateSnippetInput,
+    UserRecord, ADMIN_GROUP_ID, DEFAULT_NDJSON_MAX_BYTES, DEFAULT_NDJSON_MAX_ROWS,
+    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH, MAX_NDJSON_ROWS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -159,6 +163,7 @@ pub struct ServerState {
     pub default_db_id: i64,
     pub require_auth: bool,
     pub embedding_secret_key: String,
+    pub started_at: Instant,
 }
 
 impl ServerState {
@@ -297,6 +302,7 @@ impl ServerState {
             default_db_id: default_db_id.unwrap_or(1),
             require_auth: config.require_auth,
             embedding_secret_key,
+            started_at: Instant::now(),
         })
     }
 
@@ -728,6 +734,13 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             method_not_allowed(method, path)
         };
     }
+    if path == "/api/health/detailed" {
+        return if method == "GET" {
+            handle_detailed_health(state)
+        } else {
+            method_not_allowed(method, path)
+        };
+    }
     if path == "/metrics" {
         return if method == "GET" {
             handle_metrics(state)
@@ -763,6 +776,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("GET", ["api", "embed", "card", jwt_token, "xlsx"]) => {
             return handle_embed_card(jwt_token, req, state, DatasetExport::Xlsx);
+        }
+        ("GET", ["api", "embed", "card", jwt_token, "ndjson"]) => {
+            return handle_embed_card(jwt_token, req, state, DatasetExport::Ndjson);
         }
         ("GET", ["api", "embed", "card", jwt_token, "chart.svg"]) => {
             return handle_embed_card_svg(jwt_token, req, state);
@@ -840,6 +856,33 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         }
         ("DELETE", ["api", "permissions", "masking"]) => {
             handle_delete_masking_policy(current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "permissions", "simulate"]) => {
+            handle_simulate_permissions(current_user.as_ref(), &req.body, state)
+        }
+
+        // Governed Semantic Metrics & Segments Layer
+        ("GET", ["api", "metric"]) => handle_list_metrics(req, state),
+        ("GET", ["api", "metric", id_str]) => handle_get_metric(id_str, state),
+        ("POST", ["api", "metric"]) => {
+            handle_create_metric(current_user.as_ref(), &req.body, state)
+        }
+        ("PUT", ["api", "metric", id_str]) => {
+            handle_update_metric(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("DELETE", ["api", "metric", id_str]) => {
+            handle_delete_metric(id_str, current_user.as_ref(), state)
+        }
+        ("GET", ["api", "segment"]) => handle_list_segments(req, state),
+        ("GET", ["api", "segment", id_str]) => handle_get_segment(id_str, state),
+        ("POST", ["api", "segment"]) => {
+            handle_create_segment(current_user.as_ref(), &req.body, state)
+        }
+        ("PUT", ["api", "segment", id_str]) => {
+            handle_update_segment(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("DELETE", ["api", "segment", id_str]) => {
+            handle_delete_segment(id_str, current_user.as_ref(), state)
         }
 
         // Collections
@@ -920,6 +963,13 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             &req.body,
             state,
             DatasetExport::Xlsx,
+        ),
+        ("POST", ["api", "card", id_str, "query", "ndjson"]) => handle_card_query(
+            id_str,
+            current_user.as_ref(),
+            &req.body,
+            state,
+            DatasetExport::Ndjson,
         ),
         ("GET", ["api", "card", id_str, "chart.svg"]) => {
             handle_card_chart_svg(id_str, current_user.as_ref(), req, state)
@@ -1008,7 +1058,7 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Contract)
         }
         ("POST", ["api", "dataset", "compile"]) => {
-            handle_compile_dataset(current_user.as_ref(), &req.body)
+            handle_compile_dataset(current_user.as_ref(), &req.body, state)
         }
         ("GET", ["api", "dataset", "active"]) => {
             handle_list_active_queries(current_user.as_ref(), state)
@@ -1043,6 +1093,9 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("POST", ["api", "dataset", "xlsx"]) => {
             execute_http_dataset(current_user.as_ref(), req, state, DatasetExport::Xlsx)
         }
+        ("POST", ["api", "dataset", "export", "ndjson"] | ["api", "dataset", "ndjson"]) => {
+            handle_export_ndjson(current_user.as_ref(), req, state)
+        }
 
         // Cache metrics & explicit invalidation
         ("GET", ["api", "cache", "stats"]) => {
@@ -1067,9 +1120,12 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             handle_invalidate_cache(current_user.as_ref(), &req.body, state)
         }
 
-        (_, ["api", "dataset"] | ["api", "dataset", "json" | "csv" | "xlsx"]) => {
-            method_not_allowed(method, path)
-        }
+        (
+            _,
+            ["api", "dataset"]
+            | ["api", "dataset", "json" | "csv" | "xlsx" | "ndjson"]
+            | ["api", "dataset", "export", "ndjson"],
+        ) => method_not_allowed(method, path),
         _ => HttpResponse::json(
             404,
             "Not Found",
@@ -3854,6 +3910,7 @@ enum DatasetExport {
     Json,
     Csv,
     Xlsx,
+    Ndjson,
 }
 
 fn execute_http_dataset(
@@ -4229,12 +4286,36 @@ fn parse_chart_options_from_query(
     })
 }
 
-fn handle_compile_dataset(_user: Option<&UserRecord>, body: &[u8]) -> HttpResponse {
+fn handle_compile_dataset(
+    _user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
     let req_json: Value = match parse_json_body(body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let target = req_json.get("mbql").unwrap_or(&req_json);
+    let raw_target = req_json.get("mbql").unwrap_or(&req_json);
+    let expanded_buf;
+    let target = if let Some(db_id) = req_json
+        .get("database")
+        .or_else(|| raw_target.get("database"))
+        .and_then(Value::as_i64)
+    {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        match catalog.expand_semantics_for_database(db_id, raw_target, &BTreeMap::new()) {
+            Ok(exp) => {
+                expanded_buf = exp.query;
+                &expanded_buf
+            }
+            Err(err) => return HttpResponse::from_error(err),
+        }
+    } else {
+        raw_target
+    };
     let dialect_opt = req_json
         .get("dialect")
         .and_then(Value::as_str)
@@ -4557,6 +4638,23 @@ fn format_dataset_response(dataset: &DatasetResponse, export: DatasetExport) -> 
             ),
             Err(err) => internal_error(&err.to_string()),
         },
+        DatasetExport::Ndjson => {
+            match dataset_to_ndjson_with_options(dataset, NdjsonExportOptions::default()) {
+                Ok((text, stats)) => {
+                    HttpResponse::text(200, "OK", "application/x-ndjson; charset=utf-8", text)
+                        .with_header(
+                            "Content-Disposition",
+                            "attachment; filename=\"query_result.ndjson\"",
+                        )
+                        .with_header("X-Metabase-Row-Count", stats.rows_emitted.to_string())
+                        .with_header(
+                            "X-Metabase-Truncated",
+                            if stats.truncated { "true" } else { "false" },
+                        )
+                }
+                Err(err) => HttpResponse::from_error(err),
+            }
+        }
     }
 }
 
@@ -5688,6 +5786,614 @@ fn handle_ask_dataset(user: Option<&UserRecord>, body: &[u8], state: &ServerStat
             }
             HttpResponse::from_error(err)
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pass 10: Governed Semantic Metrics & Segments, RBAC Policy Simulator,
+// Bounded Streaming NDJSON Export, and Detailed Operational Health
+// -----------------------------------------------------------------------------
+
+fn parse_bool_param(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn handle_detailed_health(state: &ServerState) -> HttpResponse {
+    let (dbs, catalog_counts) = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let dbs = match catalog.list_databases() {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let counts = catalog.entity_counts().unwrap_or_default();
+        (dbs, counts)
+    };
+
+    let mut probes = Vec::with_capacity(dbs.len());
+    let mut all_ok = true;
+    for db in dbs {
+        let t0 = Instant::now();
+        let ping_res = match db.engine.to_ascii_lowercase().as_str() {
+            "sqlite" | "sqlite3" => SqliteEngine::open(&db.path).and_then(|e| e.ping()),
+            "postgres" | "postgresql" | "pg" => PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+                .and_then(|drv| drv.ping()),
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine: {other}"
+            ))),
+        };
+        let latency_ms = (t0.elapsed().as_micros() as f64) / 1000.0;
+        match ping_res {
+            Ok(()) => probes.push(DatabaseHealthProbe {
+                id: db.id,
+                name: db.name,
+                engine: db.engine,
+                status: "ok".to_string(),
+                latency_ms,
+                error: None,
+            }),
+            Err(err) => {
+                all_ok = false;
+                probes.push(DatabaseHealthProbe {
+                    id: db.id,
+                    name: db.name,
+                    engine: db.engine,
+                    status: "degraded".to_string(),
+                    latency_ms,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    let cache_summary = state
+        .cache
+        .lock()
+        .map(|c| CacheHealthSummary::from_stats(c.stats()))
+        .unwrap_or(CacheHealthSummary {
+            entries: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
+            hit_ratio: 0.0,
+        });
+
+    let active_list = state.active_queries.list_active();
+    let max_running_ms = active_list.iter().map(|q| q.elapsed_ms).max().unwrap_or(0);
+    let report = DetailedHealthReport {
+        status: if all_ok {
+            "ok".to_string()
+        } else {
+            "degraded".to_string()
+        },
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        databases: probes,
+        cache: cache_summary,
+        active_queries: ActiveQueriesHealthSummary {
+            count: active_list.len(),
+            max_running_ms,
+        },
+        catalog_counts,
+    };
+    json_ok(&report)
+}
+
+fn handle_simulate_permissions(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let req_val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sim_req: PolicySimulationRequest = match serde_json::from_value(req_val) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid policy simulation payload: {err}")),
+    };
+    let t0 = Instant::now();
+    let result = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        simulate_policy_access(&catalog, &sim_req)
+    };
+    match result {
+        Ok(sim) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "permissions_simulate",
+                sim.target.database_id,
+                Some(&sim.target.kind),
+                sim.target
+                    .card_id
+                    .or(sim.target.dashboard_id)
+                    .or(sim.target.collection_id)
+                    .map(|id| id.to_string())
+                    .or_else(|| sim.target.table_name.clone())
+                    .as_deref(),
+                json!({
+                    "allowed": sim.allowed,
+                    "effective_permission": sim.effective_permission.as_str(),
+                    "sandboxes": sim.injected_sandboxes.len(),
+                    "masks": sim.active_masks.len(),
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&sim)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_export_ndjson(
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let req_json: Value = match parse_json_body(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let db_id = req_json
+        .get("database")
+        .and_then(Value::as_i64)
+        .unwrap_or(state.default_db_id);
+
+    let max_rows = req_json
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            req.query_params
+                .get("max_rows")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
+        .map(|n| {
+            usize::try_from(n)
+                .unwrap_or(MAX_NDJSON_ROWS)
+                .min(MAX_NDJSON_ROWS)
+        })
+        .unwrap_or(DEFAULT_NDJSON_MAX_ROWS);
+
+    let max_bytes = req_json
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            req.query_params
+                .get("max_bytes")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
+        .map(|n| {
+            usize::try_from(n)
+                .unwrap_or(DEFAULT_NDJSON_MAX_BYTES)
+                .min(DEFAULT_NDJSON_MAX_BYTES)
+        })
+        .unwrap_or(DEFAULT_NDJSON_MAX_BYTES);
+
+    let neutralize_formulas = req_json
+        .get("neutralize_formulas")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            req.query_params
+                .get("neutralize_formulas")
+                .map(|s| parse_bool_param(s))
+        })
+        .unwrap_or(true);
+
+    let include_schema_header = req_json
+        .get("include_schema_header")
+        .or_else(|| req_json.get("schema"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            req.query_params
+                .get("include_schema_header")
+                .or_else(|| req.query_params.get("schema"))
+                .map(|s| parse_bool_param(s))
+        })
+        .unwrap_or(false);
+
+    let raw_timeout = req_json
+        .get("statement_timeout_ms")
+        .or_else(|| req_json.get("timeout_ms"))
+        .and_then(Value::as_u64);
+    let effective_timeout =
+        match validate_statement_timeout_ms(raw_timeout.or(state.default_statement_timeout_ms)) {
+            Ok(ms) => ms,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+    let options = QueryExecutionOptions {
+        query_id: None,
+        statement_timeout_ms: effective_timeout,
+        read_only: true,
+        user_id: user.map(|u| u.id),
+        database_id: Some(db_id),
+    };
+
+    let (dataset, cache_status, qid) = match execute_dataset_result_with_options(
+        user,
+        db_id,
+        &req_json,
+        state,
+        &options,
+        raw_timeout.is_some(),
+    ) {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let export_opts = NdjsonExportOptions {
+        neutralize_formulas,
+        max_rows,
+        max_bytes,
+        include_schema_header,
+    };
+    match dataset_to_ndjson_with_options(&dataset, export_opts) {
+        Ok((text, stats)) => {
+            let mut resp =
+                HttpResponse::text(200, "OK", "application/x-ndjson; charset=utf-8", text)
+                    .with_header(
+                        "Content-Disposition",
+                        "attachment; filename=\"query_result.ndjson\"",
+                    )
+                    .with_header("X-Metabase-Cache", cache_status)
+                    .with_header("X-Metabase-Row-Count", stats.rows_emitted.to_string())
+                    .with_header("X-Metabase-Total-Rows", stats.total_rows.to_string())
+                    .with_header(
+                        "X-Metabase-Truncated",
+                        if stats.truncated { "true" } else { "false" },
+                    );
+            if let Some(id) = qid {
+                resp = resp.with_header("X-Metabase-Query-Id", id);
+            }
+            resp
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_metrics(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let db_id = req
+        .query_params
+        .get("database_id")
+        .or_else(|| req.query_params.get("database"))
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let table_name = req
+        .query_params
+        .get("table")
+        .or_else(|| req.query_params.get("table_name"))
+        .map(String::as_str);
+    let include_archived = req
+        .query_params
+        .get("include_archived")
+        .is_some_and(|s| parse_bool_param(s));
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_metrics(db_id, table_name, include_archived) {
+        Ok(list) => json_ok(&list),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_get_metric(id_str: &str, state: &ServerState) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid metric id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.get_metric(id) {
+        Ok(m) => json_ok(&m),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_create_metric(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut input: CreateMetricInput = match serde_json::from_value(val) {
+        Ok(i) => i,
+        Err(err) => return bad_request(&format!("invalid metric payload: {err}")),
+    };
+    if input.database_id.is_none() && input.table_id.is_none() {
+        input.database_id = Some(state.default_db_id);
+    }
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.create_metric(&input, user.map(|u| u.id))
+    };
+    match res {
+        Ok(metric) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "metric_create",
+                Some(metric.database_id),
+                Some("metric"),
+                Some(&metric.id.to_string()),
+                json!({"name": metric.name, "table": metric.table_name}),
+                "ok",
+                0,
+            );
+            json_ok(&metric)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_metric(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid metric id");
+    };
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let input: UpdateMetricInput = match serde_json::from_value(val) {
+        Ok(i) => i,
+        Err(err) => return bad_request(&format!("invalid metric update payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.update_metric(id, &input)
+    };
+    match res {
+        Ok(metric) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "metric_update",
+                Some(metric.database_id),
+                Some("metric"),
+                Some(&metric.id.to_string()),
+                json!({"name": metric.name, "archived": metric.archived}),
+                "ok",
+                0,
+            );
+            json_ok(&metric)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_delete_metric(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid metric id");
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.delete_metric(id)
+    };
+    match res {
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "metric_delete",
+                None,
+                Some("metric"),
+                Some(&id.to_string()),
+                json!({}),
+                "ok",
+                0,
+            );
+            HttpResponse::json(200, "OK", &json!({"deleted": id}))
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_list_segments(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let db_id = req
+        .query_params
+        .get("database_id")
+        .or_else(|| req.query_params.get("database"))
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let table_name = req
+        .query_params
+        .get("table")
+        .or_else(|| req.query_params.get("table_name"))
+        .map(String::as_str);
+    let include_archived = req
+        .query_params
+        .get("include_archived")
+        .is_some_and(|s| parse_bool_param(s));
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.list_segments(db_id, table_name, include_archived) {
+        Ok(list) => json_ok(&list),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_get_segment(id_str: &str, state: &ServerState) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid segment id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.get_segment(id) {
+        Ok(s) => json_ok(&s),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_create_segment(
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut input: CreateSegmentInput = match serde_json::from_value(val) {
+        Ok(i) => i,
+        Err(err) => return bad_request(&format!("invalid segment payload: {err}")),
+    };
+    if input.database_id.is_none() && input.table_id.is_none() {
+        input.database_id = Some(state.default_db_id);
+    }
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.create_segment(&input, user.map(|u| u.id))
+    };
+    match res {
+        Ok(seg) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "segment_create",
+                Some(seg.database_id),
+                Some("segment"),
+                Some(&seg.id.to_string()),
+                json!({"name": seg.name, "table": seg.table_name}),
+                "ok",
+                0,
+            );
+            json_ok(&seg)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_update_segment(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid segment id");
+    };
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let input: UpdateSegmentInput = match serde_json::from_value(val) {
+        Ok(i) => i,
+        Err(err) => return bad_request(&format!("invalid segment update payload: {err}")),
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.update_segment(id, &input)
+    };
+    match res {
+        Ok(seg) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "segment_update",
+                Some(seg.database_id),
+                Some("segment"),
+                Some(&seg.id.to_string()),
+                json!({"name": seg.name, "archived": seg.archived}),
+                "ok",
+                0,
+            );
+            json_ok(&seg)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_delete_segment(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid segment id");
+    };
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        catalog.delete_segment(id)
+    };
+    match res {
+        Ok(()) => {
+            state.invalidate_auth_and_query_caches();
+            state.record_audit(
+                user.map(|u| u.id),
+                "segment_delete",
+                None,
+                Some("segment"),
+                Some(&id.to_string()),
+                json!({}),
+                "ok",
+                0,
+            );
+            HttpResponse::json(200, "OK", &json!({"deleted": id}))
+        }
+        Err(err) => HttpResponse::from_error(err),
     }
 }
 

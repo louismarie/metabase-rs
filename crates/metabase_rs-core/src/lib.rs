@@ -16,11 +16,13 @@ pub mod lineage;
 pub mod masking;
 pub mod mbql;
 pub mod metrics;
+pub mod metrics_layer;
 pub mod model_persistence;
 pub mod native;
 pub mod nl_query;
 pub mod permissions_graph;
 pub mod pivot;
+pub mod policy_simulator;
 pub mod postgres_driver;
 pub mod query_control;
 pub mod regex_lite;
@@ -76,10 +78,12 @@ pub use embed::{
 };
 pub use engine::{
     compile_dataset_request, dataset_to_csv, dataset_to_csv_with_options, dataset_to_json,
-    introspect_sqlite_connection, register_sqlite_analytical_functions, write_dataset_csv,
-    write_dataset_csv_with_options, write_dataset_json, DatasetColumn, DatasetData,
-    DatasetResponse, ExportOptions, IntrospectedColumn, IntrospectedTable, NativeForm, QueryDriver,
-    SqliteEngine,
+    dataset_to_ndjson, dataset_to_ndjson_with_options, introspect_sqlite_connection,
+    register_sqlite_analytical_functions, write_dataset_csv, write_dataset_csv_with_options,
+    write_dataset_json, write_dataset_ndjson, write_dataset_ndjson_with_options, DatasetColumn,
+    DatasetData, DatasetResponse, ExportOptions, IntrospectedColumn, IntrospectedTable, NativeForm,
+    NdjsonExportOptions, NdjsonExportStats, QueryDriver, SqliteEngine, DEFAULT_NDJSON_MAX_BYTES,
+    DEFAULT_NDJSON_MAX_ROWS, MAX_NDJSON_ROWS,
 };
 pub use error::QueryError;
 pub use explain::{
@@ -109,7 +113,18 @@ pub use mbql::{
     compute_pivot_grouping_sets, extract_mbql_tables, resolve_mbql_ids, resolve_pivot_axes,
     DrillThroughAction, ModelCte, ModelCteSource, MultiDialectCompiledSql,
 };
-pub use metrics::{normalize_route_label, MetricsRegistry, QUERY_LATENCY_BUCKETS_SECS};
+pub use metrics::{
+    normalize_route_label, ActiveQueriesHealthSummary, CacheHealthSummary, DatabaseHealthProbe,
+    DetailedHealthReport, MetricsRegistry, QUERY_LATENCY_BUCKETS_SECS,
+};
+pub use metrics_layer::{
+    expand_semantic_mbql, expand_semantic_mbql_with_model_tables,
+    match_semantic_references_in_text, metric_components, segment_filter_ast,
+    validate_and_normalize_metric_definition, validate_and_normalize_segment_definition,
+    CreateMetricInput, CreateSegmentInput, ExpandedSemanticQuery, MatchedSemanticSpan,
+    MetricComponents, MetricRecord, SegmentRecord, UpdateMetricInput, UpdateSegmentInput,
+    MAX_SEMANTIC_DEPTH,
+};
 pub use model_persistence::{
     format_sql_literal, inline_sql_literals_for_ddl, persist_model_postgres, persist_model_sqlite,
     persisted_view_name_for_model, persisted_view_supports_sandboxes, refresh_model_postgres,
@@ -121,7 +136,8 @@ pub use native::{
     is_valid_iso_date_or_datetime,
 };
 pub use nl_query::{
-    ask_question_with_driver, translate_question_to_mbql, AskDatasetRequest, AskDatasetResponse,
+    ask_question_with_driver, translate_question_to_mbql,
+    translate_question_to_mbql_with_semantics, AskDatasetRequest, AskDatasetResponse,
     NaturalLanguagePlan,
 };
 pub use permissions_graph::{
@@ -130,6 +146,11 @@ pub use permissions_graph::{
 };
 pub use pivot::{
     build_pivot_response, extract_pivot_axes_from_request, PivotResponse, PivotSummary,
+};
+pub use policy_simulator::{
+    simulate_policy_access, DashboardCardSimulation, PolicyReasonStep, PolicySimulationRequest,
+    PolicySimulationResult, SimulatedColumnMask, SimulatedSandboxPredicate, SimulatedSubjectInfo,
+    SimulatedTargetInfo,
 };
 pub use postgres_driver::{
     decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,

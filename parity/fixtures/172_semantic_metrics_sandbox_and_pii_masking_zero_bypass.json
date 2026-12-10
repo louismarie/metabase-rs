@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_sandbox_and_pii_masking_zero_bypass",
+  "description": "Governed Metrics & Segments strictly preserve row-level sandboxes, field-level allowed_fields (403 on hidden cols) & PII masks"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p10_e2e_pass10_offline_pipeline",
+  "description": "End-to-end Pass 10 offline pipeline: governed Metrics & Segments -> sandboxed NL Ask -> Policy Simulator -> schema-header NDJSON -> Health"
+}

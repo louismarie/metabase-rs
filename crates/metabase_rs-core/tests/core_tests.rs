@@ -5101,4 +5101,221 @@ proptest! {
         prop_assert_eq!(r1.clone(), r2);
         prop_assert!(r1.0.contains(&"display".to_string()));
     }
+
+    #[test]
+    fn prop_semantic_definitions_adversarial_never_panic(
+        name in "[\\PC]{0,64}",
+        op in "[a-zA-Z0-9_+=<>!-]{0,16}",
+        val in "[\\PC]{0,32}",
+    ) {
+        use metabase_rs_core::{
+            validate_and_normalize_metric_definition, validate_and_normalize_segment_definition,
+        };
+        let seg_def = json!({"filter": [op, ["field", "status"], val]});
+        let _ = validate_and_normalize_segment_definition(&seg_def);
+        let met_def = json!({"aggregation": [op, ["field", name]]});
+        let _ = validate_and_normalize_metric_definition(&met_def);
+    }
+
+    #[test]
+    fn prop_ndjson_export_always_valid_single_line_and_formula_safe(
+        prefix in prop::sample::select(vec!["=", "+", "-", "@", "\t", "\r", "ok_"]),
+        body in "[a-zA-Z0-9 ,\"\\n\\r\\t]{0,32}",
+        num in -10000i64..10000i64,
+    ) {
+        use metabase_rs_core::{
+            dataset_to_ndjson_with_options, DatasetColumn, DatasetData, DatasetResponse, NativeForm,
+            NdjsonExportOptions,
+        };
+        let cell_str = format!("{prefix}{body}");
+        let ds = DatasetResponse {
+            data: DatasetData {
+                rows: vec![vec![json!(num), json!(cell_str.clone())]],
+                cols: vec![
+                    DatasetColumn {
+                        name: "id".into(),
+                        display_name: "id".into(),
+                        base_type: "type/Integer".into(),
+                        effective_type: "type/Integer".into(),
+                        source: "native".into(),
+                    },
+                    DatasetColumn {
+                        name: "note".into(),
+                        display_name: "note".into(),
+                        base_type: "type/Text".into(),
+                        effective_type: "type/Text".into(),
+                        source: "native".into(),
+                    },
+                ],
+                native_form: NativeForm { query: "SELECT 1".into(), params: vec![] },
+            },
+            row_count: 1,
+            status: "completed".into(),
+            running_time: 0,
+        };
+        let (ndjson, stats) = dataset_to_ndjson_with_options(
+            &ds,
+            NdjsonExportOptions {
+                neutralize_formulas: true,
+                include_schema_header: true,
+                ..Default::default()
+            },
+        )
+        .expect("ndjson");
+        prop_assert_eq!(stats.rows_emitted, 1);
+        let lines: Vec<&str> = ndjson.lines().collect();
+        prop_assert_eq!(lines.len(), 2);
+        let row_val: Value = serde_json::from_str(lines[1]).expect("valid single-line JSON");
+        let note_out = row_val["note"].as_str().expect("string note");
+        if prefix != "ok_" {
+            prop_assert!(note_out.starts_with('\''), "expected formula prefix neutralized: {note_out}");
+        } else {
+            prop_assert_eq!(note_out, cell_str);
+        }
+    }
+}
+
+#[test]
+fn test_pass10_semantic_metrics_policy_simulator_ndjson_and_health_unit() {
+    use metabase_rs_core::{
+        ask_question_with_driver, compile_mbql_all_dialects, dataset_to_ndjson_with_options,
+        simulate_policy_access, AskDatasetRequest, Catalog, ColumnMaskingPolicy, CreateMetricInput,
+        CreateSegmentInput, Dialect, MaskingStrategy, NdjsonExportOptions, PermissionLevel,
+        PolicySimulationRequest, QueryError, SqliteEngine, TableSandboxPolicy,
+    };
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id TEXT, status TEXT, revenue REAL, cost REAL, note TEXT);
+             INSERT INTO orders VALUES
+                (1, 'acme', 'paid', 400.0, 120.0, '=CMD|calc'),
+                (2, 'acme', 'refunded', 100.0, 30.0, 'refund'),
+                (3, 'globex', 'paid', 800.0, 240.0, 'ok');",
+        )
+        .expect("seed");
+    let cat = Catalog::in_memory().expect("cat");
+    let db = cat
+        .register_sqlite_database("UnitP10", ":memory:")
+        .expect("db");
+    cat.sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let seg = cat
+        .create_segment(
+            &CreateSegmentInput {
+                name: "Paid Orders".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+            },
+            None,
+        )
+        .expect("seg");
+    let met = cat
+        .create_metric(
+            &CreateMetricInput {
+                name: "Net ARR".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({
+                    "aggregation": [
+                        "-",
+                        ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "paid"]],
+                        ["sum-where", ["field", "revenue"], ["=", ["field", "status"], "refunded"]]
+                    ]
+                }),
+            },
+            None,
+        )
+        .expect("met");
+
+    let q = json!({
+        "database": db.id,
+        "type": "query",
+        "query": {"source-table": "orders", "filter": ["segment", seg.id], "aggregation": [["metric", met.id]]}
+    });
+    let exp = cat
+        .expand_semantics_for_database(db.id, &q, &std::collections::BTreeMap::new())
+        .expect("expand");
+    let bundle = compile_mbql_all_dialects(&exp.query).expect("bundle");
+    assert!(bundle.get(Dialect::Postgres).is_some());
+    assert!(bundle.get(Dialect::Sqlite).is_some());
+    assert!(bundle.get(Dialect::Mysql).is_some());
+
+    // NL Ask with governed metric
+    let ask = ask_question_with_driver(
+        &cat,
+        None,
+        &AskDatasetRequest {
+            database: db.id,
+            question: "Net ARR by tenant_id".into(),
+            as_of: None,
+            dry_run: false,
+        },
+        &engine,
+    )
+    .expect("ask");
+    let ds = ask.dataset.expect("ds");
+    assert_eq!(ds.row_count, 2);
+    assert_eq!(ds.data.rows[0], vec![json!("acme"), json!(300.0)]);
+    assert_eq!(ds.data.rows[1], vec![json!("globex"), json!(800.0)]);
+
+    // Policy simulator + masking + sandbox
+    let grp = cat.create_group("Acme").expect("grp");
+    let u = cat
+        .create_user("u@acme.io", "U", "U", "pw", false)
+        .expect("u");
+    cat.add_user_to_group(u.id, grp.id).expect("grp add");
+    let u = cat.get_user(u.id).expect("reload u");
+    cat.set_user_attribute(u.id, "tenant_id", "acme")
+        .expect("attr");
+    cat.set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    cat.set_table_sandbox(&TableSandboxPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_key: "tenant_id".into(),
+        allowed_fields: None,
+    })
+    .expect("sb");
+    cat.set_column_masking_policy(&ColumnMaskingPolicy {
+        group_id: grp.id,
+        database_id: db.id,
+        table_name: "orders".into(),
+        column_name: "note".into(),
+        strategy: MaskingStrategy::RedactNull,
+        salt: None,
+    })
+    .expect("mask");
+
+    let sim = simulate_policy_access(
+        &cat,
+        &PolicySimulationRequest {
+            user_id: Some(u.id),
+            database_id: Some(db.id),
+            table_name: Some("orders".into()),
+            ..Default::default()
+        },
+    )
+    .expect("sim");
+    assert!(sim.allowed);
+    assert_eq!(sim.injected_sandboxes.len(), 1);
+    assert_eq!(sim.active_masks.len(), 1);
+
+    // Bounded NDJSON export cap -> 413 PayloadTooLarge
+    let err = dataset_to_ndjson_with_options(
+        &ds,
+        NdjsonExportOptions {
+            max_bytes: 10,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(err, Err(QueryError::PayloadTooLarge(_))));
 }

@@ -1,0 +1,4 @@
+{
+  "kind": "p10_detailed_health_probe_and_telemetry",
+  "description": "GET /api/health/detailed telemetry reporting DB ping latency, cache hit ratio, active query count & catalog counts with zero secret leak"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p10_policy_sim_pii_masks_strictest",
+  "description": "Policy Simulator strictest PII column mask resolution across multiple groups with dialect-specific SQL masking expressions"
+}

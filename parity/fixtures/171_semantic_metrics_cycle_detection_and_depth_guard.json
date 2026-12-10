@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_cycle_detection_and_depth_guard",
+  "description": "Cycle detection (A -> B -> A) and recursion depth guards for both governed Segments and governed Metrics"
+}

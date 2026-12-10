@@ -1,6 +1,7 @@
 use crate::catalog::{Catalog, DatabaseMetadata, FieldMetadata, TableMetadata, UserRecord};
 use crate::engine::{DatasetResponse, QueryDriver};
 use crate::error::QueryError;
+use crate::metrics_layer::{match_semantic_references_in_text, MetricRecord, SegmentRecord};
 use crate::types::SqlValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -473,6 +474,20 @@ pub fn translate_question_to_mbql(
     meta: &DatabaseMetadata,
     as_of: Option<&str>,
 ) -> Result<NaturalLanguagePlan, QueryError> {
+    translate_question_to_mbql_with_semantics(question, meta, &[], &[], as_of)
+}
+
+/// Compile a structured natural-language BI question into a validated MBQL AST, resolving any
+/// referenced governed semantic **Metrics** (e.g. `"Net ARR"`, `"Gross Margin %"`) and
+/// **Segments** (e.g. `"Active Enterprise Customers"`) into `["metric", id]` and `["segment", id]`
+/// clauses before full RBAC, sandboxing, and PII masking.
+pub fn translate_question_to_mbql_with_semantics(
+    question: &str,
+    meta: &DatabaseMetadata,
+    segments: &[SegmentRecord],
+    metrics: &[MetricRecord],
+    as_of: Option<&str>,
+) -> Result<NaturalLanguagePlan, QueryError> {
     let trimmed = question.trim();
     if trimmed.is_empty() {
         return Err(QueryError::InvalidMbql(
@@ -480,14 +495,46 @@ pub fn translate_question_to_mbql(
         ));
     }
 
-    let tokens = tokenize_question(trimmed)?;
-    if tokens.is_empty() {
+    // 0. Match governed Metric and Segment names first (longest-match, case-insensitive) and blank
+    //    their spans so the downstream token parser handles breakouts, filters, and ranking cleanly.
+    let semantic_matches = match_semantic_references_in_text(trimmed, segments, metrics);
+    let working_question = if semantic_matches.is_empty() {
+        trimmed.to_string()
+    } else {
+        let mut bytes = trimmed.as_bytes().to_vec();
+        for m in &semantic_matches {
+            if let Some(slice) = bytes.get_mut(m.start_byte..m.end_byte) {
+                for b in slice {
+                    *b = b' ';
+                }
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_else(|_| trimmed.to_string())
+    };
+
+    let tokens = tokenize_question(&working_question)?;
+    if tokens.is_empty() && semantic_matches.is_empty() {
         return Err(QueryError::InvalidMbql(
             "natural-language question contains no parseable tokens".into(),
         ));
     }
 
-    let (table, table_span) = detect_source_table(&tokens, meta)?;
+    let (table, table_span) = match detect_source_table(&tokens, meta) {
+        Ok(found) => found,
+        Err(orig_err) => {
+            if let Some(first_sem) = semantic_matches.first() {
+                let tbl = resolve_table(meta, &first_sem.table_name).ok_or_else(|| {
+                    QueryError::InvalidMbql(format!(
+                        "semantic '{}' targets table '{}' which is not introspected in database {}",
+                        first_sem.name, first_sem.table_name, meta.id
+                    ))
+                })?;
+                (tbl, None)
+            } else {
+                return Err(orig_err);
+            }
+        }
+    };
 
     // Build a mask of token indices consumed by explicit `in <table>` / `from <table>` so
     // downstream clause parsers don't mistake the table phrase for a column or value.
@@ -508,6 +555,22 @@ pub fn translate_question_to_mbql(
     let mut limit: Option<u64> = None;
     let mut rank_dir: Option<&'static str> = None;
     let mut detected_clauses: Vec<String> = vec![format!("source-table:{}", table.name)];
+
+    for sm in &semantic_matches {
+        if !sm.table_name.eq_ignore_ascii_case(&table.name) {
+            return Err(QueryError::InvalidMbql(format!(
+                "semantic '{}' belongs to table '{}', which does not match target table '{}'",
+                sm.name, sm.table_name, table.name
+            )));
+        }
+        if sm.is_metric {
+            aggregations.push(json!(["metric", sm.id]));
+            detected_clauses.push(format!("metric:{}", sm.name));
+        } else {
+            filters.push(json!(["segment", sm.id]));
+            detected_clauses.push(format!("segment:{}", sm.name));
+        }
+    }
 
     // 1. Parse relative time intervals (`last N days/weeks/months/quarters/years`, `this month/year/week/day`).
     let mut i = 0usize;
@@ -975,13 +1038,15 @@ pub fn translate_question_to_mbql(
         };
 
         if matches!(w.as_str(), "list" | "show" | "select" | "get" | "find") {
-            explicit_list_mode = true;
+            if semantic_matches.is_empty() {
+                explicit_list_mode = true;
+            }
             rem_pos += 1;
             continue;
         }
         if matches!(
             w.as_str(),
-            "of" | "the" | "all" | "for" | "rows" | "records"
+            "of" | "the" | "all" | "for" | "rows" | "records" | "and" | "with"
         ) {
             rem_pos += 1;
             continue;
@@ -1236,7 +1301,15 @@ pub fn ask_question_with_driver(
     driver: &dyn QueryDriver,
 ) -> Result<AskDatasetResponse, QueryError> {
     let meta = catalog.get_database_metadata(req.database)?;
-    let plan = translate_question_to_mbql(&req.question, &meta, req.as_of.as_deref())?;
+    let segments = catalog.list_segments(Some(req.database), None, false)?;
+    let metrics = catalog.list_metrics(Some(req.database), None, false)?;
+    let plan = translate_question_to_mbql_with_semantics(
+        &req.question,
+        &meta,
+        &segments,
+        &metrics,
+        req.as_of.as_deref(),
+    )?;
     let prepared =
         catalog.authorize_and_prepare_query(user, req.database, &plan.mbql, driver.dialect())?;
 

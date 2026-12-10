@@ -1,0 +1,4 @@
+{
+  "kind": "p10_semantic_nested_cte_models",
+  "description": "Nested Saved Model CTEs (card__<id>) using governed Segments internally and queried by outer governed Metrics"
+}
