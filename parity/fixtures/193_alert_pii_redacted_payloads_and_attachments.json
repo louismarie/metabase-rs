@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_pii_redacted_payloads",
+  "description": "PII-redacted alert payloads & CSV attachments scrubbing email/phone/SSN/secret columns, inline PII & webhook query tokens"
+}

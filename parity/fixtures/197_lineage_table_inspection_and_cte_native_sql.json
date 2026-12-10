@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_table_and_native_cte",
+  "description": "Table lineage inspection across native SQL CTEs ensuring CTE aliases are excluded from physical tables while attributing physical columns"
+}

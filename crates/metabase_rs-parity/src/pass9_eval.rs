@@ -478,7 +478,7 @@ fn eval_multidialect_bundle_and_sqli_quoting() -> Result<(bool, String), Box<dyn
     });
     let bundle = compile_mbql_all_dialects(&mbql)?;
     let keys: Vec<&String> = bundle.dialects.keys().collect();
-    if keys != vec!["mysql", "postgres", "sqlite"] {
+    if keys != vec!["clickhouse", "mysql", "postgres", "sqlite"] {
         return Ok((false, format!("non-deterministic dialect keys: {keys:?}")));
     }
     let pg = &bundle.get(Dialect::Postgres).ok_or("pg")?.sql;

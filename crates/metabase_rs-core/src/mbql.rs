@@ -200,8 +200,10 @@ fn compile_persisted_view_cte(
         if !seen_preds.insert(pred_key) {
             continue;
         }
+        let ph = ctx
+            .dialect
+            .typed_placeholder(ctx.params.len() + 1, &sb.attribute_value);
         ctx.params.push(sb.attribute_value.clone());
-        let ph = ctx.dialect.placeholder(ctx.params.len());
         let qcol = ctx.dialect.quote_ident(&sb.column_name);
         clauses.push(format!("{qcol} = {ph}"));
     }
@@ -375,8 +377,8 @@ pub fn compile_mbql_with_ctes_and_masks(
     })
 }
 
-/// Deterministic bundle containing identical MBQL compiled across all three supported SQL dialects
-/// (`postgres`, `sqlite`, `mysql`).
+/// Deterministic bundle containing identical MBQL compiled across all four supported SQL dialects
+/// (`postgres`, `sqlite`, `mysql`, `clickhouse`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MultiDialectCompiledSql {
     pub dialects: BTreeMap<String, CompiledSql>,
@@ -388,14 +390,14 @@ impl MultiDialectCompiledSql {
     }
 }
 
-/// Compile a single MBQL AST cleanly across all three supported SQL dialects
-/// (`PostgreSQL`, `SQLite`, and `MySQL/MariaDB`) in deterministic `BTreeMap` order.
+/// Compile a single MBQL AST cleanly across all four supported SQL dialects
+/// (`PostgreSQL`, `SQLite`, `MySQL/MariaDB`, and `ClickHouse`) in deterministic `BTreeMap` order.
 pub fn compile_mbql_all_dialects(mbql: &Value) -> Result<MultiDialectCompiledSql, QueryError> {
     compile_mbql_all_dialects_with_ctes_and_masks(mbql, &[], &[], &BTreeMap::new())
 }
 
 /// Compile a single MBQL AST (with optional model CTEs and PII masking policies) across
-/// `PostgreSQL`, `SQLite`, and `MySQL/MariaDB`.
+/// `PostgreSQL`, `SQLite`, `MySQL/MariaDB`, and `ClickHouse`.
 pub fn compile_mbql_all_dialects_with_ctes_and_masks(
     mbql: &Value,
     model_ctes: &[ModelCte],
@@ -598,7 +600,7 @@ pub fn compile_pivot_mbql_with_ctes_and_masks(
     let grouping_sets = compute_pivot_grouping_sets(breakouts.len(), &eff_rows, &eff_cols);
 
     let main_sql = match dialect {
-        Dialect::Postgres => {
+        Dialect::Postgres | Dialect::ClickHouse => {
             compile_pivot_postgres(target_q, breakouts, aggs, &grouping_sets, &mut ctx)?
         }
         Dialect::Sqlite | Dialect::Mysql => {
@@ -927,7 +929,7 @@ fn compile_pivot_union(
                 order_parts.push(format!("CASE WHEN {qcol} IS NULL THEN 1 ELSE 0 END ASC"));
                 order_parts.push(format!("{qcol} ASC"));
             }
-            Dialect::Sqlite | Dialect::Postgres => {
+            Dialect::Sqlite | Dialect::Postgres | Dialect::ClickHouse => {
                 order_parts.push(format!("{qcol} ASC NULLS LAST"));
             }
         }
@@ -1064,8 +1066,11 @@ impl CompilerCtx {
     }
 
     fn bind(&mut self, value: SqlValue) -> String {
+        let ph = self
+            .dialect
+            .typed_placeholder(self.params.len() + 1, &value);
         self.params.push(value);
-        self.dialect.placeholder(self.params.len())
+        ph
     }
 
     fn next_source_alias(&mut self) -> String {
@@ -1082,6 +1087,7 @@ impl CompilerCtx {
             Dialect::Postgres => format!("CAST({expr} AS DOUBLE PRECISION)"),
             Dialect::Sqlite => format!("CAST({expr} AS REAL)"),
             Dialect::Mysql => format!("CAST({expr} AS DOUBLE)"),
+            Dialect::ClickHouse => format!("toFloat64({expr})"),
         }
     }
 }
@@ -2063,7 +2069,7 @@ fn compile_aggregation_raw(
             })?;
             let expr = compile_value_expr(arg, scope, ctx, &mut visiting, depth + 1)?;
             Ok(CompiledAgg {
-                sql_expr: format!("COUNT(DISTINCT {expr})"),
+                sql_expr: ctx.dialect.count_distinct_expr(&expr),
                 alias: "count_distinct".to_string(),
                 raw_node: node.clone(),
             })
@@ -2307,7 +2313,9 @@ fn compile_aggregation_raw(
                 let d_sql = compile_agg_operand(digits, group_by_items, scope, ctx, depth + 1)?;
                 match ctx.dialect {
                     Dialect::Postgres => format!("ROUND(CAST({arg_sql} AS NUMERIC), {d_sql})"),
-                    Dialect::Sqlite | Dialect::Mysql => format!("ROUND({arg_sql}, {d_sql})"),
+                    Dialect::Sqlite | Dialect::Mysql | Dialect::ClickHouse => {
+                        format!("ROUND({arg_sql}, {d_sql})")
+                    }
                 }
             } else {
                 format!("ROUND({arg_sql})")

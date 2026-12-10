@@ -519,8 +519,9 @@ fn render_field_filter(
             let mut phs = Vec::with_capacity(items.len());
             for item in items {
                 let sv = SqlValue::from_json(item)?;
+                let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &sv);
                 params.push(sv);
-                phs.push(dialect.placeholder(param_offset + params.len()));
+                phs.push(ph);
             }
             if phs.len() == 1 {
                 Ok(format!("{col_sql} = {}", phs[0]))
@@ -560,8 +561,8 @@ fn render_field_filter(
                         ))
                     })?;
                     let sv = SqlValue::from_json(val)?;
+                    let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &sv);
                     params.push(sv);
-                    let ph = dialect.placeholder(param_offset + params.len());
                     Ok(format!("{col_sql} {op} {ph}"))
                 }
                 "between" => {
@@ -579,10 +580,10 @@ fn render_field_filter(
                     };
                     let low_sv = SqlValue::from_json(low)?;
                     let high_sv = SqlValue::from_json(high)?;
+                    let p1 = dialect.typed_placeholder(param_offset + params.len() + 1, &low_sv);
                     params.push(low_sv);
-                    let p1 = dialect.placeholder(param_offset + params.len());
+                    let p2 = dialect.typed_placeholder(param_offset + params.len() + 1, &high_sv);
                     params.push(high_sv);
-                    let p2 = dialect.placeholder(param_offset + params.len());
                     Ok(format!("{col_sql} BETWEEN {p1} AND {p2}"))
                 }
                 "contains" | "starts-with" | "ends-with" => {
@@ -602,8 +603,9 @@ fn render_field_filter(
                         "ends-with" => format!("%{s}"),
                         _ => s.to_string(),
                     };
-                    params.push(SqlValue::Text(pat));
-                    let ph = dialect.placeholder(param_offset + params.len());
+                    let sv = SqlValue::Text(pat);
+                    let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &sv);
+                    params.push(sv);
                     Ok(dialect.like_expr(&col_sql, &ph, cs))
                 }
                 other => Err(QueryError::InvalidNativeTemplate(format!(
@@ -626,14 +628,15 @@ fn render_field_filter(
                     params,
                 );
             }
-            params.push(SqlValue::Text(s.clone()));
-            let ph = dialect.placeholder(param_offset + params.len());
+            let sv = SqlValue::Text(s.clone());
+            let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &sv);
+            params.push(sv);
             Ok(format!("{col_sql} = {ph}"))
         }
         scalar => {
             let sv = SqlValue::from_json(scalar)?;
+            let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &sv);
             params.push(sv);
-            let ph = dialect.placeholder(param_offset + params.len());
             Ok(format!("{col_sql} = {ph}"))
         }
     }
@@ -673,20 +676,24 @@ fn render_field_filter_range(
 ) -> Result<String, QueryError> {
     match (start.filter(|v| !v.is_null()), end.filter(|v| !v.is_null())) {
         (Some(lo), Some(hi)) => {
-            params.push(SqlValue::from_json(lo)?);
-            let p1 = dialect.placeholder(param_offset + params.len());
-            params.push(SqlValue::from_json(hi)?);
-            let p2 = dialect.placeholder(param_offset + params.len());
+            let sv1 = SqlValue::from_json(lo)?;
+            let p1 = dialect.typed_placeholder(param_offset + params.len() + 1, &sv1);
+            params.push(sv1);
+            let sv2 = SqlValue::from_json(hi)?;
+            let p2 = dialect.typed_placeholder(param_offset + params.len() + 1, &sv2);
+            params.push(sv2);
             Ok(format!("{col_sql} BETWEEN {p1} AND {p2}"))
         }
         (Some(lo), None) => {
-            params.push(SqlValue::from_json(lo)?);
-            let p1 = dialect.placeholder(param_offset + params.len());
+            let sv1 = SqlValue::from_json(lo)?;
+            let p1 = dialect.typed_placeholder(param_offset + params.len() + 1, &sv1);
+            params.push(sv1);
             Ok(format!("{col_sql} >= {p1}"))
         }
         (None, Some(hi)) => {
-            params.push(SqlValue::from_json(hi)?);
-            let p1 = dialect.placeholder(param_offset + params.len());
+            let sv1 = SqlValue::from_json(hi)?;
+            let p1 = dialect.typed_placeholder(param_offset + params.len() + 1, &sv1);
+            params.push(sv1);
             Ok(format!("{col_sql} <= {p1}"))
         }
         (None, None) => Ok("1 = 1".to_string()),
@@ -728,8 +735,9 @@ fn render_required_segment(
                 let raw = lookup_param(name, vars, tags)
                     .ok_or_else(|| QueryError::MissingRequiredParam(name.to_string()))?;
                 let coerced = coerce_param(name, raw, tags)?;
+                let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &coerced);
                 params.push(coerced);
-                out.push_str(&dialect.placeholder(param_offset + params.len()));
+                out.push_str(&ph);
             }
         }
     }
@@ -775,8 +783,9 @@ fn render_optional_clause(
                     }
                 }
                 let coerced = coerce_param(name, raw, tags)?;
+                let ph = dialect.typed_placeholder(base_offset + staged_params.len() + 1, &coerced);
                 staged_params.push(coerced);
-                staged_out.push_str(&dialect.placeholder(base_offset + staged_params.len()));
+                staged_out.push_str(&ph);
             }
         }
     }

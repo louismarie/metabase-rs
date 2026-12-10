@@ -1,0 +1,4 @@
+{
+  "kind": "p11_clickhouse_temporal_buckets",
+  "description": "ClickHouse 4th SQL dialect temporal bucketing (toStartOfSecond..toStartOfYear), dateAdd/dateSub/dateDiff & time-interval filters"
+}

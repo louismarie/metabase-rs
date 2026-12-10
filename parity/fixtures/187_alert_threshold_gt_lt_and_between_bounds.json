@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_threshold_gt_lt_between",
+  "description": "Threshold alert rules (gt, lt, inclusive between bounds, invalid-bounds rejection) with deterministic evaluation trace"
+}

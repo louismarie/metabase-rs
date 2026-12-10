@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_rolling_zscore_anomaly",
+  "description": "Rolling-window Z-score anomaly detector isolating trailing baseline from stale historical spikes plus flat-baseline safety"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_goal_line_crossing",
+  "description": "Goal-line crossing detection across both time-series transitions and stateful single-row evaluations without re-triggering"
+}

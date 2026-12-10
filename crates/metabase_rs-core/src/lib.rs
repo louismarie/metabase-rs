@@ -36,12 +36,15 @@ pub mod xray;
 pub mod yaml_catalog;
 
 pub use alerts::{
-    build_alert_attachment, detect_series_anomaly, evaluate_alert, evaluate_alert_at,
-    evaluate_due_alerts_with_driver, extract_goal_observed_value, extract_metric_series,
-    notification_audit_summary, redact_webhook_url, utc_datetime_from_unix, validate_webhook_url,
+    build_alert_attachment, detect_iqr_anomaly, detect_rolling_zscore_anomaly,
+    detect_series_anomaly, evaluate_alert, evaluate_alert_at, evaluate_due_alerts_with_driver,
+    extract_goal_observed_value, extract_grouped_metric_series, extract_metric_series,
+    extract_metric_series_for_column, notification_audit_summary, redact_alert_dataset,
+    redact_alert_sample_rows, redact_webhook_url, utc_datetime_from_unix, validate_webhook_url,
     AlertAttachment, AlertAttachmentFormat, AlertChannelType, AlertConditionType,
-    AlertEvaluationResult, AlertNotification, AlertRecord, AnomalyAssessment, CreateAlertInput,
-    CronSchedule, GoalComparison, HttpWebhookSink, NotificationSink, RecordingSink,
+    AlertEvaluationResult, AlertEvaluationTrace, AlertNotification, AlertRecord, AlertTraceStep,
+    AnomalyAssessment, AnomalyMethod, CreateAlertInput, CronSchedule, GoalComparison,
+    GroupEvaluationTrace, HttpWebhookSink, IqrAssessment, NotificationSink, RecordingSink,
     ScheduledAlertRun, UtcDateTime, ValidatedWebhookUrl, WebhookSsrfPolicy,
 };
 pub use cache::{build_query_cache_key, build_query_cache_key_with_masks, CacheStats, QueryCache};
@@ -96,8 +99,8 @@ pub use federation::{
     DEFAULT_FEDERATED_MAX_ROWS,
 };
 pub use lineage::{
-    build_lineage_graph, ImpactReport, ImpactedAsset, LineageEdge, LineageGraph, LineageNode,
-    LineageNodeKind, LineageSummary,
+    build_lineage_graph, CardLineageReport, ImpactReport, ImpactedAsset, LineageEdge, LineageGraph,
+    LineageNode, LineageNodeKind, LineageSummary, TableLineageReport,
 };
 pub use masking::{
     attach_masking_ctes_to_native_sql, build_masked_table_select, build_native_masking_ctes,

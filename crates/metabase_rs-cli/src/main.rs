@@ -5,9 +5,9 @@ mod ui;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use metabase_rs_core::{
-    compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv, dataset_to_json,
-    dataset_to_xlsx, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir, Catalog, Dialect,
-    PostgresDriver, QueryDriver, SqliteEngine,
+    build_lineage_graph, compile_dataset_request, compile_mbql_all_dialects, dataset_to_csv,
+    dataset_to_json, dataset_to_xlsx, export_catalog_to_yaml_dir, import_catalog_from_yaml_dir,
+    Catalog, Dialect, PostgresDriver, QueryDriver, SqliteEngine,
 };
 use serde_json::Value;
 use server::ServerConfig;
@@ -35,6 +35,7 @@ enum DialectArg {
     Postgres,
     Sqlite,
     Mysql,
+    Clickhouse,
     All,
 }
 
@@ -133,6 +134,27 @@ enum Command {
         #[arg(long = "in")]
         input: PathBuf,
     },
+    /// Inspect SQL, semantic metric/segment, model, dashboard, and alert lineage & breaking-change impact graph
+    Lineage {
+        /// Optional path to metadata catalog SQLite DB (defaults to empty in-memory catalog)
+        #[arg(long)]
+        meta_db: Option<PathBuf>,
+        /// Optional physical table name for downstream blast-radius inspection
+        #[arg(long)]
+        table: Option<String>,
+        /// Optional column name on --table for column-level blast-radius inspection
+        #[arg(long)]
+        column: Option<String>,
+        /// Optional saved card or model ID for bidirectional upstream/downstream inspection
+        #[arg(long)]
+        card: Option<i64>,
+        /// Optional database ID filter for --table
+        #[arg(long)]
+        database_id: Option<i64>,
+        /// Emit deterministic JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -163,6 +185,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 DialectArg::Mysql => {
                     let compiled = compile_dataset_request(target, Dialect::Mysql)?;
+                    println!("{}", serde_json::to_string_pretty(&compiled)?);
+                }
+                DialectArg::Clickhouse => {
+                    let compiled = compile_dataset_request(target, Dialect::ClickHouse)?;
                     println!("{}", serde_json::to_string_pretty(&compiled)?);
                 }
             }
@@ -260,9 +286,78 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let report = import_catalog_from_yaml_dir(&catalog, &input)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Some(Command::Lineage {
+            meta_db,
+            table,
+            column,
+            card,
+            database_id,
+            json: as_json,
+        }) => {
+            let catalog = match meta_db {
+                Some(path) => Catalog::open(&path)?,
+                None => Catalog::in_memory()?,
+            };
+            let graph = build_lineage_graph(&catalog, None)?;
+            if let Some(card_id) = card {
+                let Some(report) = graph.inspect_card(card_id) else {
+                    return Err(format!("card {card_id} not found in catalog lineage").into());
+                };
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Card {} ({}) — {} upstream, {} downstream (cycles: {})",
+                        report.card_id,
+                        report.name,
+                        report.total_upstream,
+                        report.total_downstream,
+                        report.has_cycles
+                    );
+                }
+            } else if let Some(tbl) = table {
+                let report = graph.inspect_table(&tbl, column.as_deref(), database_id);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Table {}{} — {} impacted assets (segments={}, metrics={}, models={}, cards={}, dashboards={}, alerts={})",
+                        report.table,
+                        report
+                            .column
+                            .as_deref()
+                            .map(|c| format!(".{c}"))
+                            .unwrap_or_default(),
+                        report.impact.total_impacted,
+                        report.impact.impacted_segments.len(),
+                        report.impact.impacted_metrics.len(),
+                        report.impact.impacted_models.len(),
+                        report.impact.impacted_cards.len(),
+                        report.impact.impacted_dashboards.len(),
+                        report.impact.impacted_alerts.len(),
+                    );
+                }
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&graph)?);
+            } else {
+                println!(
+                    "Lineage Graph — {} tables, {} segments, {} metrics, {} snippets, {} models, {} cards, {} dashboards, {} alerts, {} edges (cycles={})",
+                    graph.summary.tables,
+                    graph.summary.segments,
+                    graph.summary.metrics,
+                    graph.summary.snippets,
+                    graph.summary.models,
+                    graph.summary.cards,
+                    graph.summary.dashboards,
+                    graph.summary.alerts,
+                    graph.summary.edges,
+                    graph.summary.cycle_count
+                );
+            }
+        }
         None => {
             println!(
-                "metabase-rs v{} — use `compile`, `query`, `serve`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
+                "metabase-rs v{} — use `compile`, `query`, `serve`, `lineage`, `export-catalog`, or `import-catalog` (run `--help` for usage).",
                 env!("CARGO_PKG_VERSION")
             );
         }

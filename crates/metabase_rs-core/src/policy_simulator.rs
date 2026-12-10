@@ -508,7 +508,7 @@ fn evaluate_sandboxes_and_masks(
         if let Some(raw_val) = subject.info.attributes.get(&pol.attribute_key) {
             let sql_val = parse_attribute_sql_value(raw_val);
             bind_idx += 1;
-            let ph = dialect.placeholder(bind_idx);
+            let ph = dialect.typed_placeholder(bind_idx, &sql_val);
             let pred_sql = format!(
                 "{}.{} = {ph}",
                 dialect.quote_ident(&pol.table_name),

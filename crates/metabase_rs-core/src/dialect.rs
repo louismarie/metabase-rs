@@ -1,4 +1,5 @@
 use crate::error::QueryError;
+use crate::types::SqlValue;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -8,6 +9,7 @@ pub enum Dialect {
     Postgres,
     Sqlite,
     Mysql,
+    ClickHouse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -25,8 +27,8 @@ pub enum TemporalUnit {
 
 impl Dialect {
     /// Return all supported SQL dialects in deterministic canonical order.
-    pub fn all() -> [Self; 3] {
-        [Self::Postgres, Self::Sqlite, Self::Mysql]
+    pub fn all() -> [Self; 4] {
+        [Self::Postgres, Self::Sqlite, Self::Mysql, Self::ClickHouse]
     }
 
     pub fn from_name(name: &str) -> Result<Self, QueryError> {
@@ -34,6 +36,7 @@ impl Dialect {
             "postgres" | "postgresql" | "pg" => Ok(Self::Postgres),
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
             "mysql" | "mariadb" => Ok(Self::Mysql),
+            "clickhouse" | "ch" => Ok(Self::ClickHouse),
             other => Err(QueryError::UnsupportedDialect(other.to_string())),
         }
     }
@@ -43,7 +46,7 @@ impl Dialect {
             Self::Postgres | Self::Sqlite => {
                 format!("\"{}\"", ident.replace('"', "\"\""))
             }
-            Self::Mysql => {
+            Self::Mysql | Self::ClickHouse => {
                 format!("`{}`", ident.replace('`', "``"))
             }
         }
@@ -53,6 +56,33 @@ impl Dialect {
         match self {
             Self::Postgres => format!("${one_based_index}"),
             Self::Sqlite | Self::Mysql => "?".to_string(),
+            Self::ClickHouse => format!("{{p{one_based_index}:String}}"),
+        }
+    }
+
+    /// Emit a dialect-appropriate bind placeholder, including ClickHouse's strongly-typed
+    /// `{pN:<ClickHouseType>}` syntax (`Int64`, `Float64`, `Bool`, `String`, `Nullable(String)`).
+    pub fn typed_placeholder(self, one_based_index: usize, value: &SqlValue) -> String {
+        match self {
+            Self::Postgres => format!("${one_based_index}"),
+            Self::Sqlite | Self::Mysql => "?".to_string(),
+            Self::ClickHouse => {
+                let ch_type = match value {
+                    SqlValue::Int(_) => "Int64",
+                    SqlValue::Float(_) => "Float64",
+                    SqlValue::Bool(_) => "Bool",
+                    SqlValue::Text(_) => "String",
+                    SqlValue::Null => "Nullable(String)",
+                };
+                format!("{{p{one_based_index}:{ch_type}}}")
+            }
+        }
+    }
+
+    pub fn count_distinct_expr(self, expr_sql: &str) -> String {
+        match self {
+            Self::Postgres | Self::Sqlite | Self::Mysql => format!("COUNT(DISTINCT {expr_sql})"),
+            Self::ClickHouse => format!("uniqExact({expr_sql})"),
         }
     }
 
@@ -104,13 +134,24 @@ impl Dialect {
                 format!("CONCAT(YEAR({expr_sql}), '-Q', QUARTER({expr_sql}))")
             }
             (Self::Mysql, TemporalUnit::Year) => format!("DATE_FORMAT({expr_sql}, '%Y-01-01')"),
+
+            (Self::ClickHouse, TemporalUnit::Second) => format!("toStartOfSecond({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Minute) => format!("toStartOfMinute({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Hour) => format!("toStartOfHour({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Day) => format!("toStartOfDay({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Week) => format!("toStartOfWeek({expr_sql}, 1)"),
+            (Self::ClickHouse, TemporalUnit::Month) => format!("toStartOfMonth({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Quarter) => format!("toStartOfQuarter({expr_sql})"),
+            (Self::ClickHouse, TemporalUnit::Year) => format!("toStartOfYear({expr_sql})"),
         }
     }
 
     pub fn like_expr(self, expr_sql: &str, placeholder: &str, case_sensitive: bool) -> String {
         match (self, case_sensitive) {
-            (Self::Postgres, true) => format!("{expr_sql} LIKE {placeholder}"),
-            (Self::Postgres, false) => format!("{expr_sql} ILIKE {placeholder}"),
+            (Self::Postgres | Self::ClickHouse, true) => format!("{expr_sql} LIKE {placeholder}"),
+            (Self::Postgres | Self::ClickHouse, false) => {
+                format!("{expr_sql} ILIKE {placeholder}")
+            }
             (Self::Sqlite | Self::Mysql, true) => format!("{expr_sql} LIKE {placeholder}"),
             (Self::Sqlite | Self::Mysql, false) => {
                 format!("LOWER({expr_sql}) LIKE LOWER({placeholder})")
@@ -121,6 +162,7 @@ impl Dialect {
     pub fn concat_expr(self, parts: &[String]) -> String {
         match self {
             Self::Postgres | Self::Mysql | Self::Sqlite => format!("CONCAT({})", parts.join(", ")),
+            Self::ClickHouse => format!("concat({})", parts.join(", ")),
         }
     }
 
@@ -132,6 +174,10 @@ impl Dialect {
                 format!("SUBSTRING({expr_sql}, {start_sql}, {len})")
             }
             (Self::Postgres | Self::Mysql, None) => format!("SUBSTRING({expr_sql}, {start_sql})"),
+            (Self::ClickHouse, Some(len)) => {
+                format!("substring({expr_sql}, {start_sql}, {len})")
+            }
+            (Self::ClickHouse, None) => format!("substring({expr_sql}, {start_sql})"),
         }
     }
 
@@ -141,11 +187,13 @@ impl Dialect {
             Self::Mysql | Self::Sqlite => {
                 format!("REGEXP_SUBSTR({expr_sql}, {pattern_placeholder})")
             }
+            Self::ClickHouse => format!("extract({expr_sql}, {pattern_placeholder})"),
         }
     }
 
     /// Dialect-specific boolean regex filter predicate (`~` / `~*` in PostgreSQL,
-    /// `REGEXP_LIKE(..., 'c'|'i')` in MySQL 8+, and `REGEXP_MATCH(..., 1|0)` in SQLite).
+    /// `REGEXP_LIKE(..., 'c'|'i')` in MySQL 8+, `REGEXP_MATCH(..., 1|0)` in SQLite,
+    /// and `match(...)` in ClickHouse).
     pub fn regex_match_filter_expr(
         self,
         expr_sql: &str,
@@ -159,19 +207,23 @@ impl Dialect {
             (Self::Mysql, false) => format!("REGEXP_LIKE({expr_sql}, {pattern_placeholder}, 'i')"),
             (Self::Sqlite, true) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 1)"),
             (Self::Sqlite, false) => format!("REGEXP_MATCH({expr_sql}, {pattern_placeholder}, 0)"),
+            (Self::ClickHouse, true) => format!("match({expr_sql}, {pattern_placeholder})"),
+            (Self::ClickHouse, false) => {
+                format!("match({expr_sql}, concat('(?i)', {pattern_placeholder}))")
+            }
         }
     }
 
     /// Dialect-specific `LIMIT` / `OFFSET` clause.
     ///
     /// Both SQLite (`LIMIT -1 OFFSET N`) and MySQL (`LIMIT 18446744073709551615 OFFSET N`)
-    /// reject a bare `OFFSET N` without `LIMIT`, whereas PostgreSQL allows standalone `OFFSET N`.
+    /// reject a bare `OFFSET N` without `LIMIT`, whereas PostgreSQL and ClickHouse allow standalone `OFFSET N`.
     pub fn limit_offset_clause(self, limit: Option<u64>, offset: Option<u64>) -> String {
         match (limit, offset) {
             (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
             (Some(l), None) => format!(" LIMIT {l}"),
             (None, Some(o)) => match self {
-                Self::Postgres => format!(" OFFSET {o}"),
+                Self::Postgres | Self::ClickHouse => format!(" OFFSET {o}"),
                 Self::Sqlite => format!(" LIMIT -1 OFFSET {o}"),
                 Self::Mysql => format!(" LIMIT 18446744073709551615 OFFSET {o}"),
             },
@@ -186,6 +238,7 @@ impl Dialect {
                 format!("PERCENTILE_CONT({p_str}) WITHIN GROUP (ORDER BY {expr_sql})")
             }
             Self::Sqlite => format!("PERCENTILE({expr_sql}, {p_str})"),
+            Self::ClickHouse => format!("quantileExact({p_str})({expr_sql})"),
         }
     }
 
@@ -246,6 +299,17 @@ impl Dialect {
                 };
                 format!("{fn_name}({expr_sql}, INTERVAL {qty} {u})")
             }
+            Self::ClickHouse => {
+                if amount == 0 {
+                    return format!("toDateTime({expr_sql})");
+                }
+                let (fn_name, abs_d) = if amount < 0 {
+                    ("dateSub", amount.unsigned_abs())
+                } else {
+                    ("dateAdd", amount.unsigned_abs())
+                };
+                format!("{fn_name}({}, {abs_d}, {expr_sql})", pg_unit_name(unit))
+            }
         }
     }
 
@@ -294,6 +358,12 @@ impl Dialect {
                     format!("DATE_ADD({expr_sql}, INTERVAL ({amount_sql}) {upper})")
                 }
             },
+            Self::ClickHouse => {
+                format!(
+                    "dateAdd({}, ({amount_sql}), {expr_sql})",
+                    pg_unit_name(unit)
+                )
+            }
         }
     }
 
@@ -361,6 +431,9 @@ impl Dialect {
                     TemporalUnit::Year => "YEAR",
                 };
                 format!("TIMESTAMPDIFF({mysql_unit}, {start_sql}, {end_sql})")
+            }
+            (Self::ClickHouse, unit) => {
+                format!("dateDiff('{}', {start_sql}, {end_sql})", pg_unit_name(unit))
             }
         }
     }
@@ -535,6 +608,13 @@ impl Dialect {
                     format!("DATE_FORMAT({b}, '%Y-%m-%d %H:%i:%s')")
                 }
             },
+            Self::ClickHouse => {
+                let base = match bind_as_of.as_mut() {
+                    Some(f) => format!("toDateTime({})", f()),
+                    None => "today()".to_string(),
+                };
+                self.temporal_bucket(&base, unit)
+            }
         }
     }
 
@@ -605,6 +685,14 @@ impl Dialect {
                 };
                 format!("{fn_name}({start}, INTERVAL {qty} {u})")
             }
+            Self::ClickHouse => {
+                let (fn_name, abs_d) = if delta < 0 {
+                    ("dateSub", delta.unsigned_abs())
+                } else {
+                    ("dateAdd", delta.unsigned_abs())
+                };
+                format!("{fn_name}({}, {abs_d}, {start})", pg_unit_name(unit))
+            }
         }
     }
 }
@@ -641,6 +729,7 @@ impl fmt::Display for Dialect {
             Self::Postgres => f.write_str("postgres"),
             Self::Sqlite => f.write_str("sqlite"),
             Self::Mysql => f.write_str("mysql"),
+            Self::ClickHouse => f.write_str("clickhouse"),
         }
     }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod pass10_eval;
+mod pass11_eval;
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
@@ -1319,6 +1320,7 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             Some(admin.id),
         )?;
@@ -1334,6 +1336,7 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             Some(admin.id),
         )?;
@@ -1384,6 +1387,7 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             Some(admin.id),
         )?;
@@ -1399,6 +1403,7 @@ fn eval_alerts_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::e
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             Some(admin.id),
         )?;
@@ -1735,6 +1740,7 @@ fn eval_e2e_bi_pipeline_fixture(
             enabled: true,
             cron_schedule: None,
             attachment_format: None,
+            ..Default::default()
         },
         Some(admin.id),
     )?;
@@ -2456,6 +2462,8 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
             } else if let Some(res) = pass9_eval::eval_pass9_kind(other, fixture) {
                 res
             } else if let Some(res) = pass10_eval::eval_pass10_kind(other, fixture) {
+                res
+            } else if let Some(res) = pass11_eval::eval_pass11_kind(other, fixture) {
                 res
             } else {
                 Err(format!("unknown fixture kind: {other}").into())

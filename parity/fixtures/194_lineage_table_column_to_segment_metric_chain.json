@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_table_segment_metric",
+  "description": "Full directed dependency graph linking physical tables & columns -> segments & metrics -> models & cards -> dashboards & alerts"
+}

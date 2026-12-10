@@ -982,9 +982,10 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("POST", ["api", "alert", "evaluate-due"]) => {
             handle_evaluate_due_alerts(current_user.as_ref(), &req.body, state)
         }
+        ("GET", ["api", "alert", id_str]) => handle_get_alert(id_str, state),
         ("DELETE", ["api", "alert", id_str]) => handle_delete_alert(id_str, state),
         ("POST", ["api", "alert", id_str, "evaluate"]) => {
-            handle_evaluate_alert(id_str, current_user.as_ref(), state)
+            handle_evaluate_alert(id_str, &req.body, current_user.as_ref(), state)
         }
 
         // Signed JWT Static Embedding (admin token signing)
@@ -1034,6 +1035,12 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", ["api", "lineage"]) => handle_lineage(current_user.as_ref(), req, state),
         ("GET", ["api", "lineage", "impact"]) => {
             handle_lineage_impact(current_user.as_ref(), req, state)
+        }
+        ("GET", ["api", "lineage", "table", table_name]) => {
+            handle_lineage_table(table_name, current_user.as_ref(), req, state)
+        }
+        ("GET", ["api", "lineage", "card", id_str]) => {
+            handle_lineage_card(id_str, current_user.as_ref(), state)
         }
 
         // Reusable SQL Snippets (`{{snippet: Name}}`)
@@ -1967,6 +1974,20 @@ fn handle_create_alert(
     }
 }
 
+fn handle_get_alert(id_str: &str, state: &ServerState) -> HttpResponse {
+    let Ok(id) = id_str.parse::<i64>() else {
+        return bad_request("invalid alert id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    match catalog.get_alert(id) {
+        Ok(alert) => json_ok(&alert),
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
 fn handle_delete_alert(id_str: &str, state: &ServerState) -> HttpResponse {
     let Ok(id) = id_str.parse::<i64>() else {
         return bad_request("invalid alert id");
@@ -1988,11 +2009,20 @@ fn handle_list_alert_deliveries(state: &ServerState) -> HttpResponse {
 
 fn handle_evaluate_alert(
     id_str: &str,
+    body: &[u8],
     user: Option<&UserRecord>,
     state: &ServerState,
 ) -> HttpResponse {
     let Ok(alert_id) = id_str.parse::<i64>() else {
         return bad_request("invalid alert id");
+    };
+    let explicit_ts: Option<i64> = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(v) => v.get("evaluated_at").and_then(Value::as_i64),
+            Err(err) => return bad_request(&format!("invalid alert evaluate payload: {err}")),
+        }
     };
 
     let (alert, card, db, prepared) = {
@@ -2041,7 +2071,10 @@ fn handle_evaluate_alert(
         && alert.channel_target.starts_with("http://")
     {
         let http_sink = HttpWebhookSink::default();
-        let res = evaluate_alert(&alert, &card.name, &dataset, &http_sink);
+        let res = match explicit_ts {
+            Some(ts) => evaluate_alert_at(&alert, &card.name, &dataset, &http_sink, ts),
+            None => evaluate_alert(&alert, &card.name, &dataset, &http_sink),
+        };
         if let Ok(ref ok_res) = res {
             if let Some(ref notif) = ok_res.notification {
                 let _ = state.alert_sink.deliver(notif);
@@ -2049,14 +2082,27 @@ fn handle_evaluate_alert(
         }
         res
     } else {
-        evaluate_alert(&alert, &card.name, &dataset, &state.alert_sink)
+        match explicit_ts {
+            Some(ts) => evaluate_alert_at(&alert, &card.name, &dataset, &state.alert_sink, ts),
+            None => evaluate_alert(&alert, &card.name, &dataset, &state.alert_sink),
+        }
     };
 
     match eval_res {
         Ok(res) => {
-            if res.triggered {
-                if let Ok(catalog) = state.catalog.lock() {
-                    let _ = catalog.mark_alert_triggered(alert.id);
+            if let Ok(catalog) = state.catalog.lock() {
+                if let Some(obs) = res.observed_value {
+                    let _ = catalog.update_alert_observed_value(alert.id, obs);
+                }
+                if res.triggered {
+                    match explicit_ts {
+                        Some(ts) => {
+                            let _ = catalog.mark_alert_triggered_at(alert.id, ts);
+                        }
+                        None => {
+                            let _ = catalog.mark_alert_triggered(alert.id);
+                        }
+                    }
                     if let Some(ref notif) = res.notification {
                         let _ = catalog.record_audit_event(
                             user.map(|u| u.id),
@@ -3772,8 +3818,11 @@ fn handle_evaluate_due_alerts(
 
         match eval_res {
             Ok(res) => {
-                if res.triggered {
-                    if let Ok(catalog) = state.catalog.lock() {
+                if let Ok(catalog) = state.catalog.lock() {
+                    if let Some(obs) = res.observed_value {
+                        let _ = catalog.update_alert_observed_value(alert.id, obs);
+                    }
+                    if res.triggered {
                         let _ = catalog.mark_alert_triggered_at(alert.id, now_unix);
                         if let Some(ref notif) = res.notification {
                             let _ = catalog.record_audit_event(
@@ -4989,6 +5038,51 @@ fn handle_lineage_impact(
     };
     let impact = graph.query_impact(table, column, db_id);
     json_ok(&impact)
+}
+
+fn handle_lineage_table(
+    table_name: &str,
+    user: Option<&UserRecord>,
+    req: &HttpRequest,
+    state: &ServerState,
+) -> HttpResponse {
+    let column = req.query_params.get("column").map(String::as_str);
+    let db_id = req
+        .query_params
+        .get("database_id")
+        .and_then(|s| s.parse::<i64>().ok());
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let graph = match build_lineage_graph(&catalog, user) {
+        Ok(g) => g,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    let report = graph.inspect_table(table_name, column, db_id);
+    json_ok(&report)
+}
+
+fn handle_lineage_card(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid card id");
+    };
+    let catalog = match state.catalog.lock() {
+        Ok(c) => c,
+        Err(_) => return internal_error("catalog lock poisoned"),
+    };
+    let graph = match build_lineage_graph(&catalog, user) {
+        Ok(g) => g,
+        Err(err) => return HttpResponse::from_error(err),
+    };
+    match graph.inspect_card(card_id) {
+        Some(report) => json_ok(&report),
+        None => HttpResponse::from_error(QueryError::NotFound(format!("card {card_id} not found"))),
+    }
 }
 
 fn handle_list_snippets(

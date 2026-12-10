@@ -1,0 +1,4 @@
+{
+  "kind": "p11_clickhouse_typed_params",
+  "description": "ClickHouse typed parameter bindings ({p1:String}, {p2:Int64}, {p3:Float64}, {p4:Bool}), native template tags & DDL literal inlining"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p11_clickhouse_ctes_sandboxes_masks",
+  "description": "ClickHouse nested CTE models, row-level sandbox injection & all 4 SQL PII masking strategies (EmailMask/Last4/Sha256/RedactNull)"
+}

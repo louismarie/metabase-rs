@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[serde(rename_all = "lowercase")]
 pub enum LineageNodeKind {
     Table,
+    Segment,
+    Metric,
     Snippet,
     Model,
     Card,
@@ -47,6 +49,8 @@ pub struct LineageEdge {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LineageSummary {
     pub tables: usize,
+    pub segments: usize,
+    pub metrics: usize,
     pub snippets: usize,
     pub models: usize,
     pub cards: usize,
@@ -86,12 +90,55 @@ pub struct ImpactReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database_id: Option<i64>,
     pub matched_source_nodes: Vec<String>,
+    #[serde(default)]
+    pub impacted_segments: Vec<ImpactedAsset>,
+    #[serde(default)]
+    pub impacted_metrics: Vec<ImpactedAsset>,
     pub impacted_snippets: Vec<ImpactedAsset>,
     pub impacted_models: Vec<ImpactedAsset>,
     pub impacted_cards: Vec<ImpactedAsset>,
     pub impacted_dashboards: Vec<ImpactedAsset>,
     pub impacted_alerts: Vec<ImpactedAsset>,
     pub total_impacted: usize,
+    pub has_cycles: bool,
+    pub cycles: Vec<Vec<String>>,
+}
+
+/// Complete table & column lineage inspection report returned by `GET /api/lineage/table/{table}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableLineageReport {
+    pub table: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_id: Option<i64>,
+    pub columns: Vec<String>,
+    pub impact: ImpactReport,
+}
+
+/// Full bidirectional (upstream dependencies + downstream blast radius) lineage inspection for
+/// a saved card or CTE model returned by `GET /api/lineage/card/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CardLineageReport {
+    pub card_id: i64,
+    pub node_id: String,
+    pub kind: LineageNodeKind,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_id: Option<i64>,
+    pub upstream_tables: Vec<ImpactedAsset>,
+    pub upstream_columns: BTreeMap<String, Vec<String>>,
+    pub upstream_segments: Vec<ImpactedAsset>,
+    pub upstream_metrics: Vec<ImpactedAsset>,
+    pub upstream_snippets: Vec<ImpactedAsset>,
+    pub upstream_models: Vec<ImpactedAsset>,
+    pub upstream_cards: Vec<ImpactedAsset>,
+    pub downstream_models: Vec<ImpactedAsset>,
+    pub downstream_cards: Vec<ImpactedAsset>,
+    pub downstream_dashboards: Vec<ImpactedAsset>,
+    pub downstream_alerts: Vec<ImpactedAsset>,
+    pub total_upstream: usize,
+    pub total_downstream: usize,
     pub has_cycles: bool,
     pub cycles: Vec<Vec<String>>,
 }
@@ -165,6 +212,8 @@ impl LineageGraph {
             }
         }
 
+        let mut impacted_segments = Vec::new();
+        let mut impacted_metrics = Vec::new();
         let mut impacted_snippets = Vec::new();
         let mut impacted_models = Vec::new();
         let mut impacted_cards = Vec::new();
@@ -184,6 +233,8 @@ impl LineageGraph {
                 dependency_path,
             };
             match node.kind {
+                LineageNodeKind::Segment => impacted_segments.push(asset),
+                LineageNodeKind::Metric => impacted_metrics.push(asset),
                 LineageNodeKind::Snippet => impacted_snippets.push(asset),
                 LineageNodeKind::Model => impacted_models.push(asset),
                 LineageNodeKind::Card => impacted_cards.push(asset),
@@ -200,13 +251,17 @@ impl LineageGraph {
                     .then_with(|| a.id.cmp(&b.id))
             });
         };
+        sort_assets(&mut impacted_segments);
+        sort_assets(&mut impacted_metrics);
         sort_assets(&mut impacted_snippets);
         sort_assets(&mut impacted_models);
         sort_assets(&mut impacted_cards);
         sort_assets(&mut impacted_dashboards);
         sort_assets(&mut impacted_alerts);
 
-        let total_impacted = impacted_snippets.len()
+        let total_impacted = impacted_segments.len()
+            + impacted_metrics.len()
+            + impacted_snippets.len()
             + impacted_models.len()
             + impacted_cards.len()
             + impacted_dashboards.len()
@@ -217,6 +272,8 @@ impl LineageGraph {
             target_column: target_col_lower,
             database_id,
             matched_source_nodes,
+            impacted_segments,
+            impacted_metrics,
             impacted_snippets,
             impacted_models,
             impacted_cards,
@@ -226,6 +283,247 @@ impl LineageGraph {
             has_cycles: self.has_cycles,
             cycles: self.cycles.clone(),
         }
+    }
+
+    /// Inspect table (and optional column) metadata + full downstream breaking-change blast radius.
+    pub fn inspect_table(
+        &self,
+        table: &str,
+        column: Option<&str>,
+        database_id: Option<i64>,
+    ) -> TableLineageReport {
+        let impact = self.query_impact(table, column, database_id);
+        let mut cols = BTreeSet::new();
+        for node in &self.nodes {
+            if node.kind == LineageNodeKind::Table
+                && node.name.eq_ignore_ascii_case(table.trim())
+                && database_id.is_none_or(|db_id| node.database_id == Some(db_id))
+            {
+                if let Some(arr) = node.metadata.get("columns").and_then(Value::as_array) {
+                    for c in arr {
+                        if let Some(s) = c.as_str() {
+                            cols.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        TableLineageReport {
+            table: impact.target_table.clone(),
+            column: impact.target_column.clone(),
+            database_id,
+            columns: cols.into_iter().collect(),
+            impact,
+        }
+    }
+
+    /// Inspect both upstream dependencies (physical tables, columns, segments, metrics, snippets,
+    /// parent models/cards) and downstream blast radius (child models/cards, dashboards, alerts)
+    /// for a saved card or CTE model with cycle-safe BFS traversal.
+    pub fn inspect_card(&self, card_id: i64) -> Option<CardLineageReport> {
+        let target_node = self.nodes.iter().find(|n| {
+            matches!(n.kind, LineageNodeKind::Card | LineageNodeKind::Model)
+                && n.entity_id == Some(card_id)
+        })?;
+
+        let node_map: BTreeMap<&str, &LineageNode> =
+            self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut incoming: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for edge in &self.edges {
+            incoming
+                .entry(edge.to.as_str())
+                .or_default()
+                .push(edge.from.as_str());
+            outgoing
+                .entry(edge.from.as_str())
+                .or_default()
+                .push(edge.to.as_str());
+        }
+
+        // Upstream BFS (cycle-safe)
+        let mut up_visited: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+        let mut up_q: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
+        up_q.push_back((target_node.id.clone(), 0, vec![target_node.id.clone()]));
+        let mut up_seen = BTreeSet::new();
+        up_seen.insert(target_node.id.clone());
+
+        while let Some((cur, dist, path)) = up_q.pop_front() {
+            if let Some(parents) = incoming.get(cur.as_str()) {
+                for &p in parents {
+                    if up_seen.insert(p.to_string()) {
+                        let mut next_path = path.clone();
+                        next_path.push(p.to_string());
+                        up_visited.insert(p.to_string(), (dist + 1, next_path.clone()));
+                        up_q.push_back((p.to_string(), dist + 1, next_path));
+                    }
+                }
+            }
+        }
+
+        // Downstream BFS (cycle-safe)
+        let mut down_visited: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+        let mut down_q: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
+        down_q.push_back((target_node.id.clone(), 0, vec![target_node.id.clone()]));
+        let mut down_seen = BTreeSet::new();
+        down_seen.insert(target_node.id.clone());
+
+        while let Some((cur, dist, path)) = down_q.pop_front() {
+            if let Some(children) = outgoing.get(cur.as_str()) {
+                for &c in children {
+                    if down_seen.insert(c.to_string()) {
+                        let mut next_path = path.clone();
+                        next_path.push(c.to_string());
+                        down_visited.insert(c.to_string(), (dist + 1, next_path.clone()));
+                        down_q.push_back((c.to_string(), dist + 1, next_path));
+                    }
+                }
+            }
+        }
+
+        // Collect column-level attribution for every physical table feeding this card or any upstream node.
+        let mut upstream_cols_set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for edge in &self.edges {
+            if up_seen.contains(&edge.to) {
+                if let Some(src) = node_map.get(edge.from.as_str()) {
+                    if src.kind == LineageNodeKind::Table {
+                        let entry = upstream_cols_set
+                            .entry(src.name.to_ascii_lowercase())
+                            .or_default();
+                        for c in &edge.columns {
+                            entry.insert(c.clone());
+                        }
+                        if edge.selects_all_columns {
+                            if let Some(arr) = src.metadata.get("columns").and_then(Value::as_array)
+                            {
+                                for c in arr {
+                                    if let Some(s) = c.as_str() {
+                                        entry.insert(s.to_ascii_lowercase());
+                                    }
+                                }
+                            } else {
+                                entry.insert("*".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let upstream_columns: BTreeMap<String, Vec<String>> = upstream_cols_set
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        let mut upstream_tables = Vec::new();
+        let mut upstream_segments = Vec::new();
+        let mut upstream_metrics = Vec::new();
+        let mut upstream_snippets = Vec::new();
+        let mut upstream_models = Vec::new();
+        let mut upstream_cards = Vec::new();
+
+        for (nid, (hop_distance, dependency_path)) in up_visited {
+            let Some(node) = node_map.get(nid.as_str()) else {
+                continue;
+            };
+            let asset = ImpactedAsset {
+                id: node.id.clone(),
+                kind: node.kind,
+                name: node.name.clone(),
+                entity_id: node.entity_id,
+                hop_distance,
+                dependency_path,
+            };
+            match node.kind {
+                LineageNodeKind::Table => upstream_tables.push(asset),
+                LineageNodeKind::Segment => upstream_segments.push(asset),
+                LineageNodeKind::Metric => upstream_metrics.push(asset),
+                LineageNodeKind::Snippet => upstream_snippets.push(asset),
+                LineageNodeKind::Model => upstream_models.push(asset),
+                LineageNodeKind::Card => upstream_cards.push(asset),
+                LineageNodeKind::Dashboard | LineageNodeKind::Alert => {}
+            }
+        }
+
+        let mut downstream_models = Vec::new();
+        let mut downstream_cards = Vec::new();
+        let mut downstream_dashboards = Vec::new();
+        let mut downstream_alerts = Vec::new();
+
+        for (nid, (hop_distance, dependency_path)) in down_visited {
+            let Some(node) = node_map.get(nid.as_str()) else {
+                continue;
+            };
+            let asset = ImpactedAsset {
+                id: node.id.clone(),
+                kind: node.kind,
+                name: node.name.clone(),
+                entity_id: node.entity_id,
+                hop_distance,
+                dependency_path,
+            };
+            match node.kind {
+                LineageNodeKind::Model => downstream_models.push(asset),
+                LineageNodeKind::Card => downstream_cards.push(asset),
+                LineageNodeKind::Dashboard => downstream_dashboards.push(asset),
+                LineageNodeKind::Alert => downstream_alerts.push(asset),
+                LineageNodeKind::Table
+                | LineageNodeKind::Segment
+                | LineageNodeKind::Metric
+                | LineageNodeKind::Snippet => {}
+            }
+        }
+
+        let sort_assets = |v: &mut Vec<ImpactedAsset>| {
+            v.sort_by(|a, b| {
+                a.hop_distance
+                    .cmp(&b.hop_distance)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        };
+        sort_assets(&mut upstream_tables);
+        sort_assets(&mut upstream_segments);
+        sort_assets(&mut upstream_metrics);
+        sort_assets(&mut upstream_snippets);
+        sort_assets(&mut upstream_models);
+        sort_assets(&mut upstream_cards);
+        sort_assets(&mut downstream_models);
+        sort_assets(&mut downstream_cards);
+        sort_assets(&mut downstream_dashboards);
+        sort_assets(&mut downstream_alerts);
+
+        let total_upstream = upstream_tables.len()
+            + upstream_segments.len()
+            + upstream_metrics.len()
+            + upstream_snippets.len()
+            + upstream_models.len()
+            + upstream_cards.len();
+        let total_downstream = downstream_models.len()
+            + downstream_cards.len()
+            + downstream_dashboards.len()
+            + downstream_alerts.len();
+
+        Some(CardLineageReport {
+            card_id,
+            node_id: target_node.id.clone(),
+            kind: target_node.kind,
+            name: target_node.name.clone(),
+            database_id: target_node.database_id,
+            upstream_tables,
+            upstream_columns,
+            upstream_segments,
+            upstream_metrics,
+            upstream_snippets,
+            upstream_models,
+            upstream_cards,
+            downstream_models,
+            downstream_cards,
+            downstream_dashboards,
+            downstream_alerts,
+            total_upstream,
+            total_downstream,
+            has_cycles: self.has_cycles,
+            cycles: self.cycles.clone(),
+        })
     }
 
     /// Return all direct and transitive upstream node IDs that `node_id` depends on.
@@ -330,7 +628,193 @@ pub fn build_lineage_graph(
         table_cols_by_db.insert(db.id, t_cols);
     }
 
-    // 2. Register visible SQL Snippets and snippet -> snippet dependencies.
+    // 2a. Register governed Semantic Segments & Metrics and table -> segment/metric edges.
+    let all_segments = catalog.list_segments(None, None, true)?;
+    let all_metrics = catalog.list_metrics(None, None, true)?;
+    let mut seg_id_by_db_name: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    let mut seg_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut met_id_by_db_name: BTreeMap<(i64, String), i64> = BTreeMap::new();
+    let mut met_ids: BTreeSet<i64> = BTreeSet::new();
+
+    for seg in &all_segments {
+        let nid = format!("segment:{}", seg.id);
+        nodes_map.insert(
+            nid,
+            LineageNode {
+                id: format!("segment:{}", seg.id),
+                kind: LineageNodeKind::Segment,
+                name: seg.name.clone(),
+                database_id: Some(seg.database_id),
+                entity_id: Some(seg.id),
+                collection_id: None,
+                metadata: json!({
+                    "table_name": seg.table_name,
+                    "archived": seg.archived,
+                }),
+            },
+        );
+        seg_ids.insert(seg.id);
+        seg_id_by_db_name.insert((seg.database_id, seg.name.to_ascii_lowercase()), seg.id);
+    }
+
+    for met in &all_metrics {
+        let nid = format!("metric:{}", met.id);
+        nodes_map.insert(
+            nid,
+            LineageNode {
+                id: format!("metric:{}", met.id),
+                kind: LineageNodeKind::Metric,
+                name: met.name.clone(),
+                database_id: Some(met.database_id),
+                entity_id: Some(met.id),
+                collection_id: None,
+                metadata: json!({
+                    "table_name": met.table_name,
+                    "archived": met.archived,
+                }),
+            },
+        );
+        met_ids.insert(met.id);
+        met_id_by_db_name.insert((met.database_id, met.name.to_ascii_lowercase()), met.id);
+    }
+
+    let resolve_seg_ref = |db_id: i64, v: &Value| -> Option<i64> {
+        if let Some(id) = v.as_i64() {
+            return seg_ids.contains(&id).then_some(id);
+        }
+        v.as_str().and_then(|s| {
+            seg_id_by_db_name
+                .get(&(db_id, s.trim().to_ascii_lowercase()))
+                .copied()
+        })
+    };
+    let resolve_met_ref = |db_id: i64, v: &Value| -> Option<i64> {
+        if let Some(id) = v.as_i64() {
+            return met_ids.contains(&id).then_some(id);
+        }
+        v.as_str().and_then(|s| {
+            met_id_by_db_name
+                .get(&(db_id, s.trim().to_ascii_lowercase()))
+                .copied()
+        })
+    };
+
+    for seg in &all_segments {
+        let to_id = format!("segment:{}", seg.id);
+        let (t_map, f_map) = id_maps_by_db
+            .get(&seg.database_id)
+            .cloned()
+            .unwrap_or_default();
+        let resolved_def = resolve_mbql_ids(&seg.definition, &t_map, &f_map);
+        let fields = extract_mbql_field_names(&resolved_def);
+        let tbl_lower = seg.table_name.trim().to_ascii_lowercase();
+        let from_tbl_id = format!("table:{}:{tbl_lower}", seg.database_id);
+        nodes_map
+            .entry(from_tbl_id.clone())
+            .or_insert_with(|| LineageNode {
+                id: from_tbl_id.clone(),
+                kind: LineageNodeKind::Table,
+                name: seg.table_name.clone(),
+                database_id: Some(seg.database_id),
+                entity_id: None,
+                collection_id: None,
+                metadata: json!({}),
+            });
+        let known_cols = table_cols_by_db
+            .get(&seg.database_id)
+            .and_then(|m| m.get(&tbl_lower));
+        let matched_cols: BTreeSet<String> = if let Some(kcols) = known_cols {
+            fields
+                .iter()
+                .filter(|f| kcols.contains(*f))
+                .cloned()
+                .collect()
+        } else {
+            fields
+        };
+        let entry = edges_map
+            .entry((from_tbl_id, to_id.clone(), "table_to_segment".to_string()))
+            .or_insert_with(|| (BTreeSet::new(), false));
+        entry.0.extend(matched_cols);
+
+        let (sub_segs, _) = extract_mbql_semantic_refs(&seg.definition);
+        for sref in sub_segs {
+            if let Some(dep_id) = resolve_seg_ref(seg.database_id, &sref) {
+                edges_map
+                    .entry((
+                        format!("segment:{dep_id}"),
+                        to_id.clone(),
+                        "segment_to_segment".to_string(),
+                    ))
+                    .or_insert_with(|| (BTreeSet::new(), false));
+            }
+        }
+    }
+
+    for met in &all_metrics {
+        let to_id = format!("metric:{}", met.id);
+        let (t_map, f_map) = id_maps_by_db
+            .get(&met.database_id)
+            .cloned()
+            .unwrap_or_default();
+        let resolved_def = resolve_mbql_ids(&met.definition, &t_map, &f_map);
+        let fields = extract_mbql_field_names(&resolved_def);
+        let tbl_lower = met.table_name.trim().to_ascii_lowercase();
+        let from_tbl_id = format!("table:{}:{tbl_lower}", met.database_id);
+        nodes_map
+            .entry(from_tbl_id.clone())
+            .or_insert_with(|| LineageNode {
+                id: from_tbl_id.clone(),
+                kind: LineageNodeKind::Table,
+                name: met.table_name.clone(),
+                database_id: Some(met.database_id),
+                entity_id: None,
+                collection_id: None,
+                metadata: json!({}),
+            });
+        let known_cols = table_cols_by_db
+            .get(&met.database_id)
+            .and_then(|m| m.get(&tbl_lower));
+        let matched_cols: BTreeSet<String> = if let Some(kcols) = known_cols {
+            fields
+                .iter()
+                .filter(|f| kcols.contains(*f))
+                .cloned()
+                .collect()
+        } else {
+            fields
+        };
+        let entry = edges_map
+            .entry((from_tbl_id, to_id.clone(), "table_to_metric".to_string()))
+            .or_insert_with(|| (BTreeSet::new(), false));
+        entry.0.extend(matched_cols);
+
+        let (sub_segs, sub_mets) = extract_mbql_semantic_refs(&met.definition);
+        for sref in sub_segs {
+            if let Some(dep_id) = resolve_seg_ref(met.database_id, &sref) {
+                edges_map
+                    .entry((
+                        format!("segment:{dep_id}"),
+                        to_id.clone(),
+                        "segment_to_metric".to_string(),
+                    ))
+                    .or_insert_with(|| (BTreeSet::new(), false));
+            }
+        }
+        for mref in sub_mets {
+            if let Some(dep_id) = resolve_met_ref(met.database_id, &mref) {
+                edges_map
+                    .entry((
+                        format!("metric:{dep_id}"),
+                        to_id.clone(),
+                        "metric_to_metric".to_string(),
+                    ))
+                    .or_insert_with(|| (BTreeSet::new(), false));
+            }
+        }
+    }
+
+    // 2b. Register visible SQL Snippets and snippet -> snippet dependencies.
     let all_snippets = catalog.list_snippets(true)?;
     let mut snippet_by_lower_name: BTreeMap<String, crate::snippets::SqlSnippetRecord> =
         BTreeMap::new();
@@ -502,6 +986,32 @@ pub fn build_lineage_graph(
                 }
             }
         } else {
+            let (seg_refs, met_refs) = extract_mbql_semantic_refs(&card.dataset_query);
+            for sref in seg_refs {
+                if let Some(seg_id) = resolve_seg_ref(card.database_id, &sref) {
+                    let rel = if to_is_model {
+                        "segment_to_model"
+                    } else {
+                        "segment_to_card"
+                    };
+                    edges_map
+                        .entry((format!("segment:{seg_id}"), to_id.clone(), rel.to_string()))
+                        .or_insert_with(|| (BTreeSet::new(), false));
+                }
+            }
+            for mref in met_refs {
+                if let Some(met_id) = resolve_met_ref(card.database_id, &mref) {
+                    let rel = if to_is_model {
+                        "metric_to_model"
+                    } else {
+                        "metric_to_card"
+                    };
+                    edges_map
+                        .entry((format!("metric:{met_id}"), to_id.clone(), rel.to_string()))
+                        .or_insert_with(|| (BTreeSet::new(), false));
+                }
+            }
+
             let referenced_tables = extract_mbql_tables(&resolved);
             let mbql_fields = extract_mbql_field_names(&resolved);
             let selects_all = mbql_query_selects_all(&resolved);
@@ -652,6 +1162,8 @@ pub fn build_lineage_graph(
 
     let mut summary = LineageSummary {
         tables: 0,
+        segments: 0,
+        metrics: 0,
         snippets: 0,
         models: 0,
         cards: 0,
@@ -663,6 +1175,8 @@ pub fn build_lineage_graph(
     for n in &nodes {
         match n.kind {
             LineageNodeKind::Table => summary.tables += 1,
+            LineageNodeKind::Segment => summary.segments += 1,
+            LineageNodeKind::Metric => summary.metrics += 1,
             LineageNodeKind::Snippet => summary.snippets += 1,
             LineageNodeKind::Model => summary.models += 1,
             LineageNodeKind::Card => summary.cards += 1,
@@ -764,6 +1278,50 @@ fn canonicalize_cycle(cycle: Vec<String>) -> Vec<String> {
         rotated.push(first);
     }
     rotated
+}
+
+fn extract_mbql_semantic_refs(node: &Value) -> (Vec<Value>, Vec<Value>) {
+    let mut segs = Vec::new();
+    let mut mets = Vec::new();
+    collect_mbql_semantic_refs(node, &mut segs, &mut mets, 0);
+    (segs, mets)
+}
+
+fn collect_mbql_semantic_refs(
+    node: &Value,
+    segs: &mut Vec<Value>,
+    mets: &mut Vec<Value>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    match node {
+        Value::Array(arr) => {
+            match arr.first().and_then(Value::as_str) {
+                Some("segment") => {
+                    if let Some(target) = arr.get(1) {
+                        segs.push(target.clone());
+                    }
+                }
+                Some("metric") => {
+                    if let Some(target) = arr.get(1) {
+                        mets.push(target.clone());
+                    }
+                }
+                _ => {}
+            }
+            for item in arr {
+                collect_mbql_semantic_refs(item, segs, mets, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_mbql_semantic_refs(v, segs, mets, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_mbql_field_names(node: &Value) -> BTreeSet<String> {

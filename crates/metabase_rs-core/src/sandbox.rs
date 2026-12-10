@@ -360,8 +360,10 @@ pub fn wrap_native_sql_with_sandboxes_offset(
         if !seen_cols.insert(col_key) {
             continue;
         }
+        let ph = compiled
+            .dialect
+            .typed_placeholder(param_offset + params.len() + 1, &sb.attribute_value);
         params.push(sb.attribute_value.clone());
-        let ph = compiled.dialect.placeholder(param_offset + params.len());
         let qcol = compiled.dialect.quote_ident(&sb.column_name);
         clauses.push(format!("{qcol} = {ph}"));
     }

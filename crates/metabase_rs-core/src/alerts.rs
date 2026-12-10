@@ -2,10 +2,11 @@ use crate::catalog::{Catalog, UserRecord};
 use crate::embed::base64_encode;
 use crate::engine::{dataset_to_csv, dataset_to_json, DatasetResponse, QueryDriver};
 use crate::error::QueryError;
+use crate::masking::{mask_value_in_rust, MaskingStrategy};
 use crate::xlsx::dataset_to_xlsx;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
@@ -14,8 +15,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertConditionType {
+    #[serde(alias = "has_rows")]
     Rows,
+    #[serde(alias = "threshold", alias = "goal_value")]
     Goal,
+    #[serde(alias = "crossing", alias = "goal-crossing")]
+    GoalCrossing,
+    #[serde(alias = "zscore", alias = "z_score", alias = "iqr", alias = "outlier")]
     Anomaly,
 }
 
@@ -24,6 +30,7 @@ impl AlertConditionType {
         match self {
             Self::Rows => "rows",
             Self::Goal => "goal",
+            Self::GoalCrossing => "goal_crossing",
             Self::Anomaly => "anomaly",
         }
     }
@@ -32,7 +39,8 @@ impl AlertConditionType {
         match s.trim().to_ascii_lowercase().as_str() {
             "rows" | "has_rows" => Ok(Self::Rows),
             "goal" | "goal_value" | "threshold" => Ok(Self::Goal),
-            "anomaly" | "zscore" | "z_score" => Ok(Self::Anomaly),
+            "goal_crossing" | "goal-crossing" | "crossing" => Ok(Self::GoalCrossing),
+            "anomaly" | "zscore" | "z_score" | "iqr" | "outlier" => Ok(Self::Anomaly),
             other => Err(QueryError::InvalidMbql(format!(
                 "unsupported alert condition: {other}"
             ))),
@@ -43,11 +51,18 @@ impl AlertConditionType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalComparison {
+    #[serde(alias = "gt")]
     Above,
+    #[serde(alias = "gte")]
     AboveOrEqual,
+    #[serde(alias = "lt")]
     Below,
+    #[serde(alias = "lte")]
     BelowOrEqual,
+    #[serde(alias = "eq")]
     Equal,
+    #[serde(alias = "range")]
+    Between,
 }
 
 impl GoalComparison {
@@ -58,6 +73,7 @@ impl GoalComparison {
             Self::Below => "below",
             Self::BelowOrEqual => "below_or_equal",
             Self::Equal => "equal",
+            Self::Between => "between",
         }
     }
 
@@ -68,6 +84,7 @@ impl GoalComparison {
             "below" | "lt" | "<" => Ok(Self::Below),
             "below_or_equal" | "lte" | "<=" => Ok(Self::BelowOrEqual),
             "equal" | "eq" | "=" | "==" => Ok(Self::Equal),
+            "between" | "range" => Ok(Self::Between),
             other => Err(QueryError::InvalidMbql(format!(
                 "unsupported goal comparison: {other}"
             ))),
@@ -81,6 +98,65 @@ impl GoalComparison {
             Self::Below => observed < threshold,
             Self::BelowOrEqual => observed <= threshold,
             Self::Equal => (observed - threshold).abs() < 1e-9,
+            Self::Between => false,
+        }
+    }
+
+    pub fn matches_with_bounds(
+        self,
+        observed: f64,
+        lower: f64,
+        upper: Option<f64>,
+    ) -> Result<bool, QueryError> {
+        match self {
+            Self::Between => {
+                let hi = upper.ok_or_else(|| {
+                    QueryError::InvalidMbql(
+                        "'between' threshold comparison requires 'goal_upper_value'".into(),
+                    )
+                })?;
+                if !lower.is_finite() || !hi.is_finite() || lower > hi {
+                    return Err(QueryError::InvalidMbql(format!(
+                        "invalid 'between' bounds [{lower}, {hi}]: expected finite lower <= upper"
+                    )));
+                }
+                Ok(observed >= lower && observed <= hi)
+            }
+            other => Ok(other.matches(observed, lower)),
+        }
+    }
+}
+
+/// Statistical detector used when `condition == AlertConditionType::Anomaly`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnomalyMethod {
+    #[default]
+    #[serde(alias = "zscore", alias = "rolling_zscore")]
+    ZScore,
+    #[serde(alias = "tukey", alias = "interquartile")]
+    Iqr,
+    #[serde(alias = "both", alias = "zscore_or_iqr")]
+    Auto,
+}
+
+impl AnomalyMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZScore => "z_score",
+            Self::Iqr => "iqr",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_method(s: &str) -> Result<Self, QueryError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "z_score" | "zscore" | "rolling_zscore" => Ok(Self::ZScore),
+            "iqr" | "tukey" | "interquartile" => Ok(Self::Iqr),
+            "auto" | "both" | "zscore_or_iqr" => Ok(Self::Auto),
+            other => Err(QueryError::InvalidMbql(format!(
+                "unsupported anomaly detection method: {other}"
+            ))),
         }
     }
 }
@@ -157,7 +233,21 @@ pub struct AlertRecord {
     pub card_id: i64,
     pub condition: AlertConditionType,
     pub goal_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_upper_value: Option<f64>,
     pub goal_comparison: GoalComparison,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anomaly_method: Option<AnomalyMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pii_columns: Vec<String>,
     pub channel_type: AlertChannelType,
     pub channel_target: String,
     pub enabled: bool,
@@ -168,6 +258,8 @@ pub struct AlertRecord {
     pub creator_id: Option<i64>,
     pub created_at: i64,
     pub last_triggered_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_value: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -178,8 +270,22 @@ pub struct CreateAlertInput {
     pub condition: AlertConditionType,
     #[serde(default)]
     pub goal_value: Option<f64>,
+    #[serde(default)]
+    pub goal_upper_value: Option<f64>,
     #[serde(default = "default_goal_comparison")]
     pub goal_comparison: GoalComparison,
+    #[serde(default)]
+    pub anomaly_method: Option<AnomalyMethod>,
+    #[serde(default)]
+    pub rolling_window: Option<usize>,
+    #[serde(default)]
+    pub cooldown_secs: Option<i64>,
+    #[serde(default)]
+    pub group_by_column: Option<String>,
+    #[serde(default)]
+    pub metric_column: Option<String>,
+    #[serde(default)]
+    pub pii_columns: Vec<String>,
     #[serde(default = "default_channel_type")]
     pub channel_type: AlertChannelType,
     pub channel_target: String,
@@ -189,6 +295,30 @@ pub struct CreateAlertInput {
     pub cron_schedule: Option<String>,
     #[serde(default)]
     pub attachment_format: Option<AlertAttachmentFormat>,
+}
+
+impl Default for CreateAlertInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            card_id: 0,
+            condition: default_alert_condition(),
+            goal_value: None,
+            goal_upper_value: None,
+            goal_comparison: default_goal_comparison(),
+            anomaly_method: None,
+            rolling_window: None,
+            cooldown_secs: None,
+            group_by_column: None,
+            metric_column: None,
+            pii_columns: Vec::new(),
+            channel_type: default_channel_type(),
+            channel_target: String::new(),
+            enabled: default_enabled(),
+            cron_schedule: None,
+            attachment_format: None,
+        }
+    }
 }
 
 fn default_alert_condition() -> AlertConditionType {
@@ -205,6 +335,58 @@ fn default_channel_type() -> AlertChannelType {
 
 fn default_enabled() -> bool {
     true
+}
+
+/// Deterministic trace step emitted during alert evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlertTraceStep {
+    pub step: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Per-group statistical evaluation details in deterministic `BTreeMap` key order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupEvaluationTrace {
+    pub group_key: String,
+    pub series_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<f64>,
+    pub triggered: bool,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_stddev: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iqr_lower_fence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iqr_upper_fence: Option<f64>,
+}
+
+/// Complete deterministic audit trace of an alert evaluation run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AlertEvaluationTrace {
+    pub condition: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anomaly_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolling_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_secs: Option<i64>,
+    pub cooldown_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_remaining_secs: Option<i64>,
+    pub condition_matched: bool,
+    pub groups_evaluated: Vec<GroupEvaluationTrace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pii_fields_redacted: Vec<String>,
+    pub evaluated_at: i64,
+    pub steps: Vec<AlertTraceStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,6 +407,10 @@ pub struct AlertNotification {
     pub sample_rows: Vec<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AlertAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pii_fields_redacted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<AlertEvaluationTrace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -232,10 +418,14 @@ pub struct AlertEvaluationResult {
     pub alert_id: i64,
     pub triggered: bool,
     pub delivered: bool,
+    #[serde(default)]
+    pub suppressed_by_cooldown: bool,
     pub reason: String,
     pub row_count: usize,
     pub observed_value: Option<f64>,
     pub notification: Option<AlertNotification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<AlertEvaluationTrace>,
 }
 
 // -----------------------------------------------------------------------------
@@ -1010,27 +1200,94 @@ pub fn extract_goal_observed_value(dataset: &DatasetResponse) -> Option<f64> {
     last_num
 }
 
-/// Extract the numeric metric series across all rows (last finite numeric column per row)
-/// for deterministic anomaly detection.
+/// Extract the numeric metric series across all rows (specified `metric_col` or last finite
+/// numeric column per row) for deterministic anomaly detection.
 pub fn extract_metric_series(dataset: &DatasetResponse) -> Vec<f64> {
-    let mut series = Vec::with_capacity(dataset.data.rows.len());
-    for row in &dataset.data.rows {
-        let mut last_num = None;
-        for cell in row {
-            if let Some(n) = cell.as_f64() {
-                if n.is_finite() {
-                    last_num = Some(n);
-                }
+    extract_metric_series_for_column(dataset, None)
+}
+
+fn find_col_index(dataset: &DatasetResponse, name: &str) -> Option<usize> {
+    let target = name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    dataset.data.cols.iter().position(|c| {
+        c.name.eq_ignore_ascii_case(target) || c.display_name.eq_ignore_ascii_case(target)
+    })
+}
+
+fn extract_row_metric(
+    row: &[Value],
+    metric_idx: Option<usize>,
+    exclude_idx: Option<usize>,
+) -> Option<f64> {
+    if let Some(idx) = metric_idx {
+        return row
+            .get(idx)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite());
+    }
+    let mut last_num = None;
+    for (idx, cell) in row.iter().enumerate() {
+        if exclude_idx == Some(idx) {
+            continue;
+        }
+        if let Some(n) = cell.as_f64() {
+            if n.is_finite() {
+                last_num = Some(n);
             }
         }
-        if let Some(v) = last_num {
+    }
+    last_num
+}
+
+pub fn extract_metric_series_for_column(
+    dataset: &DatasetResponse,
+    metric_col: Option<&str>,
+) -> Vec<f64> {
+    let metric_idx = metric_col.and_then(|c| find_col_index(dataset, c));
+    let mut series = Vec::with_capacity(dataset.data.rows.len());
+    for row in &dataset.data.rows {
+        if let Some(v) = extract_row_metric(row, metric_idx, None) {
             series.push(v);
         }
     }
     series
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Partition a grouped query `DatasetResponse` into deterministic `BTreeMap<group_key, Vec<f64>>`
+/// metric time-series for per-group anomaly/threshold/goal-crossing evaluation.
+pub fn extract_grouped_metric_series(
+    dataset: &DatasetResponse,
+    group_col: Option<&str>,
+    metric_col: Option<&str>,
+) -> BTreeMap<String, Vec<f64>> {
+    let mut grouped: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let metric_idx = metric_col.and_then(|c| find_col_index(dataset, c));
+    let Some(g_name) = group_col.map(str::trim).filter(|s| !s.is_empty()) else {
+        let series = extract_metric_series_for_column(dataset, metric_col);
+        grouped.insert("__all__".to_string(), series);
+        return grouped;
+    };
+    let Some(group_idx) = find_col_index(dataset, g_name) else {
+        let series = extract_metric_series_for_column(dataset, metric_col);
+        grouped.insert("__all__".to_string(), series);
+        return grouped;
+    };
+    for row in &dataset.data.rows {
+        let key = match row.get(group_idx) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => "null".to_string(),
+            Some(other) => other.to_string(),
+        };
+        if let Some(v) = extract_row_metric(row, metric_idx, Some(group_idx)) {
+            grouped.entry(key).or_default().push(v);
+        }
+    }
+    grouped
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnomalyAssessment {
     pub observed: f64,
     pub baseline_mean: f64,
@@ -1040,14 +1297,50 @@ pub struct AnomalyAssessment {
     pub is_anomaly: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IqrAssessment {
+    pub observed: f64,
+    pub q1: f64,
+    pub median: f64,
+    pub q3: f64,
+    pub iqr: f64,
+    pub lower_fence: f64,
+    pub upper_fence: f64,
+    pub multiplier: f64,
+    pub baseline_len: usize,
+    pub is_anomaly: bool,
+    pub direction: String,
+}
+
 /// Deterministic Z-score anomaly detector comparing the latest series observation against all
 /// prior baseline observations (`series.len() >= 3`).
 pub fn detect_series_anomaly(series: &[f64], z_threshold: f64) -> Option<AnomalyAssessment> {
+    detect_rolling_zscore_anomaly(series, None, z_threshold)
+}
+
+/// Deterministic rolling-window Z-score anomaly detector comparing the latest series observation
+/// against the trailing `window` prior baseline observations (or all prior observations when
+/// `window` is `None`). Requires `series.len() >= 3`.
+pub fn detect_rolling_zscore_anomaly(
+    series: &[f64],
+    window: Option<usize>,
+    z_threshold: f64,
+) -> Option<AnomalyAssessment> {
     if series.len() < 3 {
         return None;
     }
     let observed = *series.last()?;
-    let baseline = series.get(..series.len().saturating_sub(1))?;
+    if !observed.is_finite() {
+        return None;
+    }
+    let prior = series.get(..series.len().saturating_sub(1))?;
+    let baseline = match window {
+        Some(w) if w >= 2 && prior.len() > w => prior.get(prior.len().saturating_sub(w)..)?,
+        _ => prior,
+    };
+    if baseline.len() < 2 || baseline.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
     let n = baseline.len() as f64;
     let mean = baseline.iter().sum::<f64>() / n;
     let variance = baseline
@@ -1079,6 +1372,267 @@ pub fn detect_series_anomaly(series: &[f64], z_threshold: f64) -> Option<Anomaly
         threshold: thresh,
         is_anomaly: z_score >= thresh,
     })
+}
+
+fn sorted_linear_percentile(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return sorted.first().copied();
+    }
+    let clamped = p.clamp(0.0, 1.0);
+    let pos = clamped * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let lo_v = *sorted.get(lo)?;
+    let hi_v = *sorted.get(hi)?;
+    let frac = pos - (lo as f64);
+    Some(lo_v + (hi_v - lo_v) * frac)
+}
+
+/// Deterministic Tukey Interquartile Range (IQR) outlier detector over a trailing rolling window.
+/// Requires `series.len() >= 4` (at least 3 baseline observations plus the latest observation).
+pub fn detect_iqr_anomaly(
+    series: &[f64],
+    window: Option<usize>,
+    multiplier: f64,
+) -> Option<IqrAssessment> {
+    if series.len() < 4 {
+        return None;
+    }
+    let observed = *series.last()?;
+    if !observed.is_finite() {
+        return None;
+    }
+    let prior = series.get(..series.len().saturating_sub(1))?;
+    let baseline = match window {
+        Some(w) if w >= 3 && prior.len() > w => prior.get(prior.len().saturating_sub(w)..)?,
+        _ => prior,
+    };
+    if baseline.len() < 3 || baseline.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let mut sorted = baseline.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let q1 = sorted_linear_percentile(&sorted, 0.25)?;
+    let median = sorted_linear_percentile(&sorted, 0.50)?;
+    let q3 = sorted_linear_percentile(&sorted, 0.75)?;
+    let iqr = (q3 - q1).max(0.0);
+    let mult = if multiplier.is_finite() && multiplier > 0.0 {
+        multiplier
+    } else {
+        1.5
+    };
+    let lower_fence = q1 - mult * iqr;
+    let upper_fence = q3 + mult * iqr;
+    let is_anomaly = if iqr > 1e-12 {
+        observed < lower_fence || observed > upper_fence
+    } else {
+        (observed - median).abs() > 1e-12
+    };
+    let direction = if !is_anomaly {
+        "normal".to_string()
+    } else if observed > upper_fence {
+        "high".to_string()
+    } else {
+        "low".to_string()
+    };
+    Some(IqrAssessment {
+        observed,
+        q1,
+        median,
+        q3,
+        iqr,
+        lower_fence,
+        upper_fence,
+        multiplier: mult,
+        baseline_len: baseline.len(),
+        is_anomaly,
+        direction,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertPiiKind {
+    Email,
+    Last4,
+    Secret,
+}
+
+fn classify_pii_column_name(col_name: &str, extra_pii: &BTreeSet<String>) -> Option<AlertPiiKind> {
+    let lower = col_name.trim().to_ascii_lowercase();
+    if lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("private_key")
+        || lower.contains("credential")
+        || lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower == "token"
+    {
+        return Some(AlertPiiKind::Secret);
+    }
+    if lower.contains("email") || lower.contains("e_mail") {
+        return Some(AlertPiiKind::Email);
+    }
+    if lower.contains("phone")
+        || lower.contains("mobile")
+        || lower.contains("ssn")
+        || lower.contains("social_security")
+        || lower.contains("credit_card")
+        || lower.contains("card_number")
+        || lower.contains("iban")
+        || lower.contains("tax_id")
+    {
+        return Some(AlertPiiKind::Last4);
+    }
+    if extra_pii.contains(&lower) {
+        return Some(AlertPiiKind::Secret);
+    }
+    None
+}
+
+fn mask_inline_pii_text(raw: &str) -> (String, bool) {
+    // Scrub inline email addresses and US SSNs (NNN-NN-NNNN) embedded inside free-text cells.
+    let mut changed = false;
+    let mut out_tokens: Vec<String> = Vec::new();
+    for token in raw.split_inclusive(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let trimmed_end =
+            token.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
+        let suffix = token.get(trimmed_end.len()..).unwrap_or("");
+        let stripped =
+            trimmed_end.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '"' | '\''));
+        if looks_like_email(stripped) {
+            let masked = mask_value_in_rust(Some(stripped), MaskingStrategy::EmailMask, None);
+            let replacement = masked.as_deref().unwrap_or("***");
+            let replaced_word = trimmed_end.replace(stripped, replacement);
+            out_tokens.push(format!("{replaced_word}{suffix}"));
+            changed = true;
+        } else if looks_like_us_ssn(stripped) {
+            let tail = stripped
+                .get(stripped.len().saturating_sub(4)..)
+                .unwrap_or("****");
+            let replacement = format!("***-**-{tail}");
+            let replaced_word = trimmed_end.replace(stripped, &replacement);
+            out_tokens.push(format!("{replaced_word}{suffix}"));
+            changed = true;
+        } else {
+            out_tokens.push(token.to_string());
+        }
+    }
+    (out_tokens.concat(), changed)
+}
+
+fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn looks_like_us_ssn(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 11
+        && b.get(3) == Some(&b'-')
+        && b.get(6) == Some(&b'-')
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit())
+}
+
+/// Redact PII columns (and inline email/SSN values) from a `DatasetResponse` before embedding
+/// sample rows or attachments into outbound alert notifications.
+pub fn redact_alert_dataset(
+    dataset: &DatasetResponse,
+    extra_pii_columns: &[String],
+) -> (DatasetResponse, Vec<String>) {
+    let extra_set: BTreeSet<String> = extra_pii_columns
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut col_kinds: Vec<Option<AlertPiiKind>> = Vec::with_capacity(dataset.data.cols.len());
+    let mut redacted_cols: BTreeSet<String> = BTreeSet::new();
+
+    for col in &dataset.data.cols {
+        let kind = classify_pii_column_name(&col.name, &extra_set)
+            .or_else(|| classify_pii_column_name(&col.display_name, &extra_set));
+        if kind.is_some() {
+            redacted_cols.insert(col.name.clone());
+        }
+        col_kinds.push(kind);
+    }
+
+    let mut cloned = dataset.clone();
+    for row in &mut cloned.data.rows {
+        for (idx, cell) in row.iter_mut().enumerate() {
+            if cell.is_null() {
+                continue;
+            }
+            match col_kinds.get(idx).copied().flatten() {
+                Some(AlertPiiKind::Email) => {
+                    let raw = cell
+                        .as_str()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| cell.to_string());
+                    *cell = mask_value_in_rust(Some(&raw), MaskingStrategy::EmailMask, None)
+                        .map_or(Value::Null, Value::String);
+                }
+                Some(AlertPiiKind::Last4) => {
+                    let raw = cell
+                        .as_str()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| cell.to_string());
+                    *cell = mask_value_in_rust(Some(&raw), MaskingStrategy::Last4, None)
+                        .map_or(Value::Null, Value::String);
+                }
+                Some(AlertPiiKind::Secret) => {
+                    *cell = Value::String("[REDACTED]".to_string());
+                }
+                None => {
+                    if let Value::String(s) = cell {
+                        let (scrubbed, changed) = mask_inline_pii_text(s);
+                        if changed {
+                            *s = scrubbed;
+                            if let Some(col) = dataset.data.cols.get(idx) {
+                                redacted_cols.insert(col.name.clone());
+                            } else {
+                                redacted_cols.insert(format!("col_{idx}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (cloned, redacted_cols.into_iter().collect())
+}
+
+/// Extract up to `max_rows` PII-redacted sample rows from a `DatasetResponse` for alert payloads.
+pub fn redact_alert_sample_rows(
+    dataset: &DatasetResponse,
+    extra_pii_columns: &[String],
+    max_rows: usize,
+) -> (Vec<Vec<Value>>, Vec<String>) {
+    let (redacted_ds, redacted_cols) = redact_alert_dataset(dataset, extra_pii_columns);
+    let rows = redacted_ds.data.rows.into_iter().take(max_rows).collect();
+    (rows, redacted_cols)
 }
 
 fn sanitize_attachment_slug(name: &str) -> String {
@@ -1164,7 +1718,10 @@ pub fn evaluate_alert(
     evaluate_alert_at(alert, card_name, dataset, sink, now)
 }
 
-/// Deterministic alert evaluation at an explicit Unix timestamp `evaluated_at`.
+/// Deterministic alert evaluation at an explicit Unix timestamp `evaluated_at`, producing a
+/// complete evaluation trace, supporting threshold (`gt`/`lt`/`between`), goal-line crossing,
+/// rolling Z-score & Tukey IQR anomaly detection over grouped results, cooldown suppression,
+/// and PII-redacted outbound alert payloads.
 pub fn evaluate_alert_at(
     alert: &AlertRecord,
     card_name: &str,
@@ -1172,112 +1729,612 @@ pub fn evaluate_alert_at(
     sink: &dyn NotificationSink,
     evaluated_at: i64,
 ) -> Result<AlertEvaluationResult, QueryError> {
+    let mut steps = Vec::new();
+    let method_opt = (alert.condition == AlertConditionType::Anomaly)
+        .then_some(alert.anomaly_method.unwrap_or_default());
+
     if !alert.enabled {
+        steps.push(AlertTraceStep {
+            step: "enabled_check".to_string(),
+            outcome: "skipped".to_string(),
+            detail: "alert rule is disabled".to_string(),
+        });
+        let trace = AlertEvaluationTrace {
+            condition: alert.condition.as_str().to_string(),
+            anomaly_method: method_opt.map(|m| m.as_str().to_string()),
+            rolling_window: alert.rolling_window,
+            cooldown_secs: alert.cooldown_secs,
+            cooldown_active: false,
+            cooldown_remaining_secs: None,
+            condition_matched: false,
+            groups_evaluated: Vec::new(),
+            pii_fields_redacted: Vec::new(),
+            evaluated_at,
+            steps,
+        };
         return Ok(AlertEvaluationResult {
             alert_id: alert.id,
             triggered: false,
             delivered: false,
+            suppressed_by_cooldown: false,
             reason: "alert is disabled".to_string(),
             row_count: dataset.row_count,
             observed_value: None,
             notification: None,
+            trace: Some(trace),
         });
     }
 
-    let (triggered, reason, observed_value) = match alert.condition {
+    steps.push(AlertTraceStep {
+        step: "enabled_check".to_string(),
+        outcome: "pass".to_string(),
+        detail: format!("alert '{}' enabled", alert.name),
+    });
+
+    let mut groups_evaluated: Vec<GroupEvaluationTrace> = Vec::new();
+
+    let (condition_matched, reason, observed_value) = match alert.condition {
         AlertConditionType::Rows => {
             let obs = extract_goal_observed_value(dataset);
-            if dataset.row_count > 0 {
-                (
-                    true,
-                    format!("query returned {} rows (> 0)", dataset.row_count),
-                    obs,
-                )
+            let matched = dataset.row_count > 0;
+            let r = if matched {
+                format!("query returned {} rows (> 0)", dataset.row_count)
             } else {
-                (false, "query returned 0 rows".to_string(), obs)
-            }
+                "query returned 0 rows".to_string()
+            };
+            groups_evaluated.push(GroupEvaluationTrace {
+                group_key: "__all__".to_string(),
+                series_len: dataset.row_count,
+                observed: obs,
+                previous: None,
+                triggered: matched,
+                reason: r.clone(),
+                z_score: None,
+                baseline_mean: None,
+                baseline_stddev: None,
+                iqr_lower_fence: None,
+                iqr_upper_fence: None,
+            });
+            (matched, r, obs)
         }
         AlertConditionType::Goal => {
-            let obs = extract_goal_observed_value(dataset);
             let threshold = alert.goal_value.ok_or_else(|| {
                 QueryError::InvalidMbql("goal alert requires 'goal_value'".into())
             })?;
-            match obs {
-                Some(v) => {
-                    if alert.goal_comparison.matches(v, threshold) {
-                        (
-                            true,
-                            format!(
-                                "observed value {v} met {} threshold {threshold}",
-                                alert.goal_comparison.as_str()
-                            ),
-                            Some(v),
-                        )
-                    } else {
-                        (
+            if alert.group_by_column.is_some() {
+                let grouped = extract_grouped_metric_series(
+                    dataset,
+                    alert.group_by_column.as_deref(),
+                    alert.metric_column.as_deref(),
+                );
+                let mut any_triggered = false;
+                let mut first_obs = None;
+                let mut trig_reasons = Vec::new();
+                for (gk, series) in &grouped {
+                    let obs = series.last().copied();
+                    if first_obs.is_none() {
+                        first_obs = obs;
+                    }
+                    let (g_trig, g_reason) = match obs {
+                        Some(v) => {
+                            let matched = alert.goal_comparison.matches_with_bounds(
+                                v,
+                                threshold,
+                                alert.goal_upper_value,
+                            )?;
+                            let msg = format_threshold_reason(
+                                v,
+                                threshold,
+                                alert.goal_upper_value,
+                                alert.goal_comparison,
+                                matched,
+                            );
+                            (matched, msg)
+                        }
+                        None => (
                             false,
-                            format!(
-                                "observed value {v} did not meet {} threshold {threshold}",
-                                alert.goal_comparison.as_str()
+                            "group returned no numeric value for threshold evaluation".to_string(),
+                        ),
+                    };
+                    if g_trig {
+                        any_triggered = true;
+                        first_obs = obs;
+                        trig_reasons.push(format!("[{gk}] {g_reason}"));
+                    }
+                    groups_evaluated.push(GroupEvaluationTrace {
+                        group_key: gk.clone(),
+                        series_len: series.len(),
+                        observed: obs,
+                        previous: series
+                            .len()
+                            .checked_sub(2)
+                            .and_then(|idx| series.get(idx).copied()),
+                        triggered: g_trig,
+                        reason: g_reason,
+                        z_score: None,
+                        baseline_mean: None,
+                        baseline_stddev: None,
+                        iqr_lower_fence: None,
+                        iqr_upper_fence: None,
+                    });
+                }
+                let final_reason = if any_triggered {
+                    trig_reasons.join("; ")
+                } else {
+                    format!(
+                        "no group met {} threshold {threshold}",
+                        alert.goal_comparison.as_str()
+                    )
+                };
+                (any_triggered, final_reason, first_obs)
+            } else {
+                let obs = if alert.metric_column.is_some() {
+                    extract_metric_series_for_column(dataset, alert.metric_column.as_deref())
+                        .first()
+                        .copied()
+                } else {
+                    extract_goal_observed_value(dataset)
+                };
+                let (matched, r) = match obs {
+                    Some(v) => {
+                        let m = alert.goal_comparison.matches_with_bounds(
+                            v,
+                            threshold,
+                            alert.goal_upper_value,
+                        )?;
+                        (
+                            m,
+                            format_threshold_reason(
+                                v,
+                                threshold,
+                                alert.goal_upper_value,
+                                alert.goal_comparison,
+                                m,
                             ),
-                            Some(v),
                         )
                     }
-                }
-                None => (
-                    false,
-                    "query returned no numeric value for goal evaluation".to_string(),
-                    None,
-                ),
+                    None => (
+                        false,
+                        "query returned no numeric value for goal evaluation".to_string(),
+                    ),
+                };
+                groups_evaluated.push(GroupEvaluationTrace {
+                    group_key: "__all__".to_string(),
+                    series_len: dataset.row_count,
+                    observed: obs,
+                    previous: alert.last_observed_value,
+                    triggered: matched,
+                    reason: r.clone(),
+                    z_score: None,
+                    baseline_mean: None,
+                    baseline_stddev: None,
+                    iqr_lower_fence: None,
+                    iqr_upper_fence: None,
+                });
+                (matched, r, obs)
             }
         }
-        AlertConditionType::Anomaly => {
-            let series = extract_metric_series(dataset);
-            let z_thresh = alert.goal_value.unwrap_or(2.0);
-            match detect_series_anomaly(&series, z_thresh) {
-                Some(a) if a.is_anomaly => (
-                    true,
-                    format!(
-                        "anomaly detected: latest={} vs baseline mean={:.2} stddev={:.2} (z={:.2} >= {:.2})",
-                        a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+        AlertConditionType::GoalCrossing => {
+            let threshold = alert.goal_value.ok_or_else(|| {
+                QueryError::InvalidMbql("goal_crossing alert requires 'goal_value'".into())
+            })?;
+            let grouped = extract_grouped_metric_series(
+                dataset,
+                alert.group_by_column.as_deref(),
+                alert.metric_column.as_deref(),
+            );
+            let mut any_crossed = false;
+            let mut first_obs = None;
+            let mut trig_reasons = Vec::new();
+            let mut fallback_reason = "no goal-line crossing detected".to_string();
+
+            for (gk, series) in &grouped {
+                let latest = series.last().copied();
+                let previous = if series.len() >= 2 {
+                    series.get(series.len().saturating_sub(2)).copied()
+                } else if alert.group_by_column.is_none() {
+                    alert.last_observed_value
+                } else {
+                    None
+                };
+                if first_obs.is_none() {
+                    first_obs = latest;
+                }
+                let (crossed, g_reason) = match (previous, latest) {
+                    (Some(prev), Some(curr)) => {
+                        let prev_met = alert.goal_comparison.matches_with_bounds(
+                            prev,
+                            threshold,
+                            alert.goal_upper_value,
+                        )?;
+                        let curr_met = alert.goal_comparison.matches_with_bounds(
+                            curr,
+                            threshold,
+                            alert.goal_upper_value,
+                        )?;
+                        let did_cross = !prev_met && curr_met;
+                        let msg = if did_cross {
+                            format!(
+                                "goal line crossed: {prev} -> {curr} entered {} threshold {threshold}",
+                                alert.goal_comparison.as_str()
+                            )
+                        } else if prev_met && curr_met {
+                            format!(
+                                "no goal-line crossing: remained in {} region ({prev} -> {curr}, threshold {threshold})",
+                                alert.goal_comparison.as_str()
+                            )
+                        } else {
+                            format!(
+                                "no goal-line crossing: {prev} -> {curr} did not enter {} threshold {threshold}",
+                                alert.goal_comparison.as_str()
+                            )
+                        };
+                        (did_cross, msg)
+                    }
+                    (_, Some(curr)) => (
+                        false,
+                        format!(
+                            "baseline recorded at {curr}; goal crossing requires a prior observation"
+                        ),
                     ),
-                    Some(a.observed),
-                ),
-                Some(a) => (
-                    false,
-                    format!(
-                        "no anomaly: latest={} within baseline mean={:.2} stddev={:.2} (z={:.2} < {:.2})",
-                        a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+                    _ => (
+                        false,
+                        "query returned no numeric value for goal-line crossing evaluation"
+                            .to_string(),
                     ),
-                    Some(a.observed),
-                ),
-                None => (
-                    false,
-                    format!(
-                        "insufficient data points for anomaly detection ({} < 3)",
-                        series.len()
-                    ),
-                    series.last().copied(),
-                ),
+                };
+                if crossed {
+                    any_crossed = true;
+                    first_obs = latest;
+                    if alert.group_by_column.is_some() {
+                        trig_reasons.push(format!("[{gk}] {g_reason}"));
+                    } else {
+                        trig_reasons.push(g_reason.clone());
+                    }
+                } else if fallback_reason == "no goal-line crossing detected" {
+                    fallback_reason = g_reason.clone();
+                }
+                groups_evaluated.push(GroupEvaluationTrace {
+                    group_key: gk.clone(),
+                    series_len: series.len(),
+                    observed: latest,
+                    previous,
+                    triggered: crossed,
+                    reason: g_reason,
+                    z_score: None,
+                    baseline_mean: None,
+                    baseline_stddev: None,
+                    iqr_lower_fence: None,
+                    iqr_upper_fence: None,
+                });
             }
+            let final_reason = if any_crossed {
+                trig_reasons.join("; ")
+            } else {
+                fallback_reason
+            };
+            (any_crossed, final_reason, first_obs)
+        }
+        AlertConditionType::Anomaly => {
+            let method = alert.anomaly_method.unwrap_or_default();
+            let grouped = extract_grouped_metric_series(
+                dataset,
+                alert.group_by_column.as_deref(),
+                alert.metric_column.as_deref(),
+            );
+            let mut any_anomaly = false;
+            let mut chosen_obs = None;
+            let mut trig_reasons = Vec::new();
+            let mut non_trig_reason = None;
+
+            for (gk, series) in &grouped {
+                let latest = series.last().copied();
+                let prev = series
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|idx| series.get(idx).copied());
+                if chosen_obs.is_none() {
+                    chosen_obs = latest;
+                }
+                let (g_trig, g_reason, z_opt, mean_opt, std_opt, iqr_lo, iqr_hi) = match method {
+                    AnomalyMethod::ZScore => {
+                        let z_thresh = alert.goal_value.unwrap_or(2.0);
+                        match detect_rolling_zscore_anomaly(series, alert.rolling_window, z_thresh)
+                        {
+                            Some(a) if a.is_anomaly => (
+                                true,
+                                format!(
+                                    "anomaly detected: latest={} vs baseline mean={:.2} stddev={:.2} (z={:.2} >= {:.2})",
+                                    a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+                                ),
+                                Some(a.z_score),
+                                Some(a.baseline_mean),
+                                Some(a.baseline_stddev),
+                                None,
+                                None,
+                            ),
+                            Some(a) => (
+                                false,
+                                format!(
+                                    "no anomaly: latest={} within baseline mean={:.2} stddev={:.2} (z={:.2} < {:.2})",
+                                    a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+                                ),
+                                Some(a.z_score),
+                                Some(a.baseline_mean),
+                                Some(a.baseline_stddev),
+                                None,
+                                None,
+                            ),
+                            None => (
+                                false,
+                                format!(
+                                    "insufficient data points for anomaly detection ({} < 3)",
+                                    series.len()
+                                ),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        }
+                    }
+                    AnomalyMethod::Iqr => {
+                        let mult = alert.goal_value.unwrap_or(1.5);
+                        match detect_iqr_anomaly(series, alert.rolling_window, mult) {
+                            Some(q) if q.is_anomaly => (
+                                true,
+                                format!(
+                                    "IQR anomaly detected ({}): latest={} outside [{:.2}, {:.2}] (Q1={:.2}, Q3={:.2}, IQR={:.2}, k={:.2})",
+                                    q.direction, q.observed, q.lower_fence, q.upper_fence, q.q1, q.q3, q.iqr, q.multiplier
+                                ),
+                                None,
+                                Some(q.median),
+                                None,
+                                Some(q.lower_fence),
+                                Some(q.upper_fence),
+                            ),
+                            Some(q) => (
+                                false,
+                                format!(
+                                    "no IQR anomaly: latest={} inside [{:.2}, {:.2}] (Q1={:.2}, Q3={:.2}, IQR={:.2})",
+                                    q.observed, q.lower_fence, q.upper_fence, q.q1, q.q3, q.iqr
+                                ),
+                                None,
+                                Some(q.median),
+                                None,
+                                Some(q.lower_fence),
+                                Some(q.upper_fence),
+                            ),
+                            None => (
+                                false,
+                                format!(
+                                    "insufficient data points for IQR anomaly detection ({} < 4)",
+                                    series.len()
+                                ),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ),
+                        }
+                    }
+                    AnomalyMethod::Auto => {
+                        let z_thresh = alert.goal_value.unwrap_or(2.0);
+                        let z_res =
+                            detect_rolling_zscore_anomaly(series, alert.rolling_window, z_thresh);
+                        let iqr_res = detect_iqr_anomaly(series, alert.rolling_window, 1.5);
+                        let z_hit = z_res.as_ref().is_some_and(|a| a.is_anomaly);
+                        let iqr_hit = iqr_res.as_ref().is_some_and(|q| q.is_anomaly);
+                        let triggered = z_hit || iqr_hit;
+                        let msg = match (&z_res, &iqr_res) {
+                            (Some(a), Some(q)) if triggered => format!(
+                                "auto anomaly detected (z_hit={z_hit}, iqr_hit={iqr_hit}): latest={}, z={:.2}, iqr=[{:.2}, {:.2}]",
+                                a.observed, a.z_score, q.lower_fence, q.upper_fence
+                            ),
+                            (Some(a), Some(q)) => format!(
+                                "no auto anomaly: latest={} within z={:.2} (< {:.2}) and iqr=[{:.2}, {:.2}]",
+                                a.observed, a.z_score, a.threshold, q.lower_fence, q.upper_fence
+                            ),
+                            (Some(a), None) if z_hit => format!(
+                                "anomaly detected: latest={} vs baseline mean={:.2} stddev={:.2} (z={:.2} >= {:.2})",
+                                a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+                            ),
+                            (Some(a), None) => format!(
+                                "no anomaly: latest={} within baseline mean={:.2} stddev={:.2} (z={:.2} < {:.2})",
+                                a.observed, a.baseline_mean, a.baseline_stddev, a.z_score, a.threshold
+                            ),
+                            _ => format!(
+                                "insufficient data points for anomaly detection ({} < 3)",
+                                series.len()
+                            ),
+                        };
+                        (
+                            triggered,
+                            msg,
+                            z_res.as_ref().map(|a| a.z_score),
+                            z_res.as_ref().map(|a| a.baseline_mean),
+                            z_res.as_ref().map(|a| a.baseline_stddev),
+                            iqr_res.as_ref().map(|q| q.lower_fence),
+                            iqr_res.as_ref().map(|q| q.upper_fence),
+                        )
+                    }
+                };
+                if g_trig {
+                    any_anomaly = true;
+                    chosen_obs = latest;
+                    if alert.group_by_column.is_some() {
+                        trig_reasons.push(format!("[{gk}] {g_reason}"));
+                    } else {
+                        trig_reasons.push(g_reason.clone());
+                    }
+                } else if non_trig_reason.is_none() {
+                    non_trig_reason = Some(g_reason.clone());
+                }
+                groups_evaluated.push(GroupEvaluationTrace {
+                    group_key: gk.clone(),
+                    series_len: series.len(),
+                    observed: latest,
+                    previous: prev,
+                    triggered: g_trig,
+                    reason: g_reason,
+                    z_score: z_opt,
+                    baseline_mean: mean_opt,
+                    baseline_stddev: std_opt,
+                    iqr_lower_fence: iqr_lo,
+                    iqr_upper_fence: iqr_hi,
+                });
+            }
+
+            let final_reason = if any_anomaly {
+                trig_reasons.join("; ")
+            } else {
+                non_trig_reason
+                    .unwrap_or_else(|| "no numeric observations for anomaly detection".to_string())
+            };
+            (any_anomaly, final_reason, chosen_obs)
         }
     };
 
-    if !triggered {
+    steps.push(AlertTraceStep {
+        step: "condition_eval".to_string(),
+        outcome: if condition_matched {
+            "matched".to_string()
+        } else {
+            "not_matched".to_string()
+        },
+        detail: reason.clone(),
+    });
+
+    // Check cooldown suppression window.
+    let (cooldown_active, cooldown_remaining_secs) =
+        match (alert.cooldown_secs, alert.last_triggered_at) {
+            (Some(cd), Some(last)) if cd > 0 => {
+                let elapsed = evaluated_at.saturating_sub(last);
+                if elapsed >= 0 && elapsed < cd {
+                    (true, Some(cd.saturating_sub(elapsed)))
+                } else {
+                    (false, Some(0))
+                }
+            }
+            (Some(cd), None) if cd > 0 => (false, Some(0)),
+            _ => (false, None),
+        };
+
+    if !condition_matched {
+        let trace = AlertEvaluationTrace {
+            condition: alert.condition.as_str().to_string(),
+            anomaly_method: method_opt.map(|m| m.as_str().to_string()),
+            rolling_window: alert.rolling_window,
+            cooldown_secs: alert.cooldown_secs,
+            cooldown_active,
+            cooldown_remaining_secs,
+            condition_matched: false,
+            groups_evaluated,
+            pii_fields_redacted: Vec::new(),
+            evaluated_at,
+            steps,
+        };
         return Ok(AlertEvaluationResult {
             alert_id: alert.id,
             triggered: false,
             delivered: false,
+            suppressed_by_cooldown: false,
             reason,
             row_count: dataset.row_count,
             observed_value,
             notification: None,
+            trace: Some(trace),
         });
     }
 
+    if cooldown_active {
+        let rem = cooldown_remaining_secs.unwrap_or(0);
+        let cd = alert.cooldown_secs.unwrap_or(0);
+        let suppressed_reason = format!(
+            "suppressed by cooldown ({rem}s remaining of {cd}s); underlying condition matched: {reason}"
+        );
+        steps.push(AlertTraceStep {
+            step: "cooldown_check".to_string(),
+            outcome: "suppressed".to_string(),
+            detail: suppressed_reason.clone(),
+        });
+        let trace = AlertEvaluationTrace {
+            condition: alert.condition.as_str().to_string(),
+            anomaly_method: method_opt.map(|m| m.as_str().to_string()),
+            rolling_window: alert.rolling_window,
+            cooldown_secs: alert.cooldown_secs,
+            cooldown_active: true,
+            cooldown_remaining_secs: Some(rem),
+            condition_matched: true,
+            groups_evaluated,
+            pii_fields_redacted: Vec::new(),
+            evaluated_at,
+            steps,
+        };
+        return Ok(AlertEvaluationResult {
+            alert_id: alert.id,
+            triggered: false,
+            delivered: false,
+            suppressed_by_cooldown: true,
+            reason: suppressed_reason,
+            row_count: dataset.row_count,
+            observed_value,
+            notification: None,
+            trace: Some(trace),
+        });
+    }
+
+    steps.push(AlertTraceStep {
+        step: "cooldown_check".to_string(),
+        outcome: "pass".to_string(),
+        detail: "no active cooldown window".to_string(),
+    });
+
+    // Redact PII columns & inline emails/SSNs before constructing outbound payloads/attachments.
+    let (redacted_ds, pii_fields_redacted) = redact_alert_dataset(dataset, &alert.pii_columns);
+    steps.push(AlertTraceStep {
+        step: "pii_redaction".to_string(),
+        outcome: if pii_fields_redacted.is_empty() {
+            "clean".to_string()
+        } else {
+            "redacted".to_string()
+        },
+        detail: if pii_fields_redacted.is_empty() {
+            "no PII fields detected".to_string()
+        } else {
+            format!("redacted fields: {}", pii_fields_redacted.join(", "))
+        },
+    });
+
     let attachment = match alert.attachment_format {
-        Some(fmt) => Some(build_alert_attachment(&alert.name, dataset, fmt)?),
+        Some(fmt) => Some(build_alert_attachment(&alert.name, &redacted_ds, fmt)?),
         None => None,
+    };
+
+    steps.push(AlertTraceStep {
+        step: "delivery".to_string(),
+        outcome: "dispatching".to_string(),
+        detail: format!(
+            "channel={} target={}",
+            alert.channel_type.as_str(),
+            redact_webhook_url(&alert.channel_target)
+        ),
+    });
+
+    let trace = AlertEvaluationTrace {
+        condition: alert.condition.as_str().to_string(),
+        anomaly_method: method_opt.map(|m| m.as_str().to_string()),
+        rolling_window: alert.rolling_window,
+        cooldown_secs: alert.cooldown_secs,
+        cooldown_active: false,
+        cooldown_remaining_secs,
+        condition_matched: true,
+        groups_evaluated,
+        pii_fields_redacted: pii_fields_redacted.clone(),
+        evaluated_at,
+        steps,
     };
 
     let notification = AlertNotification {
@@ -1294,8 +2351,10 @@ pub fn evaluate_alert_at(
         observed_value,
         goal_value: alert.goal_value,
         evaluated_at,
-        sample_rows: dataset.data.rows.iter().take(5).cloned().collect(),
+        sample_rows: redacted_ds.data.rows.iter().take(5).cloned().collect(),
         attachment,
+        pii_fields_redacted,
+        trace: Some(trace.clone()),
     };
 
     sink.deliver(&notification)?;
@@ -1307,11 +2366,32 @@ pub fn evaluate_alert_at(
         alert_id: alert.id,
         triggered: true,
         delivered: true,
+        suppressed_by_cooldown: false,
         reason,
         row_count: dataset.row_count,
         observed_value,
         notification: Some(returned_notif),
+        trace: Some(trace),
     })
+}
+
+fn format_threshold_reason(
+    observed: f64,
+    lower: f64,
+    upper: Option<f64>,
+    cmp: GoalComparison,
+    matched: bool,
+) -> String {
+    let verb = if matched { "met" } else { "did not meet" };
+    match (cmp, upper) {
+        (GoalComparison::Between, Some(hi)) => {
+            format!("observed value {observed} {verb} between threshold [{lower}, {hi}]")
+        }
+        _ => format!(
+            "observed value {observed} {verb} {} threshold {lower}",
+            cmp.as_str()
+        ),
+    }
 }
 
 /// Summary of one scheduled pulse/alert tick.
@@ -1374,6 +2454,9 @@ pub fn evaluate_due_alerts_with_driver(
         )?;
         let dataset = driver.execute_compiled(&prepared.compiled)?;
         let eval = evaluate_alert_at(&alert, &card.name, &dataset, sink, now_unix)?;
+        if let Some(obs) = eval.observed_value {
+            let _ = catalog.update_alert_observed_value(alert.id, obs);
+        }
         if eval.triggered {
             let _ = catalog.mark_alert_triggered_at(alert.id, now_unix);
         }
@@ -1394,10 +2477,12 @@ pub fn notification_audit_summary(n: &AlertNotification) -> Value {
     json!({
         "alert_id": n.alert_id,
         "card_id": n.card_id,
+        "condition": n.condition.as_str(),
         "channel_type": n.channel_type.as_str(),
         "channel_target": redact_webhook_url(&n.channel_target),
         "row_count": n.row_count,
         "observed_value": n.observed_value,
+        "pii_fields_redacted": n.pii_fields_redacted,
         "attachment_format": n.attachment.as_ref().map(|a| a.format.as_str()),
         "attachment_bytes": n.attachment.as_ref().map(|a| a.byte_len),
         "reason": n.reason,

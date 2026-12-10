@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_grouped_timeseries",
+  "description": "Grouped query time-series evaluation partitioned by dimension in deterministic BTreeMap order with per-group trace stats"
+}

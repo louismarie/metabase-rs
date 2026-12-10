@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_card_bidirectional",
+  "description": "Bidirectional card/model lineage inspection returning upstream tables, attributed columns, segments, metrics, snippets & downstream consumers"
+}

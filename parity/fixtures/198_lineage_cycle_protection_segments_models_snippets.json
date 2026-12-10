@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_cycle_protection",
+  "description": "Cycle protection across cyclic models & SQL snippets guaranteeing BFS termination and canonical cycle reporting"
+}

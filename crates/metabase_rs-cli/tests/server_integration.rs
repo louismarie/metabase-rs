@@ -4180,3 +4180,382 @@ fn test_pass10_http_semantic_metrics_policy_simulator_ndjson_and_detailed_health
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pass11_http_alerts_lineage_clickhouse_and_cli_integration() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("metabase_rs_pass11_http_{nanos}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("p11.sqlite");
+    let meta_path = dir.join("p11_meta.sqlite");
+
+    let engine = SqliteEngine::open(&db_path).expect("open sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                region TEXT NOT NULL,
+                day TEXT NOT NULL,
+                status TEXT NOT NULL,
+                email TEXT NOT NULL,
+                net_amount REAL NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'EU', '2025-01-01', 'paid', 'ops@acme.io', 100.0),
+                (2, 'EU', '2025-01-02', 'paid', 'ops@acme.io', 102.0),
+                (3, 'EU', '2025-01-03', 'paid', 'ops@acme.io', 99.0),
+                (4, 'EU', '2025-01-04', 'paid', 'ops@acme.io', 101.0),
+                (5, 'EU', '2025-01-05', 'paid', 'ops@acme.io', 450.0);",
+        )
+        .expect("seed");
+    drop(engine);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db path"),
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--admin-email",
+            "admin@metabase.local",
+            "--admin-password",
+            "metabase",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    reader.read_line(&mut banner).expect("banner");
+    let port: u16 = banner
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .expect("parse port");
+
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    let admin_login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "metabase"})),
+    );
+    assert_eq!(admin_login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&admin_login.body).expect("json")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 1. Semantic segment + metric -> model -> card -> dashboard -> anomaly alert
+    let seg_r = http_call(
+        port,
+        "POST",
+        "/api/segment",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Paid Only",
+            "database_id": 1,
+            "table_name": "orders",
+            "definition": {"filter": ["=", ["field", "status"], "paid"]}
+        })),
+    );
+    assert_eq!(seg_r.status, 200);
+    let seg_id = serde_json::from_slice::<Value>(&seg_r.body).expect("seg")["id"]
+        .as_i64()
+        .expect("seg id");
+
+    let met_r = http_call(
+        port,
+        "POST",
+        "/api/metric",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Total Net Amount",
+            "database_id": 1,
+            "table_name": "orders",
+            "definition": {
+                "aggregation": ["sum", ["field", "net_amount"]],
+                "filter": ["segment", seg_id]
+            }
+        })),
+    );
+    assert_eq!(met_r.status, 200);
+    let met_id = serde_json::from_slice::<Value>(&met_r.body).expect("met")["id"]
+        .as_i64()
+        .expect("met id");
+
+    let ts_card_r = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Daily Net Spike Series",
+            "database_id": 1,
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "fields": [["field", "day"], ["field", "email"], ["field", "net_amount"]],
+                    "filter": ["segment", seg_id],
+                    "order-by": [["asc", ["field", "day"]]]
+                }
+            }
+        })),
+    );
+    assert_eq!(ts_card_r.status, 200);
+    let ts_card_id = serde_json::from_slice::<Value>(&ts_card_r.body).expect("card")["id"]
+        .as_i64()
+        .expect("cid");
+
+    let metric_card_r = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Regional Net KPI",
+            "database_id": 1,
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "aggregation": [["metric", met_id]],
+                    "breakout": [["field", "region"]]
+                }
+            }
+        })),
+    );
+    assert_eq!(metric_card_r.status, 200);
+    let metric_card_id = serde_json::from_slice::<Value>(&metric_card_r.body).expect("mc")["id"]
+        .as_i64()
+        .expect("mcid");
+
+    let dash_r = http_call(
+        port,
+        "POST",
+        "/api/dashboard",
+        Some(&admin_tok),
+        Some(&json!({"name": "P11 Executive Board"})),
+    );
+    assert_eq!(dash_r.status, 200);
+    let dash_id = serde_json::from_slice::<Value>(&dash_r.body).expect("dash")["id"]
+        .as_i64()
+        .expect("did");
+    let dc_r = http_call(
+        port,
+        "POST",
+        &format!("/api/dashboard/{dash_id}/cards"),
+        Some(&admin_tok),
+        Some(&json!({"card_id": metric_card_id, "row": 0, "col": 0, "size_x": 6, "size_y": 4})),
+    );
+    assert_eq!(dc_r.status, 200);
+
+    // 2. Create Alert with IQR anomaly, cooldown & PII redaction via POST /api/alert
+    let alert_r = http_call(
+        port,
+        "POST",
+        "/api/alert",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Daily Net IQR Alert",
+            "card_id": ts_card_id,
+            "condition": "anomaly",
+            "anomaly_method": "iqr",
+            "goal_value": 1.5,
+            "rolling_window": 4,
+            "cooldown_secs": 1800,
+            "metric_column": "net_amount",
+            "channel_type": "webhook",
+            "channel_target": "mock://alerts?token=HTTP_SECRET_42"
+        })),
+    );
+    assert_eq!(alert_r.status, 200);
+    let alert_id = serde_json::from_slice::<Value>(&alert_r.body).expect("al")["id"]
+        .as_i64()
+        .expect("aid");
+
+    let get_al = http_call(
+        port,
+        "GET",
+        &format!("/api/alert/{alert_id}"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(get_al.status, 200);
+
+    // First evaluation triggers with PII redaction & full trace
+    let ev1_r = http_call(
+        port,
+        "POST",
+        &format!("/api/alert/{alert_id}/evaluate"),
+        Some(&admin_tok),
+        Some(&json!({"evaluated_at": 1_700_000_000})),
+    );
+    assert_eq!(ev1_r.status, 200);
+    let ev1_txt = String::from_utf8(ev1_r.body.clone()).expect("utf8");
+    assert!(!ev1_txt.contains("ops@acme.io"), "email leaked: {ev1_txt}");
+    assert!(
+        !ev1_txt.contains("HTTP_SECRET_42"),
+        "token leaked: {ev1_txt}"
+    );
+    let ev1: Value = serde_json::from_slice(&ev1_r.body).expect("ev1");
+    assert_eq!(ev1["triggered"], json!(true));
+    assert_eq!(ev1["suppressed_by_cooldown"], json!(false));
+
+    // Second evaluation within cooldown window is suppressed
+    let ev2_r = http_call(
+        port,
+        "POST",
+        &format!("/api/alert/{alert_id}/evaluate"),
+        Some(&admin_tok),
+        Some(&json!({"evaluated_at": 1_700_000_600})),
+    );
+    assert_eq!(ev2_r.status, 200);
+    let ev2: Value = serde_json::from_slice(&ev2_r.body).expect("ev2");
+    assert_eq!(ev2["triggered"], json!(false));
+    assert_eq!(ev2["suppressed_by_cooldown"], json!(true));
+
+    // 3. Lineage HTTP endpoints: GET /api/lineage/table/{table} & GET /api/lineage/card/{id}
+    let tbl_lin = http_call(
+        port,
+        "GET",
+        "/api/lineage/table/orders?column=net_amount",
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(tbl_lin.status, 200);
+    let tbl_j: Value = serde_json::from_slice(&tbl_lin.body).expect("tbl_j");
+    assert_eq!(
+        tbl_j["impact"]["impacted_metrics"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        tbl_j["impact"]["impacted_cards"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        tbl_j["impact"]["impacted_dashboards"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        tbl_j["impact"]["impacted_alerts"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let card_lin = http_call(
+        port,
+        "GET",
+        &format!("/api/lineage/card/{metric_card_id}"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(card_lin.status, 200);
+    let card_j: Value = serde_json::from_slice(&card_lin.body).expect("card_j");
+    assert_eq!(card_j["upstream_metrics"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        card_j["upstream_segments"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        card_j["downstream_dashboards"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // 4. Multi-dialect compile with ClickHouse (4th dialect)
+    let comp_ch = http_call(
+        port,
+        "POST",
+        "/api/dataset/compile",
+        Some(&admin_tok),
+        Some(&json!({
+            "dialect": "all",
+            "type": "query",
+            "query": {
+                "source-table": "orders",
+                "breakout": [["field", "day", {"temporal-unit": "month"}]],
+                "aggregation": [["distinct", ["field", "email"]], ["median", ["field", "net_amount"]]]
+            }
+        })),
+    );
+    assert_eq!(comp_ch.status, 200);
+    let comp_j: Value = serde_json::from_slice(&comp_ch.body).expect("comp_j");
+    let ch_sql = comp_j["dialects"]["clickhouse"]["sql"]
+        .as_str()
+        .expect("ch sql");
+    assert!(ch_sql.contains("toStartOfMonth(`day`)"));
+    assert!(ch_sql.contains("uniqExact(`email`)"));
+    assert!(ch_sql.contains("quantileExact(0.5)(`net_amount`)"));
+
+    // 5. CLI `metabase-rs lineage --meta-db ... --json` & `--table orders --column net_amount --json`
+    let cli_graph = Command::new(bin)
+        .args([
+            "lineage",
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--json",
+        ])
+        .output()
+        .expect("run lineage cli");
+    assert!(cli_graph.status.success());
+    let cli_g_json: Value = serde_json::from_slice(&cli_graph.stdout).expect("cli graph json");
+    assert_eq!(cli_g_json["summary"]["metrics"], json!(1));
+    assert_eq!(cli_g_json["summary"]["segments"], json!(1));
+    assert_eq!(cli_g_json["summary"]["alerts"], json!(1));
+
+    let cli_tbl = Command::new(bin)
+        .args([
+            "lineage",
+            "--meta-db",
+            meta_path.to_str().expect("meta path"),
+            "--table",
+            "orders",
+            "--column",
+            "net_amount",
+            "--json",
+        ])
+        .output()
+        .expect("run lineage table cli");
+    assert!(cli_tbl.status.success());
+    let cli_t_json: Value = serde_json::from_slice(&cli_tbl.stdout).expect("cli tbl json");
+    assert_eq!(
+        cli_t_json["impact"]["impacted_dashboards"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // Delete alert cleanly
+    let del_r = http_call(
+        port,
+        "DELETE",
+        &format!("/api/alert/{alert_id}"),
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(del_r.status, 204);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

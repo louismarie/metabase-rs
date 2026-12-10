@@ -1,0 +1,4 @@
+{
+  "kind": "p11_clickhouse_escaping_sqli",
+  "description": "ClickHouse backtick-doubling identifier escaping, parameter-only SQLi defense & NUL-byte rejection"
+}

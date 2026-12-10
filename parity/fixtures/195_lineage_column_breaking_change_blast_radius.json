@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_column_blast_radius",
+  "description": "Column-level breaking-change blast-radius query (orders.net_amount) tracing transitive metric/card/dashboard/alert impact without false positives"
+}

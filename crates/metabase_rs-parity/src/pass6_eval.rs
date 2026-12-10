@@ -1050,6 +1050,7 @@ fn eval_yaml_export_secret_redaction() -> Result<(bool, String), Box<dyn std::er
             enabled: true,
             cron_schedule: Some("@hourly".into()),
             attachment_format: Some(AlertAttachmentFormat::Json),
+            ..Default::default()
         },
         None,
     )?;
@@ -1154,6 +1155,7 @@ fn eval_yaml_import_idempotent_remap() -> Result<(bool, String), Box<dyn std::er
             enabled: true,
             cron_schedule: Some("*/30 * * * *".into()),
             attachment_format: Some(AlertAttachmentFormat::Csv),
+            ..Default::default()
         },
         None,
     )?;
@@ -1427,6 +1429,7 @@ fn eval_scheduled_pulse_live_webhook() -> Result<(bool, String), Box<dyn std::er
             enabled: true,
             cron_schedule: Some("0 9 * * 1-5".into()),
             attachment_format: Some(AlertAttachmentFormat::Csv),
+            ..Default::default()
         },
         None,
     )?;
@@ -1526,6 +1529,7 @@ fn eval_e2e_pass6_pipeline() -> Result<(bool, String), Box<dyn std::error::Error
             enabled: true,
             cron_schedule: Some("0 8 * * *".into()),
             attachment_format: Some(AlertAttachmentFormat::Xlsx),
+            ..Default::default()
         },
         Some(admin.id),
     )?;

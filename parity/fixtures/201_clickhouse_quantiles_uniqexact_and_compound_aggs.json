@@ -1,0 +1,4 @@
+{
+  "kind": "p11_clickhouse_quantiles_uniqexact",
+  "description": "ClickHouse uniqExact, quantileExact(0.5/0.99), toFloat64/NULLIF zero-division safety & GROUP BY GROUPING SETS pivot"
+}

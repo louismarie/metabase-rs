@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_tukey_iqr_and_auto",
+  "description": "Tukey IQR fence outlier detection (high spike, low drop, normal) and Auto Z-score/IQR combined anomaly evaluation"
+}

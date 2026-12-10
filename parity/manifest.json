@@ -1118,6 +1118,126 @@
       "category": "E2E Pass 10",
       "description": "End-to-end Pass 10 offline pipeline: governed Metrics & Segments -> sandboxed NL Ask -> Policy Simulator -> schema-header NDJSON -> Health",
       "fixture": "fixtures/186_e2e_pass10_semantic_simulator_ndjson_and_health.json"
+    },
+    {
+      "id": "187_alert_threshold_gt_lt_and_between_bounds",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Threshold alert rules (gt, lt, inclusive between bounds, invalid-bounds rejection) with deterministic evaluation trace",
+      "fixture": "fixtures/187_alert_threshold_gt_lt_and_between_bounds.json"
+    },
+    {
+      "id": "188_alert_goal_line_crossing_series_and_stateful",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Goal-line crossing detection across both time-series transitions and stateful single-row evaluations without re-triggering",
+      "fixture": "fixtures/188_alert_goal_line_crossing_series_and_stateful.json"
+    },
+    {
+      "id": "189_alert_rolling_zscore_window_anomaly",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Rolling-window Z-score anomaly detector isolating trailing baseline from stale historical spikes plus flat-baseline safety",
+      "fixture": "fixtures/189_alert_rolling_zscore_window_anomaly.json"
+    },
+    {
+      "id": "190_alert_tukey_iqr_and_auto_outlier_detection",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Tukey IQR fence outlier detection (high spike, low drop, normal) and Auto Z-score/IQR combined anomaly evaluation",
+      "fixture": "fixtures/190_alert_tukey_iqr_and_auto_outlier_detection.json"
+    },
+    {
+      "id": "191_alert_grouped_timeseries_per_group_traces",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Grouped query time-series evaluation partitioned by dimension in deterministic BTreeMap order with per-group trace stats",
+      "fixture": "fixtures/191_alert_grouped_timeseries_per_group_traces.json"
+    },
+    {
+      "id": "192_alert_cooldown_suppression_and_expiry",
+      "category": "Anomaly & Alert Rules Engine",
+      "description": "Alert cooldown suppression window blocking duplicate notifications until expiry while recording condition_matched & remaining time",
+      "fixture": "fixtures/192_alert_cooldown_suppression_and_expiry.json"
+    },
+    {
+      "id": "193_alert_pii_redacted_payloads_and_attachments",
+      "category": "Security / Alert Engine",
+      "description": "PII-redacted alert payloads & CSV attachments scrubbing email/phone/SSN/secret columns, inline PII & webhook query tokens",
+      "fixture": "fixtures/193_alert_pii_redacted_payloads_and_attachments.json"
+    },
+    {
+      "id": "194_lineage_table_column_to_segment_metric_chain",
+      "category": "SQL & Semantic Lineage Graph",
+      "description": "Full directed dependency graph linking physical tables & columns -> segments & metrics -> models & cards -> dashboards & alerts",
+      "fixture": "fixtures/194_lineage_table_column_to_segment_metric_chain.json"
+    },
+    {
+      "id": "195_lineage_column_breaking_change_blast_radius",
+      "category": "SQL & Semantic Lineage Graph",
+      "description": "Column-level breaking-change blast-radius query (orders.net_amount) tracing transitive metric/card/dashboard/alert impact without false positives",
+      "fixture": "fixtures/195_lineage_column_breaking_change_blast_radius.json"
+    },
+    {
+      "id": "196_lineage_card_bidirectional_upstream_downstream",
+      "category": "SQL & Semantic Lineage Graph",
+      "description": "Bidirectional card/model lineage inspection returning upstream tables, attributed columns, segments, metrics, snippets & downstream consumers",
+      "fixture": "fixtures/196_lineage_card_bidirectional_upstream_downstream.json"
+    },
+    {
+      "id": "197_lineage_table_inspection_and_cte_native_sql",
+      "category": "SQL & Semantic Lineage Graph",
+      "description": "Table lineage inspection across native SQL CTEs ensuring CTE aliases are excluded from physical tables while attributing physical columns",
+      "fixture": "fixtures/197_lineage_table_inspection_and_cte_native_sql.json"
+    },
+    {
+      "id": "198_lineage_cycle_protection_segments_models_snippets",
+      "category": "SQL & Semantic Lineage Graph",
+      "description": "Cycle protection across cyclic models & SQL snippets guaranteeing BFS termination and canonical cycle reporting",
+      "fixture": "fixtures/198_lineage_cycle_protection_segments_models_snippets.json"
+    },
+    {
+      "id": "199_lineage_rbac_collection_isolation_and_cli_json",
+      "category": "Security / Lineage Graph",
+      "description": "Collection-level RBAC isolation in lineage graph & card inspection with byte-identical deterministic JSON serialization",
+      "fixture": "fixtures/199_lineage_rbac_collection_isolation_and_cli_json.json"
+    },
+    {
+      "id": "200_clickhouse_temporal_buckets_all_units",
+      "category": "ClickHouse SQL Dialect",
+      "description": "ClickHouse 4th SQL dialect temporal bucketing (toStartOfSecond..toStartOfYear), dateAdd/dateSub/dateDiff & time-interval filters",
+      "fixture": "fixtures/200_clickhouse_temporal_buckets_all_units.json"
+    },
+    {
+      "id": "201_clickhouse_quantiles_uniqexact_and_compound_aggs",
+      "category": "ClickHouse SQL Dialect",
+      "description": "ClickHouse uniqExact, quantileExact(0.5/0.99), toFloat64/NULLIF zero-division safety & GROUP BY GROUPING SETS pivot",
+      "fixture": "fixtures/201_clickhouse_quantiles_uniqexact_and_compound_aggs.json"
+    },
+    {
+      "id": "202_clickhouse_typed_param_bindings_all_types",
+      "category": "ClickHouse SQL Dialect",
+      "description": "ClickHouse typed parameter bindings ({p1:String}, {p2:Int64}, {p3:Float64}, {p4:Bool}), native template tags & DDL literal inlining",
+      "fixture": "fixtures/202_clickhouse_typed_param_bindings_all_types.json"
+    },
+    {
+      "id": "203_clickhouse_backtick_escaping_and_sqli_defense",
+      "category": "Security / ClickHouse Dialect",
+      "description": "ClickHouse backtick-doubling identifier escaping, parameter-only SQLi defense & NUL-byte rejection",
+      "fixture": "fixtures/203_clickhouse_backtick_escaping_and_sqli_defense.json"
+    },
+    {
+      "id": "204_clickhouse_cte_models_sandboxes_and_pii_masking",
+      "category": "Security / ClickHouse Dialect",
+      "description": "ClickHouse nested CTE models, row-level sandbox injection & all 4 SQL PII masking strategies (EmailMask/Last4/Sha256/RedactNull)",
+      "fixture": "fixtures/204_clickhouse_cte_models_sandboxes_and_pii_masking.json"
+    },
+    {
+      "id": "205_four_dialect_bundle_parity_and_semantic_expansion",
+      "category": "ClickHouse SQL Dialect",
+      "description": "4-dialect bundle parity (clickhouse, mysql, postgres, sqlite) over governed semantic Metric+Segment expansion & regex filters",
+      "fixture": "fixtures/205_four_dialect_bundle_parity_and_semantic_expansion.json"
+    },
+    {
+      "id": "206_e2e_pass11_alerts_lineage_clickhouse_pipeline",
+      "category": "E2E Pass 11",
+      "description": "End-to-end Pass 11 offline pipeline: Grouped Auto Z/IQR Alert (cooldown+PII) -> Full Lineage Impact -> 4-Dialect ClickHouse SQL",
+      "fixture": "fixtures/206_e2e_pass11_alerts_lineage_clickhouse_pipeline.json"
     }
   ]
 }

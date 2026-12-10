@@ -1,6 +1,6 @@
 use crate::alerts::{
-    AlertAttachmentFormat, AlertChannelType, AlertConditionType, AlertRecord, CreateAlertInput,
-    CronSchedule, GoalComparison,
+    AlertAttachmentFormat, AlertChannelType, AlertConditionType, AlertRecord, AnomalyMethod,
+    CreateAlertInput, CronSchedule, GoalComparison,
 };
 use crate::cache::build_query_cache_key_with_masks;
 use crate::dialect::Dialect;
@@ -519,7 +519,14 @@ impl Catalog {
                     card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
                     condition_type TEXT NOT NULL DEFAULT 'rows',
                     goal_value REAL,
+                    goal_upper_value REAL,
                     goal_comparison TEXT NOT NULL DEFAULT 'above_or_equal',
+                    anomaly_method TEXT,
+                    rolling_window INTEGER,
+                    cooldown_secs INTEGER,
+                    group_by_column TEXT,
+                    metric_column TEXT,
+                    pii_columns_json TEXT,
                     channel_type TEXT NOT NULL DEFAULT 'webhook',
                     channel_target TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -527,7 +534,8 @@ impl Catalog {
                     attachment_format TEXT,
                     creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
                     created_at INTEGER NOT NULL,
-                    last_triggered_at INTEGER
+                    last_triggered_at INTEGER,
+                    last_observed_value REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -659,6 +667,30 @@ impl Catalog {
         let _ = self
             .conn
             .execute("ALTER TABLE alerts ADD COLUMN attachment_format TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN goal_upper_value REAL", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN anomaly_method TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN rolling_window INTEGER", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN cooldown_secs INTEGER", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN group_by_column TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN metric_column TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN pii_columns_json TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE alerts ADD COLUMN last_observed_value REAL", []);
         Ok(())
     }
 
@@ -5017,11 +5049,7 @@ impl Catalog {
     // Alerts / Pulses
     // -------------------------------------------------------------------------
 
-    pub fn create_alert(
-        &self,
-        input: &CreateAlertInput,
-        creator_id: Option<i64>,
-    ) -> Result<AlertRecord, QueryError> {
+    fn validate_alert_input(input: &CreateAlertInput) -> Result<(), QueryError> {
         let name = input.name.trim();
         let target = input.channel_target.trim();
         if name.is_empty() {
@@ -5034,11 +5062,58 @@ impl Catalog {
                 "alert channel_target cannot be empty".to_string(),
             ));
         }
-        if input.condition == AlertConditionType::Goal && input.goal_value.is_none() {
-            return Err(QueryError::InvalidMbql(
-                "goal alert requires 'goal_value'".to_string(),
-            ));
+        if matches!(
+            input.condition,
+            AlertConditionType::Goal | AlertConditionType::GoalCrossing
+        ) && input.goal_value.is_none()
+        {
+            return Err(QueryError::InvalidMbql(format!(
+                "{} alert requires 'goal_value'",
+                input.condition.as_str()
+            )));
         }
+        if input.goal_comparison == GoalComparison::Between {
+            let lo = input.goal_value.ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "'between' comparison requires 'goal_value' and 'goal_upper_value'".to_string(),
+                )
+            })?;
+            let hi = input.goal_upper_value.ok_or_else(|| {
+                QueryError::InvalidMbql(
+                    "'between' comparison requires 'goal_upper_value'".to_string(),
+                )
+            })?;
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return Err(QueryError::InvalidMbql(format!(
+                    "invalid 'between' threshold bounds [{lo}, {hi}]"
+                )));
+            }
+        }
+        if let Some(w) = input.rolling_window {
+            if w < 2 {
+                return Err(QueryError::InvalidMbql(
+                    "rolling_window must be at least 2".to_string(),
+                ));
+            }
+        }
+        if let Some(cd) = input.cooldown_secs {
+            if cd < 0 {
+                return Err(QueryError::InvalidMbql(
+                    "cooldown_secs cannot be negative".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create_alert(
+        &self,
+        input: &CreateAlertInput,
+        creator_id: Option<i64>,
+    ) -> Result<AlertRecord, QueryError> {
+        Self::validate_alert_input(input)?;
+        let name = input.name.trim();
+        let target = input.channel_target.trim();
         let normalized_cron = match &input.cron_schedule {
             Some(expr) if !expr.trim().is_empty() => {
                 let parsed = CronSchedule::parse(expr)?;
@@ -5047,20 +5122,54 @@ impl Catalog {
             _ => None,
         };
         let attach_fmt_str = input.attachment_format.map(|f| f.as_str().to_string());
+        let anomaly_method_str = input.anomaly_method.map(|m| m.as_str().to_string());
+        let rolling_window_i64 = input
+            .rolling_window
+            .map(|w| i64::try_from(w).unwrap_or(i64::MAX));
+        let group_by_col = input
+            .group_by_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let metric_col = input
+            .metric_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pii_cols_json = if input.pii_columns.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&input.pii_columns)
+                    .map_err(|e| QueryError::Serialization(e.to_string()))?,
+            )
+        };
         let _ = self.get_card(input.card_id)?;
         let now = now_unix_secs();
 
         self.conn
             .execute(
                 "INSERT INTO alerts
-                    (name, card_id, condition_type, goal_value, goal_comparison, channel_type, channel_target, enabled, cron_schedule, attachment_format, creator_id, created_at, last_triggered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+                    (name, card_id, condition_type, goal_value, goal_upper_value, goal_comparison,
+                     anomaly_method, rolling_window, cooldown_secs, group_by_column, metric_column,
+                     pii_columns_json, channel_type, channel_target, enabled, cron_schedule,
+                     attachment_format, creator_id, created_at, last_triggered_at, last_observed_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, NULL)",
                 params![
                     name,
                     input.card_id,
                     input.condition.as_str(),
                     input.goal_value,
+                    input.goal_upper_value,
                     input.goal_comparison.as_str(),
+                    anomaly_method_str,
+                    rolling_window_i64,
+                    input.cooldown_secs,
+                    group_by_col,
+                    metric_col,
+                    pii_cols_json,
                     input.channel_type.as_str(),
                     target,
                     if input.enabled { 1i64 } else { 0i64 },
@@ -5079,27 +5188,44 @@ impl Catalog {
         let row_opt = self
             .conn
             .query_row(
-                "SELECT id, name, card_id, condition_type, goal_value, goal_comparison,
+                "SELECT id, name, card_id, condition_type, goal_value, goal_upper_value,
+                        goal_comparison, anomaly_method, rolling_window, cooldown_secs,
+                        group_by_column, metric_column, pii_columns_json,
                         channel_type, channel_target, enabled, cron_schedule, attachment_format,
-                        creator_id, created_at, last_triggered_at
+                        creator_id, created_at, last_triggered_at, last_observed_value
                  FROM alerts WHERE id = ?1",
                 params![id],
                 |r| {
+                    let cond_str = r.get::<_, String>(3)?;
+                    let cmp_str = r.get::<_, String>(6)?;
+                    let method_str = r.get::<_, Option<String>>(7)?;
+                    let rolling_i64 = r.get::<_, Option<i64>>(8)?;
+                    let pii_json = r.get::<_, Option<String>>(12)?;
+                    let chan_str = r.get::<_, String>(13)?;
+                    let attach_str = r.get::<_, Option<String>>(17)?;
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
-                        r.get::<_, String>(3)?,
+                        cond_str,
                         r.get::<_, Option<f64>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        cmp_str,
+                        method_str,
+                        rolling_i64,
+                        r.get::<_, Option<i64>>(9)?,
                         r.get::<_, Option<String>>(10)?,
-                        r.get::<_, Option<i64>>(11)?,
-                        r.get::<_, i64>(12)?,
-                        r.get::<_, Option<i64>>(13)?,
+                        r.get::<_, Option<String>>(11)?,
+                        pii_json,
+                        chan_str,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, i64>(15)?,
+                        r.get::<_, Option<String>>(16)?,
+                        attach_str,
+                        r.get::<_, Option<i64>>(18)?,
+                        r.get::<_, i64>(19)?,
+                        r.get::<_, Option<i64>>(20)?,
+                        r.get::<_, Option<f64>>(21)?,
                     ))
                 },
             )
@@ -5112,7 +5238,14 @@ impl Catalog {
             card_id,
             cond_str,
             goal_value,
+            goal_upper_value,
             cmp_str,
+            method_str,
+            rolling_i64,
+            cooldown_secs,
+            group_by_column,
+            metric_column,
+            pii_json,
             chan_str,
             channel_target,
             enabled,
@@ -5121,6 +5254,7 @@ impl Catalog {
             creator_id,
             created_at,
             last_triggered_at,
+            last_observed_value,
         )) = row_opt
         else {
             return Err(QueryError::NotFound(format!("alert {id} not found")));
@@ -5130,6 +5264,15 @@ impl Catalog {
             Some(s) if !s.trim().is_empty() => Some(AlertAttachmentFormat::from_str_format(s)?),
             _ => None,
         };
+        let anomaly_method = match method_str.as_deref() {
+            Some(s) if !s.trim().is_empty() => Some(AnomalyMethod::from_str_method(s)?),
+            _ => None,
+        };
+        let rolling_window = rolling_i64.and_then(|v| usize::try_from(v).ok());
+        let pii_columns: Vec<String> = match pii_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).unwrap_or_default(),
+            _ => Vec::new(),
+        };
 
         Ok(AlertRecord {
             id,
@@ -5137,7 +5280,14 @@ impl Catalog {
             card_id,
             condition: AlertConditionType::from_str_kind(&cond_str)?,
             goal_value,
+            goal_upper_value,
             goal_comparison: GoalComparison::from_str_cmp(&cmp_str)?,
+            anomaly_method,
+            rolling_window,
+            cooldown_secs,
+            group_by_column,
+            metric_column,
+            pii_columns,
             channel_type: AlertChannelType::from_str_channel(&chan_str)?,
             channel_target,
             enabled: enabled != 0,
@@ -5146,6 +5296,7 @@ impl Catalog {
             creator_id,
             created_at,
             last_triggered_at,
+            last_observed_value,
         })
     }
 
@@ -5184,6 +5335,19 @@ impl Catalog {
             .execute(
                 "UPDATE alerts SET last_triggered_at = ?1 WHERE id = ?2",
                 params![unix_secs, id],
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn update_alert_observed_value(&self, id: i64, observed: f64) -> Result<(), QueryError> {
+        if !observed.is_finite() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "UPDATE alerts SET last_observed_value = ?1 WHERE id = ?2",
+                params![observed, id],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         Ok(())
@@ -5387,23 +5551,38 @@ impl Catalog {
         input: &CreateAlertInput,
         creator_id: Option<i64>,
     ) -> Result<(AlertRecord, bool), QueryError> {
+        Self::validate_alert_input(input)?;
         let name = input.name.trim();
         let target = input.channel_target.trim();
-        if name.is_empty() || target.is_empty() {
-            return Err(QueryError::InvalidMbql(
-                "alert name and channel_target are required".to_string(),
-            ));
-        }
-        if input.condition == AlertConditionType::Goal && input.goal_value.is_none() {
-            return Err(QueryError::InvalidMbql(
-                "goal alert requires 'goal_value'".to_string(),
-            ));
-        }
         let normalized_cron = match &input.cron_schedule {
             Some(expr) if !expr.trim().is_empty() => Some(CronSchedule::parse(expr)?.expr),
             _ => None,
         };
         let attach_fmt_str = input.attachment_format.map(|f| f.as_str().to_string());
+        let anomaly_method_str = input.anomaly_method.map(|m| m.as_str().to_string());
+        let rolling_window_i64 = input
+            .rolling_window
+            .map(|w| i64::try_from(w).unwrap_or(i64::MAX));
+        let group_by_col = input
+            .group_by_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let metric_col = input
+            .metric_column
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pii_cols_json = if input.pii_columns.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&input.pii_columns)
+                    .map_err(|e| QueryError::Serialization(e.to_string()))?,
+            )
+        };
         let _ = self.get_card(input.card_id)?;
 
         if let Some(existing_id) = self
@@ -5419,14 +5598,23 @@ impl Catalog {
             self.conn
                 .execute(
                     "UPDATE alerts
-                     SET condition_type = ?1, goal_value = ?2, goal_comparison = ?3,
-                         channel_type = ?4, channel_target = ?5, enabled = ?6,
-                         cron_schedule = ?7, attachment_format = ?8
-                     WHERE id = ?9",
+                     SET condition_type = ?1, goal_value = ?2, goal_upper_value = ?3,
+                         goal_comparison = ?4, anomaly_method = ?5, rolling_window = ?6,
+                         cooldown_secs = ?7, group_by_column = ?8, metric_column = ?9,
+                         pii_columns_json = ?10, channel_type = ?11, channel_target = ?12,
+                         enabled = ?13, cron_schedule = ?14, attachment_format = ?15
+                     WHERE id = ?16",
                     params![
                         input.condition.as_str(),
                         input.goal_value,
+                        input.goal_upper_value,
                         input.goal_comparison.as_str(),
+                        anomaly_method_str,
+                        rolling_window_i64,
+                        input.cooldown_secs,
+                        group_by_col,
+                        metric_col,
+                        pii_cols_json,
                         input.channel_type.as_str(),
                         target,
                         if input.enabled { 1i64 } else { 0i64 },

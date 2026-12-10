@@ -1,5 +1,5 @@
 use crate::alerts::{
-    redact_webhook_url, AlertAttachmentFormat, AlertChannelType, AlertConditionType,
+    redact_webhook_url, AlertAttachmentFormat, AlertChannelType, AlertConditionType, AnomalyMethod,
     CreateAlertInput, GoalComparison,
 };
 use crate::catalog::{
@@ -1159,24 +1159,50 @@ pub fn export_catalog_to_yaml_dir(
         let slug = unique_slug(&a.name, &mut used_alert_slugs);
         let rel = format!("alerts/{:03}_{slug}.yaml", idx + 1);
         let card_slug = card_id_to_slug.get(&a.card_id).cloned().unwrap_or_default();
-        write_yaml_entry(
-            "alerts",
-            rel,
-            json!({
-                "kind": "alert",
-                "slug": slug,
-                "name": a.name,
-                "card_slug": card_slug,
-                "condition": a.condition.as_str(),
-                "goal_value": a.goal_value,
-                "goal_comparison": a.goal_comparison.as_str(),
-                "channel_type": a.channel_type.as_str(),
-                "channel_target": redact_webhook_url(&a.channel_target),
-                "enabled": a.enabled,
-                "cron_schedule": a.cron_schedule,
-                "attachment_format": a.attachment_format.map(|f| f.as_str()),
-            }),
-        )?;
+        let mut alert_doc = serde_json::Map::new();
+        alert_doc.insert("kind".to_string(), json!("alert"));
+        alert_doc.insert("slug".to_string(), json!(slug));
+        alert_doc.insert("name".to_string(), json!(a.name));
+        alert_doc.insert("card_slug".to_string(), json!(card_slug));
+        alert_doc.insert("condition".to_string(), json!(a.condition.as_str()));
+        alert_doc.insert("goal_value".to_string(), json!(a.goal_value));
+        if let Some(hi) = a.goal_upper_value {
+            alert_doc.insert("goal_upper_value".to_string(), json!(hi));
+        }
+        alert_doc.insert(
+            "goal_comparison".to_string(),
+            json!(a.goal_comparison.as_str()),
+        );
+        if let Some(m) = a.anomaly_method {
+            alert_doc.insert("anomaly_method".to_string(), json!(m.as_str()));
+        }
+        if let Some(w) = a.rolling_window {
+            alert_doc.insert("rolling_window".to_string(), json!(w));
+        }
+        if let Some(cd) = a.cooldown_secs {
+            alert_doc.insert("cooldown_secs".to_string(), json!(cd));
+        }
+        if let Some(ref g) = a.group_by_column {
+            alert_doc.insert("group_by_column".to_string(), json!(g));
+        }
+        if let Some(ref mc) = a.metric_column {
+            alert_doc.insert("metric_column".to_string(), json!(mc));
+        }
+        if !a.pii_columns.is_empty() {
+            alert_doc.insert("pii_columns".to_string(), json!(a.pii_columns));
+        }
+        alert_doc.insert("channel_type".to_string(), json!(a.channel_type.as_str()));
+        alert_doc.insert(
+            "channel_target".to_string(),
+            json!(redact_webhook_url(&a.channel_target)),
+        );
+        alert_doc.insert("enabled".to_string(), json!(a.enabled));
+        alert_doc.insert("cron_schedule".to_string(), json!(a.cron_schedule));
+        alert_doc.insert(
+            "attachment_format".to_string(),
+            json!(a.attachment_format.map(|f| f.as_str())),
+        );
+        write_yaml_entry("alerts", rel, Value::Object(alert_doc))?;
     }
 
     // 9. Deterministic manifest.yaml
@@ -1713,12 +1739,42 @@ pub fn import_catalog_from_yaml_dir(
             Some(s) if !s.trim().is_empty() => Some(AlertAttachmentFormat::from_str_format(s)?),
             _ => None,
         };
+        let anomaly_method = match doc.get("anomaly_method").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => Some(AnomalyMethod::from_str_method(s)?),
+            _ => None,
+        };
+        let pii_columns: Vec<String> = doc
+            .get("pii_columns")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let input = CreateAlertInput {
             name: name.to_string(),
             card_id: mapped_card_id,
             condition,
             goal_value: doc.get("goal_value").and_then(Value::as_f64),
+            goal_upper_value: doc.get("goal_upper_value").and_then(Value::as_f64),
             goal_comparison,
+            anomaly_method,
+            rolling_window: doc
+                .get("rolling_window")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok()),
+            cooldown_secs: doc.get("cooldown_secs").and_then(Value::as_i64),
+            group_by_column: doc
+                .get("group_by_column")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            metric_column: doc
+                .get("metric_column")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            pii_columns,
             channel_type,
             channel_target: doc
                 .get("channel_target")

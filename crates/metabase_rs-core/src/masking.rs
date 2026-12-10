@@ -84,8 +84,9 @@ pub fn compile_masked_column_expr(
     param_offset: usize,
 ) -> String {
     let mut bind = |val: SqlValue| -> String {
+        let ph = dialect.typed_placeholder(param_offset + params.len() + 1, &val);
         params.push(val);
-        dialect.placeholder(param_offset + params.len())
+        ph
     };
 
     match strategy {
@@ -132,6 +133,21 @@ pub fn compile_masked_column_expr(
                      ELSE {stars_3} END"
                 )
             }
+            Dialect::ClickHouse => {
+                let at_1 = bind(SqlValue::Text("@".to_string()));
+                let stars_1 = bind(SqlValue::Text("***".to_string()));
+                let at_2 = bind(SqlValue::Text("@".to_string()));
+                let stars_2 = bind(SqlValue::Text("***".to_string()));
+                let stars_3 = bind(SqlValue::Text("***".to_string()));
+                format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     WHEN position(toString({col_sql}), {at_1}) > 1 THEN \
+                     concat(substring(toString({col_sql}), 1, 1), {stars_1}, substring(toString({col_sql}), position(toString({col_sql}), {at_2}))) \
+                     WHEN length(toString({col_sql})) > 0 THEN \
+                     concat(substring(toString({col_sql}), 1, 1), {stars_2}) \
+                     ELSE {stars_3} END"
+                )
+            }
         },
         MaskingStrategy::Last4 => {
             let prefix_ph = bind(SqlValue::Text("****".to_string()));
@@ -147,6 +163,10 @@ pub fn compile_masked_column_expr(
                 Dialect::Mysql => format!(
                     "CASE WHEN {col_sql} IS NULL THEN NULL \
                      ELSE CONCAT({prefix_ph}, RIGHT(CAST({col_sql} AS CHAR), 4)) END"
+                ),
+                Dialect::ClickHouse => format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     ELSE concat({prefix_ph}, right(toString({col_sql}), 4)) END"
                 ),
             }
         }
@@ -165,11 +185,16 @@ pub fn compile_masked_column_expr(
                     "CASE WHEN {col_sql} IS NULL THEN NULL \
                      ELSE SHA2(CONCAT({salt_ph}, CAST({col_sql} AS CHAR)), 256) END"
                 ),
+                Dialect::ClickHouse => format!(
+                    "CASE WHEN {col_sql} IS NULL THEN NULL \
+                     ELSE lower(hex(SHA256(concat({salt_ph}, toString({col_sql}))))) END"
+                ),
             }
         }
         MaskingStrategy::RedactNull => match dialect {
             Dialect::Postgres | Dialect::Sqlite => "CAST(NULL AS TEXT)".to_string(),
             Dialect::Mysql => "CAST(NULL AS CHAR)".to_string(),
+            Dialect::ClickHouse => "CAST(NULL AS Nullable(String))".to_string(),
         },
     }
 }
@@ -335,6 +360,7 @@ pub fn build_native_masking_ctes(
                 Dialect::Postgres => "public",
                 Dialect::Sqlite => "main",
                 Dialect::Mysql => "",
+                Dialect::ClickHouse => "default",
             });
         let source_rel = if schema_name.is_empty() {
             dialect.quote_ident(canonical_table)

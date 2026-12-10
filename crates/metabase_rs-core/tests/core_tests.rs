@@ -1837,6 +1837,7 @@ fn alert_evaluator_delivers_live_http_webhook_and_recording_sink() {
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             None,
         )
@@ -3893,6 +3894,7 @@ fn yaml_catalog_export_import_idempotent_redaction_and_path_confinement() {
             enabled: true,
             cron_schedule: Some("0 9 * * 1-5".into()),
             attachment_format: Some(AlertAttachmentFormat::Csv),
+            ..Default::default()
         },
         None,
     )
@@ -4173,6 +4175,7 @@ fn scheduled_pulse_cron_anomaly_attachments_and_ssrf_guard() {
                 enabled: true,
                 cron_schedule: Some("*/15 * * * *".into()),
                 attachment_format: Some(AlertAttachmentFormat::Csv),
+                ..Default::default()
             },
             None,
         )
@@ -4190,6 +4193,7 @@ fn scheduled_pulse_cron_anomaly_attachments_and_ssrf_guard() {
                 enabled: true,
                 cron_schedule: Some("0 * * * *".into()),
                 attachment_format: Some(AlertAttachmentFormat::Xlsx),
+                ..Default::default()
             },
             None,
         )
@@ -4723,6 +4727,7 @@ fn test_pass7_explain_advisor_model_persistence_snippets_lineage_and_perm_graph(
                 enabled: true,
                 cron_schedule: None,
                 attachment_format: None,
+                ..Default::default()
             },
             Some(admin.id),
         )
@@ -5318,4 +5323,621 @@ fn test_pass10_semantic_metrics_policy_simulator_ndjson_and_health_unit() {
         },
     );
     assert!(matches!(err, Err(QueryError::PayloadTooLarge(_))));
+}
+
+// =============================================================================
+// Pass 11: Anomaly & Alert Rules Engine, Full SQL/Semantic Lineage, ClickHouse
+// =============================================================================
+
+#[test]
+fn pass11_alerts_threshold_between_and_goal_crossing() {
+    use metabase_rs_core::{
+        evaluate_alert_at, AlertChannelType, AlertConditionType, CreateAlertInput, CreateCardInput,
+        GoalComparison, RecordingSink,
+    };
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE kpi_ts (day TEXT, val REAL);
+             INSERT INTO kpi_ts VALUES ('2025-01-01', 85.0), ('2025-01-02', 95.0), ('2025-01-03', 112.0);",
+        )
+        .expect("seed");
+    let cat = Catalog::in_memory().expect("cat");
+    let db = cat.register_sqlite_database("P11", ":memory:").expect("db");
+    cat.sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let card = cat
+        .create_card(
+            &CreateCardInput {
+                name: "Daily KPI".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "kpi_ts",
+                        "fields": [["field", "day"], ["field", "val"]],
+                        "order-by": [["asc", ["field", "day"]]]
+                    }
+                }),
+                display: "line".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+
+    // 1. Threshold `between` alert [80, 90] triggers on first row (85.0)
+    let a_between = cat
+        .create_alert(
+            &CreateAlertInput {
+                name: "Band Alert".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(80.0),
+                goal_upper_value: Some(90.0),
+                goal_comparison: GoalComparison::Between,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://band".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("between alert");
+
+    // Invalid between bounds (lower > upper) must be rejected
+    assert!(cat
+        .create_alert(
+            &CreateAlertInput {
+                name: "Bad Band".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Goal,
+                goal_value: Some(100.0),
+                goal_upper_value: Some(50.0),
+                goal_comparison: GoalComparison::Between,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://bad".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .is_err());
+
+    let ds = engine
+        .execute_dataset_request(&card.dataset_query)
+        .expect("exec");
+    let sink = RecordingSink::new();
+    let res = evaluate_alert_at(&a_between, &card.name, &ds, &sink, 1_700_000_000).expect("eval");
+    assert!(res.triggered && res.delivered && !res.suppressed_by_cooldown);
+    assert!(res.trace.as_ref().is_some_and(|t| t.condition_matched));
+
+    // 2. Goal-line crossing alert: series [85, 95, 112] crosses 100 upward (95 -> 112)
+    let a_cross = cat
+        .create_alert(
+            &CreateAlertInput {
+                name: "Goal Crossing 100".into(),
+                card_id: card.id,
+                condition: AlertConditionType::GoalCrossing,
+                goal_value: Some(100.0),
+                goal_comparison: GoalComparison::Above,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://cross".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("cross alert");
+    let cross_res =
+        evaluate_alert_at(&a_cross, &card.name, &ds, &sink, 1_700_000_100).expect("cross eval");
+    assert!(cross_res.triggered && cross_res.reason.contains("goal line crossed"));
+
+    // Remaining above 100 ([105, 110, 115]) must NOT re-trigger goal crossing
+    engine
+        .execute_batch("UPDATE kpi_ts SET val = val + 30.0;")
+        .expect("shift");
+    let ds_above = engine
+        .execute_dataset_request(&card.dataset_query)
+        .expect("exec2");
+    let no_cross =
+        evaluate_alert_at(&a_cross, &card.name, &ds_above, &sink, 1_700_000_200).expect("no cross");
+    assert!(!no_cross.triggered && !no_cross.delivered);
+}
+
+#[test]
+fn pass11_alerts_rolling_zscore_iqr_grouped_cooldown_and_pii() {
+    use metabase_rs_core::{
+        detect_iqr_anomaly, detect_rolling_zscore_anomaly, evaluate_alert_at,
+        AlertAttachmentFormat, AlertChannelType, AlertConditionType, AnomalyMethod,
+        CreateAlertInput, CreateCardInput, RecordingSink,
+    };
+
+    // Rolling window ignores old spike at index 0
+    let s = [900.0, 100.0, 102.0, 98.0, 101.0, 260.0];
+    let z_roll = detect_rolling_zscore_anomaly(&s, Some(4), 3.0).expect("rolling z");
+    assert!(z_roll.is_anomaly && z_roll.z_score > 50.0);
+
+    let iqr = detect_iqr_anomaly(&s, Some(4), 1.5).expect("iqr");
+    assert!(iqr.is_anomaly && iqr.direction == "high");
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE region_metrics (region TEXT, day TEXT, email TEXT, phone TEXT, note TEXT, revenue REAL);
+             INSERT INTO region_metrics VALUES
+               ('EU', '2025-01-01', 'alice@acme.io', '555-123-4567', 'contact bob@acme.io', 100.0),
+               ('EU', '2025-01-02', 'alice@acme.io', '555-123-4567', 'normal', 101.0),
+               ('EU', '2025-01-03', 'alice@acme.io', '555-123-4567', 'normal', 99.0),
+               ('EU', '2025-01-04', 'alice@acme.io', '555-123-4567', 'normal', 100.5),
+               ('EU', '2025-01-05', 'alice@acme.io', '555-123-4567', 'normal', 100.2),
+               ('US', '2025-01-01', 'carol@globex.de', '555-999-8888', 'ssn 123-45-6789', 50.0),
+               ('US', '2025-01-02', 'carol@globex.de', '555-999-8888', 'ok', 52.0),
+               ('US', '2025-01-03', 'carol@globex.de', '555-999-8888', 'ok', 49.0),
+               ('US', '2025-01-04', 'carol@globex.de', '555-999-8888', 'ok', 51.0),
+               ('US', '2025-01-05', 'carol@globex.de', '555-999-8888', 'spike', 420.0);",
+        )
+        .expect("seed");
+    let cat = Catalog::in_memory().expect("cat");
+    let db = cat
+        .register_sqlite_database("P11G", ":memory:")
+        .expect("db");
+    cat.sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let card = cat
+        .create_card(
+            &CreateCardInput {
+                name: "Regional Revenue".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "region_metrics",
+                        "fields": [
+                            ["field", "region"],
+                            ["field", "day"],
+                            ["field", "email"],
+                            ["field", "phone"],
+                            ["field", "note"],
+                            ["field", "revenue"]
+                        ],
+                        "order-by": [["asc", ["field", "region"]], ["asc", ["field", "day"]]]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+
+    let alert = cat
+        .create_alert(
+            &CreateAlertInput {
+                name: "Regional IQR Spike".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Anomaly,
+                goal_value: Some(1.5),
+                anomaly_method: Some(AnomalyMethod::Iqr),
+                rolling_window: Some(4),
+                cooldown_secs: Some(3600),
+                group_by_column: Some("region".into()),
+                metric_column: Some("revenue".into()),
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "https://hooks.example.org/p11?token=TOP_SECRET_123".into(),
+                attachment_format: Some(AlertAttachmentFormat::Csv),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("alert");
+
+    let ds = engine
+        .execute_dataset_request(&card.dataset_query)
+        .expect("exec");
+    let sink = RecordingSink::new();
+    let r1 = evaluate_alert_at(&alert, &card.name, &ds, &sink, 1_700_000_000).expect("eval1");
+    assert!(r1.triggered && r1.delivered && !r1.suppressed_by_cooldown);
+    let notif = r1.notification.as_ref().expect("notif");
+    let serialized = serde_json::to_string(notif).expect("json");
+    assert!(!serialized.contains("alice@acme.io"));
+    assert!(!serialized.contains("bob@acme.io"));
+    assert!(!serialized.contains("carol@globex.de"));
+    assert!(!serialized.contains("555-123-4567"));
+    assert!(!serialized.contains("123-45-6789"));
+    assert!(!serialized.contains("TOP_SECRET_123"));
+    assert!(notif.pii_fields_redacted.contains(&"email".to_string()));
+    assert!(notif.pii_fields_redacted.contains(&"phone".to_string()));
+    let trace = r1.trace.as_ref().expect("trace");
+    assert_eq!(trace.groups_evaluated.len(), 2);
+    assert!(!trace.groups_evaluated[0].triggered); // EU normal
+    assert!(trace.groups_evaluated[1].triggered); // US spike
+
+    // Cooldown suppression: mark triggered at t0, evaluate at t0 + 1200 (< 3600)
+    cat.mark_alert_triggered_at(alert.id, 1_700_000_000)
+        .expect("mark");
+    let reloaded = cat.get_alert(alert.id).expect("reload");
+    let r2 = evaluate_alert_at(&reloaded, &card.name, &ds, &sink, 1_700_001_200).expect("eval2");
+    assert!(!r2.triggered && !r2.delivered && r2.suppressed_by_cooldown);
+    assert_eq!(
+        r2.trace.as_ref().and_then(|t| t.cooldown_remaining_secs),
+        Some(2400)
+    );
+    assert_eq!(sink.recorded().len(), 1);
+
+    // After cooldown expires (t0 + 3600), fires again
+    let r3 = evaluate_alert_at(&reloaded, &card.name, &ds, &sink, 1_700_003_600).expect("eval3");
+    assert!(r3.triggered && r3.delivered && !r3.suppressed_by_cooldown);
+    assert_eq!(sink.recorded().len(), 2);
+}
+
+#[test]
+fn pass11_lineage_segments_metrics_models_dashboards_alerts_and_cycles() {
+    use metabase_rs_core::{
+        build_lineage_graph, AddDashcardInput, AlertChannelType, AlertConditionType,
+        CreateAlertInput, CreateCardInput, CreateDashboardInput, CreateMetricInput,
+        CreateSegmentInput,
+    };
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT, net_amount REAL, region TEXT);",
+        )
+        .expect("seed");
+    let cat = Catalog::in_memory().expect("cat");
+    let db = cat
+        .register_sqlite_database("LinDB", ":memory:")
+        .expect("db");
+    cat.sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let seg = cat
+        .create_segment(
+            &CreateSegmentInput {
+                name: "Paid Orders".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({"filter": ["=", ["field", "status"], "paid"]}),
+            },
+            None,
+        )
+        .expect("seg");
+
+    let met = cat
+        .create_metric(
+            &CreateMetricInput {
+                name: "Net Revenue".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({
+                    "aggregation": ["sum", ["field", "net_amount"]],
+                    "filter": ["segment", seg.id]
+                }),
+            },
+            None,
+        )
+        .expect("met");
+
+    let model = cat
+        .create_card(
+            &CreateCardInput {
+                name: "Regional Net Model".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "aggregation": [["metric", met.id]],
+                        "breakout": [["field", "region"]]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            None,
+        )
+        .expect("model");
+
+    let card_dep = cat
+        .create_card(
+            &CreateCardInput {
+                name: "Exec Net Card".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{}", model.id),
+                        "fields": [["field", "region"]]
+                    }
+                }),
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card_dep");
+
+    let card_unrelated = cat
+        .create_card(
+            &CreateCardInput {
+                name: "Region Count Only".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "aggregation": [["count"]],
+                        "breakout": [["field", "region"]]
+                    }
+                }),
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card_unrelated");
+
+    let dash = cat
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "CFO Revenue Board".into(),
+                description: None,
+                collection_id: None,
+                parameters: vec![],
+            },
+            None,
+        )
+        .expect("dash");
+    cat.add_card_to_dashboard(
+        dash.id,
+        &AddDashcardInput {
+            card_id: card_dep.id,
+            row: 0,
+            col: 0,
+            size_x: 6,
+            size_y: 4,
+            parameter_mappings: vec![],
+            visualization_settings: json!({}),
+        },
+    )
+    .expect("dc");
+
+    let alert = cat
+        .create_alert(
+            &CreateAlertInput {
+                name: "Net Revenue Drop".into(),
+                card_id: card_dep.id,
+                condition: AlertConditionType::Rows,
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "mock://cfo".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("alert");
+
+    let g = build_lineage_graph(&cat, None).expect("graph");
+    assert_eq!(g.summary.segments, 1);
+    assert_eq!(g.summary.metrics, 1);
+    assert!(!g.has_cycles);
+
+    // Dropping `orders.net_amount` impacts metric -> model -> card_dep -> dashboard + alert,
+    // and MUST NOT impact `card_unrelated`!
+    let tbl_report = g.inspect_table("orders", Some("net_amount"), Some(db.id));
+    assert!(tbl_report.columns.contains(&"net_amount".to_string()));
+    assert_eq!(tbl_report.impact.impacted_metrics.len(), 1);
+    assert_eq!(tbl_report.impact.impacted_models.len(), 1);
+    assert_eq!(tbl_report.impact.impacted_cards.len(), 1);
+    assert_eq!(
+        tbl_report.impact.impacted_cards[0].entity_id,
+        Some(card_dep.id)
+    );
+    assert_ne!(
+        tbl_report.impact.impacted_cards[0].entity_id,
+        Some(card_unrelated.id)
+    );
+    assert_eq!(tbl_report.impact.impacted_dashboards.len(), 1);
+    assert_eq!(tbl_report.impact.impacted_alerts.len(), 1);
+    assert_eq!(
+        tbl_report.impact.impacted_alerts[0].entity_id,
+        Some(alert.id)
+    );
+
+    // Bidirectional card inspection
+    let card_rep = g.inspect_card(card_dep.id).expect("card report");
+    assert_eq!(card_rep.upstream_tables.len(), 1);
+    assert_eq!(card_rep.upstream_segments.len(), 1);
+    assert_eq!(card_rep.upstream_metrics.len(), 1);
+    assert_eq!(card_rep.upstream_models.len(), 1);
+    assert_eq!(card_rep.downstream_dashboards.len(), 1);
+    assert_eq!(card_rep.downstream_alerts.len(), 1);
+    assert!(card_rep
+        .upstream_columns
+        .get("orders")
+        .is_some_and(|cols| cols.contains(&"net_amount".to_string())));
+}
+
+#[test]
+fn pass11_clickhouse_dialect_full_compiler_ctes_sandboxes_and_escaping() {
+    use metabase_rs_core::{
+        compile_mbql_all_dialects, compile_mbql_with_ctes_and_masks, ActiveColumnMask,
+        ActiveSandbox, MaskingStrategy, ModelCte, ModelCteSource,
+    };
+
+    let mbql = json!({
+        "type": "query",
+        "query": {
+            "source-table": "events`prod",
+            "filter": ["and",
+                ["=", ["field", "tenant_id"], "acme"],
+                [">=", ["field", "amount"], 42.5],
+                ["=", ["field", "retries"], 3],
+                ["=", ["field", "is_paid"], true]
+            ],
+            "breakout": [
+                ["field", "ts", {"temporal-unit": "month"}],
+                ["field", "ts", {"temporal-unit": "week"}],
+                ["field", "ts", {"temporal-unit": "day"}],
+                ["field", "ts", {"temporal-unit": "hour"}]
+            ],
+            "aggregation": [
+                ["distinct", ["field", "user_id"]],
+                ["median", ["field", "amount"]],
+                ["percentile", ["field", "amount"], 0.95]
+            ]
+        }
+    });
+
+    let bundle = compile_mbql_all_dialects(&mbql).expect("bundle");
+    assert_eq!(bundle.dialects.len(), 4);
+    let ch = bundle.get(Dialect::ClickHouse).expect("clickhouse");
+    assert!(ch.sql.contains("`events``prod`"));
+    assert!(ch.sql.contains("toStartOfMonth(`ts`)"));
+    assert!(ch.sql.contains("toStartOfWeek(`ts`, 1)"));
+    assert!(ch.sql.contains("toStartOfDay(`ts`)"));
+    assert!(ch.sql.contains("toStartOfHour(`ts`)"));
+    assert!(ch.sql.contains("uniqExact(`user_id`)"));
+    assert!(ch.sql.contains("quantileExact(0.5)(`amount`)"));
+    assert!(ch.sql.contains("quantileExact(0.95)(`amount`)"));
+    assert!(ch.sql.contains("{p1:String}"));
+    assert!(ch.sql.contains("{p2:Float64}"));
+    assert!(ch.sql.contains("{p3:Int64}"));
+    assert!(ch.sql.contains("{p4:Bool}"));
+
+    // CTE model + sandbox + masking in ClickHouse
+    let cte = ModelCte {
+        name: "card__7".into(),
+        source: ModelCteSource::PersistedView {
+            schema: Some("analytics".into()),
+            view_name: "model_7_orders".into(),
+            output_columns: vec!["tenant_id".into(), "email".into(), "amount".into()],
+            sandboxes: vec![ActiveSandbox {
+                table_name: "orders".into(),
+                column_name: "tenant_id".into(),
+                attribute_value: SqlValue::Text("acme".into()),
+                allowed_fields: None,
+            }],
+            masks: vec![ActiveColumnMask {
+                table_name: "orders".into(),
+                column_name: "email".into(),
+                strategy: MaskingStrategy::EmailMask,
+                salt: None,
+            }],
+        },
+    };
+    let outer = json!({
+        "type": "query",
+        "query": {
+            "source-table": "card__7",
+            "aggregation": [["distinct", ["field", "email"]]]
+        }
+    });
+    let compiled = compile_mbql_with_ctes_and_masks(
+        &outer,
+        Dialect::ClickHouse,
+        &[cte],
+        &[],
+        &BTreeMap::new(),
+    )
+    .expect("ch cte");
+    assert!(compiled.sql.starts_with("WITH `card__7` AS ("));
+    assert!(compiled.sql.contains("position(toString(`email`)"));
+    assert!(compiled.sql.contains("`tenant_id` = {p"));
+    assert!(compiled.sql.contains("uniqExact(`email`)"));
+}
+
+proptest! {
+    #[test]
+    fn prop_rolling_zscore_and_iqr_never_panic(
+        series in prop::collection::vec(-1e6f64..1e6f64, 0..40),
+        window in prop::option::of(0usize..20),
+        thresh in -10.0f64..10.0f64,
+    ) {
+        let z1 = metabase_rs_core::detect_rolling_zscore_anomaly(&series, window, thresh);
+        let z2 = metabase_rs_core::detect_rolling_zscore_anomaly(&series, window, thresh);
+        prop_assert_eq!(z1, z2);
+        let q1 = metabase_rs_core::detect_iqr_anomaly(&series, window, thresh);
+        let q2 = metabase_rs_core::detect_iqr_anomaly(&series, window, thresh);
+        prop_assert_eq!(q1, q2);
+    }
+
+    #[test]
+    fn prop_clickhouse_quote_ident_safe_and_deterministic(
+        ident in "[a-zA-Z0-9_`\"';\\-\\s]{1,32}"
+    ) {
+        let q1 = Dialect::ClickHouse.quote_ident(&ident);
+        let q2 = Dialect::ClickHouse.quote_ident(&ident);
+        prop_assert_eq!(&q1, &q2);
+        prop_assert!(q1.starts_with('`') && q1.ends_with('`'));
+        let inner = &q1[1..q1.len() - 1];
+        // Every backtick inside must be doubled (no unescaped single backtick)
+        let stripped = inner.replace("``", "");
+        prop_assert!(!stripped.contains('`'));
+    }
+
+    #[test]
+    fn prop_alert_pii_redaction_scrubs_emails(
+        local in "[a-z][a-z0-9]{2,10}",
+        domain in "[a-z]{2,8}\\.[a-z]{2,4}"
+    ) {
+        let email = format!("{local}@{domain}");
+        let ds = metabase_rs_core::DatasetResponse {
+            status: "completed".into(),
+            row_count: 1,
+            running_time: 0,
+            data: metabase_rs_core::DatasetData {
+                cols: vec![
+                    metabase_rs_core::DatasetColumn {
+                        name: "email".into(),
+                        display_name: "email".into(),
+                        base_type: "type/Text".into(),
+                        effective_type: "type/Text".into(),
+                        source: "fields".into(),
+                    },
+                    metabase_rs_core::DatasetColumn {
+                        name: "note".into(),
+                        display_name: "note".into(),
+                        base_type: "type/Text".into(),
+                        effective_type: "type/Text".into(),
+                        source: "fields".into(),
+                    },
+                ],
+                rows: vec![vec![json!(&email), json!(format!("notify {email} now"))]],
+                native_form: metabase_rs_core::NativeForm {
+                    query: "SELECT 1".into(),
+                    params: vec![],
+                },
+            },
+        };
+        let (redacted, fields) = metabase_rs_core::redact_alert_dataset(&ds, &[]);
+        let dumped = serde_json::to_string(&redacted).expect("json");
+        prop_assert!(!dumped.contains(&email));
+        prop_assert!(fields.contains(&"email".to_string()));
+        prop_assert!(fields.contains(&"note".to_string()));
+    }
 }

@@ -1,0 +1,4 @@
+{
+  "kind": "p11_alert_cooldown_suppression",
+  "description": "Alert cooldown suppression window blocking duplicate notifications until expiry while recording condition_matched & remaining time"
+}

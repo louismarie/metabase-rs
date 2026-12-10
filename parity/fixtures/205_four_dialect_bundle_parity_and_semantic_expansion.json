@@ -1,0 +1,4 @@
+{
+  "kind": "p11_four_dialect_bundle_semantic",
+  "description": "4-dialect bundle parity (clickhouse, mysql, postgres, sqlite) over governed semantic Metric+Segment expansion & regex filters"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p11_e2e_pass11_pipeline",
+  "description": "End-to-end Pass 11 offline pipeline: Grouped Auto Z/IQR Alert (cooldown+PII) -> Full Lineage Impact -> 4-Dialect ClickHouse SQL"
+}

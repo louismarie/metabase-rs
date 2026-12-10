@@ -1,0 +1,4 @@
+{
+  "kind": "p11_lineage_rbac_and_determinism",
+  "description": "Collection-level RBAC isolation in lineage graph & card inspection with byte-identical deterministic JSON serialization"
+}

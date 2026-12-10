@@ -61,7 +61,7 @@ pub fn validate_persist_schema(schema: &str) -> Result<String, QueryError> {
 pub fn persisted_view_name_for_model(card_id: i64, name: &str, dialect: Dialect) -> String {
     let prefix = match dialect {
         Dialect::Sqlite => format!("__mb_cache_model_{card_id}_"),
-        Dialect::Postgres | Dialect::Mysql => format!("model_{card_id}_"),
+        Dialect::Postgres | Dialect::Mysql | Dialect::ClickHouse => format!("model_{card_id}_"),
     };
     let mut slug = String::with_capacity(name.len());
     let mut prev_us = false;
@@ -96,7 +96,9 @@ pub fn format_sql_literal(val: &SqlValue, dialect: Dialect) -> Result<String, Qu
     match val {
         SqlValue::Null => Ok("NULL".to_string()),
         SqlValue::Bool(b) => match dialect {
-            Dialect::Postgres => Ok(if *b { "TRUE" } else { "FALSE" }.to_string()),
+            Dialect::Postgres | Dialect::ClickHouse => {
+                Ok(if *b { "TRUE" } else { "FALSE" }.to_string())
+            }
             Dialect::Sqlite | Dialect::Mysql => Ok(if *b { "1" } else { "0" }.to_string()),
         },
         SqlValue::Int(i) => Ok(i.to_string()),
@@ -264,6 +266,29 @@ pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, Que
                     out.push_str(&format_sql_literal(param, compiled.dialect)?);
                     i += 1;
                     continue;
+                }
+            }
+            Dialect::ClickHouse => {
+                if b == b'{' && bytes.get(i + 1) == Some(&b'p') {
+                    if let Some(close_rel) = sql.get(i..).and_then(|s| s.find('}')) {
+                        let inner = sql.get(i + 2..i + close_rel).unwrap_or("");
+                        if let Some((num_str, _ty)) = inner.split_once(':') {
+                            if let Ok(idx_1) = num_str.parse::<usize>() {
+                                let param = idx_1
+                                    .checked_sub(1)
+                                    .and_then(|idx| compiled.params.get(idx))
+                                    .ok_or_else(|| {
+                                        QueryError::InvalidMbql(format!(
+                                            "placeholder '{{p{idx_1}:...}}' out of bounds for {} parameters",
+                                            compiled.params.len()
+                                        ))
+                                    })?;
+                                out.push_str(&format_sql_literal(param, Dialect::ClickHouse)?);
+                                i += close_rel + 1;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }

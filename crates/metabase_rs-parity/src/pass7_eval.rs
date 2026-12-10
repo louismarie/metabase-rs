@@ -706,6 +706,7 @@ fn eval_lineage_full_dag() -> Result<(bool, String), Box<dyn std::error::Error>>
             enabled: true,
             cron_schedule: None,
             attachment_format: None,
+            ..Default::default()
         },
         Some(admin.id),
     )?;
