@@ -2,7 +2,7 @@ use crate::alerts::{
     AlertAttachmentFormat, AlertChannelType, AlertConditionType, AlertRecord, AnomalyMethod,
     CreateAlertInput, CronSchedule, GoalComparison,
 };
-use crate::cache::build_query_cache_key_with_masks;
+use crate::cache::build_scoped_cache_key;
 use crate::dialect::Dialect;
 use crate::engine::{
     compile_dataset_request, extract_native_request_with_params, introspect_sqlite_connection,
@@ -263,6 +263,9 @@ pub struct PreparedQuery {
     pub sandboxes: Vec<ActiveSandbox>,
     pub masks: Vec<ActiveColumnMask>,
     pub cache_key: String,
+    pub sandbox_policy_hash: String,
+    pub pii_mask_hash: String,
+    pub referenced_tables: Vec<String>,
     pub used_persisted_models: Vec<i64>,
 }
 
@@ -571,7 +574,10 @@ impl Catalog {
                     row_count INTEGER NOT NULL DEFAULT 0,
                     persisted_at INTEGER NOT NULL,
                     refreshed_at INTEGER NOT NULL,
-                    last_error TEXT
+                    last_error TEXT,
+                    storage_kind TEXT NOT NULL DEFAULT 'materialized_view',
+                    refresh_count INTEGER NOT NULL DEFAULT 1,
+                    duration_ms INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS sql_snippets (
@@ -699,6 +705,18 @@ impl Catalog {
         let _ = self
             .conn
             .execute("ALTER TABLE alerts ADD COLUMN last_observed_value REAL", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE persisted_models ADD COLUMN storage_kind TEXT NOT NULL DEFAULT 'materialized_view'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE persisted_models ADD COLUMN refresh_count INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE persisted_models ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -4079,7 +4097,8 @@ impl Catalog {
                 wrap_native_sql_with_sandboxes_offset(&compiled_base, &sandboxes, 0)
             };
 
-            let cache_key = build_query_cache_key_with_masks(
+            let native_tables: Vec<String> = analysis.tables.into_iter().collect();
+            let scoped_key = build_scoped_cache_key(
                 database_id,
                 dialect,
                 &compiled,
@@ -4087,13 +4106,17 @@ impl Catalog {
                 is_admin,
                 &sandboxes,
                 &masks,
+                &native_tables,
             );
             Ok(PreparedQuery {
                 resolved_query: expanded_req,
                 compiled,
                 sandboxes,
                 masks,
-                cache_key,
+                cache_key: scoped_key.key,
+                sandbox_policy_hash: scoped_key.sandbox_policy_hash,
+                pii_mask_hash: scoped_key.pii_mask_hash,
+                referenced_tables: scoped_key.referenced_tables,
                 used_persisted_models: Vec::new(),
             })
         } else {
@@ -4366,7 +4389,13 @@ impl Catalog {
                 &masks,
                 &ordered_cols,
             )?;
-            let cache_key = build_query_cache_key_with_masks(
+            let mut ref_tables: Vec<String> = physical_tables.iter().cloned().collect();
+            for mid in &used_persisted_models {
+                if let Ok(pm) = self.get_persisted_model(*mid) {
+                    ref_tables.push(pm.view_name);
+                }
+            }
+            let scoped_key = build_scoped_cache_key(
                 database_id,
                 dialect,
                 &compiled,
@@ -4374,13 +4403,17 @@ impl Catalog {
                 is_admin,
                 &sandboxes,
                 &masks,
+                &ref_tables,
             );
             Ok(PreparedQuery {
                 resolved_query: sandboxed_query,
                 compiled,
                 sandboxes,
                 masks,
-                cache_key,
+                cache_key: scoped_key.key,
+                sandbox_policy_hash: scoped_key.sandbox_policy_hash,
+                pii_mask_hash: scoped_key.pii_mask_hash,
+                referenced_tables: scoped_key.referenced_tables,
                 used_persisted_models,
             })
         }
@@ -4655,7 +4688,13 @@ impl Catalog {
             &masks,
             &ordered_cols,
         )?;
-        let cache_key = build_query_cache_key_with_masks(
+        let mut ref_tables: Vec<String> = physical_tables.iter().cloned().collect();
+        for mid in &used_persisted_models {
+            if let Ok(pm) = self.get_persisted_model(*mid) {
+                ref_tables.push(pm.view_name);
+            }
+        }
+        let scoped_key = build_scoped_cache_key(
             database_id,
             dialect,
             &compiled,
@@ -4663,13 +4702,17 @@ impl Catalog {
             is_admin,
             &sandboxes,
             &masks,
+            &ref_tables,
         );
         Ok(PreparedQuery {
             resolved_query: sandboxed_query,
             compiled,
             sandboxes,
             masks,
-            cache_key,
+            cache_key: scoped_key.key,
+            sandbox_policy_hash: scoped_key.sandbox_policy_hash,
+            pii_mask_hash: scoped_key.pii_mask_hash,
+            referenced_tables: scoped_key.referenced_tables,
             used_persisted_models,
         })
     }
@@ -4767,6 +4810,40 @@ impl Catalog {
         row_count: i64,
         last_error: Option<&str>,
     ) -> Result<PersistedModelRecord, QueryError> {
+        self.save_persisted_model_with_meta(
+            card_id,
+            database_id,
+            schema_name,
+            view_name,
+            state,
+            definition_sql,
+            underlying_tables,
+            output_columns,
+            row_count,
+            last_error,
+            "materialized_view",
+            1,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_persisted_model_with_meta(
+        &self,
+        card_id: i64,
+        database_id: i64,
+        schema_name: &str,
+        view_name: &str,
+        state: &str,
+        definition_sql: &str,
+        underlying_tables: &[String],
+        output_columns: &[String],
+        row_count: i64,
+        last_error: Option<&str>,
+        storage_kind: &str,
+        refresh_count: i64,
+        duration_ms: i64,
+    ) -> Result<PersistedModelRecord, QueryError> {
         let now = now_unix_secs();
         let tables_json = serde_json::to_string(underlying_tables)
             .map_err(|e| QueryError::Serialization(e.to_string()))?;
@@ -4776,8 +4853,9 @@ impl Catalog {
             .execute(
                 "INSERT INTO persisted_models
                     (card_id, database_id, schema_name, view_name, state, definition_sql,
-                     underlying_tables_json, output_columns_json, row_count, persisted_at, refreshed_at, last_error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     underlying_tables_json, output_columns_json, row_count, persisted_at, refreshed_at,
+                     last_error, storage_kind, refresh_count, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(card_id) DO UPDATE SET
                     database_id = excluded.database_id,
                     schema_name = excluded.schema_name,
@@ -4787,9 +4865,11 @@ impl Catalog {
                     underlying_tables_json = excluded.underlying_tables_json,
                     output_columns_json = excluded.output_columns_json,
                     row_count = excluded.row_count,
-                    persisted_at = excluded.persisted_at,
                     refreshed_at = excluded.refreshed_at,
-                    last_error = excluded.last_error",
+                    last_error = excluded.last_error,
+                    storage_kind = excluded.storage_kind,
+                    refresh_count = excluded.refresh_count,
+                    duration_ms = excluded.duration_ms",
                 params![
                     card_id,
                     database_id,
@@ -4802,7 +4882,10 @@ impl Catalog {
                     row_count,
                     now,
                     now,
-                    last_error
+                    last_error,
+                    storage_kind,
+                    refresh_count.max(1),
+                    duration_ms.max(0),
                 ],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
@@ -4816,6 +4899,23 @@ impl Catalog {
         row_count: i64,
         last_error: Option<&str>,
     ) -> Result<PersistedModelRecord, QueryError> {
+        self.update_persisted_model_refresh_with_duration(
+            card_id,
+            output_columns,
+            row_count,
+            last_error,
+            0,
+        )
+    }
+
+    pub fn update_persisted_model_refresh_with_duration(
+        &self,
+        card_id: i64,
+        output_columns: &[String],
+        row_count: i64,
+        last_error: Option<&str>,
+        duration_ms: i64,
+    ) -> Result<PersistedModelRecord, QueryError> {
         let now = now_unix_secs();
         let cols_json = serde_json::to_string(output_columns)
             .map_err(|e| QueryError::Serialization(e.to_string()))?;
@@ -4823,9 +4923,17 @@ impl Catalog {
             .conn
             .execute(
                 "UPDATE persisted_models
-                 SET output_columns_json = ?1, row_count = ?2, refreshed_at = ?3, last_error = ?4, state = 'persisted'
-                 WHERE card_id = ?5",
-                params![cols_json, row_count, now, last_error, card_id],
+                 SET output_columns_json = ?1, row_count = ?2, refreshed_at = ?3, last_error = ?4,
+                     state = 'persisted', refresh_count = refresh_count + 1, duration_ms = ?5
+                 WHERE card_id = ?6",
+                params![
+                    cols_json,
+                    row_count,
+                    now,
+                    last_error,
+                    duration_ms.max(0),
+                    card_id
+                ],
             )
             .map_err(|e| QueryError::Database(e.to_string()))?;
         if affected == 0 {
@@ -4841,7 +4949,7 @@ impl Catalog {
             .query_row(
                 "SELECT card_id, database_id, schema_name, view_name, state, definition_sql,
                         underlying_tables_json, output_columns_json, row_count, persisted_at,
-                        refreshed_at, last_error
+                        refreshed_at, last_error, storage_kind, refresh_count, duration_ms
                  FROM persisted_models WHERE card_id = ?1",
                 params![card_id],
                 |r| {
@@ -4860,6 +4968,9 @@ impl Catalog {
                         persisted_at: r.get(9)?,
                         refreshed_at: r.get(10)?,
                         last_error: r.get(11)?,
+                        storage_kind: r.get(12)?,
+                        refresh_count: r.get(13)?,
+                        duration_ms: r.get(14)?,
                     })
                 },
             )

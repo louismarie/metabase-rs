@@ -1,0 +1,4 @@
+{
+  "kind": "p14_drift_type_change_and_added",
+  "description": "Classify incompatible column type change (Float->Text) as Breaking, widening (int4->int8) as Warning, and new columns/tables as Info"
+}

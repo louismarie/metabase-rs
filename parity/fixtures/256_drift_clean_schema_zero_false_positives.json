@@ -1,0 +1,4 @@
+{
+  "kind": "p14_drift_clean_zero_false_positives",
+  "description": "Synced catalog compared against live schema (incl. PostgreSQL type alias normalization) yields zero drift & deterministic schema fingerprint"
+}

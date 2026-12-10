@@ -1,0 +1,4 @@
+{
+  "kind": "p14_model_materialize_validation_sqli",
+  "description": "Materialization validation rejecting non-model cards, reserved pg_*/sqlite_*/information_schema targets, NUL bytes & SQLi table names"
+}

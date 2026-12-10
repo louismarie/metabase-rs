@@ -10705,5 +10705,11 @@ pub fn run_live_postgres_oracle_suite() -> Result<Vec<OracleCaseResult>, Box<dyn
         },
     ));
 
+    // Pass 14 Live PostgreSQL 16 Docker Oracle Cases (PG-159 .. PG-180)
+    results.extend(crate::pg_oracle_pass14::run_pass14_pg_oracle_cases(
+        &driver,
+        &guard.config,
+    ));
+
     Ok(results)
 }

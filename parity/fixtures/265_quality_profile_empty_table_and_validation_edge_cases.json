@@ -1,0 +1,4 @@
+{
+  "kind": "p14_quality_empty_table_and_validation",
+  "description": "Empty 0-row table profiled with zero NaN/div-by-zero and strict rejection of inverted bounds, negative lag, empty unique keys & NUL bytes"
+}

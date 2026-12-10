@@ -1490,6 +1490,114 @@
       "category": "E2E Pass 13",
       "description": "End-to-end Pass 13 offline pipeline: 6-warehouse windows + live sandboxed cohort retention matrix + PG16 EXPLAIN advisor before/after score improvement",
       "fixture": "fixtures/248_e2e_pass13_windows_cohort_advisor_pipeline.json"
+    },
+    {
+      "id": "249_cache_scoped_key_sql_normalization_and_determinism",
+      "category": "Scoped Query Cache",
+      "description": "Deterministic SHA-256 scoped cache key normalizing SQL whitespace outside literals, separating params & dialects across 6 warehouses",
+      "fixture": "fixtures/249_cache_scoped_key_sql_normalization_and_determinism.json"
+    },
+    {
+      "id": "250_cache_zero_cross_tenant_and_admin_poisoning",
+      "category": "Cache Security",
+      "description": "RBAC/sandbox/PII-scoped query cache guaranteeing zero cross-tenant or admin-to-restricted cache poisoning while sharing same-tenant hits",
+      "fixture": "fixtures/250_cache_zero_cross_tenant_and_admin_poisoning.json"
+    },
+    {
+      "id": "251_cache_lru_eviction_ttl_expiry_and_detailed_stats",
+      "category": "Scoped Query Cache",
+      "description": "Bounded LRU eviction, per-entry TTL expiry counters, hit ratio calculation, tracked_tables & per-database telemetry",
+      "fixture": "fixtures/251_cache_lru_eviction_ttl_expiry_and_detailed_stats.json"
+    },
+    {
+      "id": "252_cache_per_table_invalidation_preserves_other_tables",
+      "category": "Scoped Query Cache",
+      "description": "Granular case-insensitive per-table cache invalidation evicting direct+join entries for target table while keeping unrelated tables & DBs warm",
+      "fixture": "fixtures/252_cache_per_table_invalidation_preserves_other_tables.json"
+    },
+    {
+      "id": "253_model_materialize_summary_table_atomic_swap_sqlite",
+      "category": "Materialized Models",
+      "description": "Materialize governed MBQL model into custom summary table via atomic swap with ISO-8601 freshness timestamp & live refresh count increment",
+      "fixture": "fixtures/253_model_materialize_summary_table_atomic_swap_sqlite.json"
+    },
+    {
+      "id": "254_model_materialize_lineage_downstream_and_sandbox_safety",
+      "category": "Materialized Models",
+      "description": "Materialized summary table exposes upstream/downstream lineage tracking and enforces row sandboxes (with automatic CTE fallback if column omitted)",
+      "fixture": "fixtures/254_model_materialize_lineage_downstream_and_sandbox_safety.json"
+    },
+    {
+      "id": "255_model_materialize_validation_and_sqli_defense",
+      "category": "Security / Materialized Models",
+      "description": "Materialization validation rejecting non-model cards, reserved pg_*/sqlite_*/information_schema targets, NUL bytes & SQLi table names",
+      "fixture": "fixtures/255_model_materialize_validation_and_sqli_defense.json"
+    },
+    {
+      "id": "256_drift_clean_schema_zero_false_positives",
+      "category": "Schema-Drift Detector",
+      "description": "Synced catalog compared against live schema (incl. PostgreSQL type alias normalization) yields zero drift & deterministic schema fingerprint",
+      "fixture": "fixtures/256_drift_clean_schema_zero_false_positives.json"
+    },
+    {
+      "id": "257_drift_dropped_column_and_dropped_table_lineage_blast_radius",
+      "category": "Schema-Drift Detector",
+      "description": "Detect dropped column & dropped table (Breaking) and cross-reference lineage graph listing every broken segment, metric, model, card, dashboard & alert",
+      "fixture": "fixtures/257_drift_dropped_column_and_dropped_table_lineage_blast_radius.json"
+    },
+    {
+      "id": "258_drift_renamed_column_high_and_medium_confidence",
+      "category": "Schema-Drift Detector",
+      "description": "Detect renamed columns with high confidence (matching ordinal position + type) & medium confidence (unique 1-to-1 match) with broken card impact",
+      "fixture": "fixtures/258_drift_renamed_column_high_and_medium_confidence.json"
+    },
+    {
+      "id": "259_drift_type_change_breaking_vs_warning_and_added_entities",
+      "category": "Schema-Drift Detector",
+      "description": "Classify incompatible column type change (Float->Text) as Breaking, widening (int4->int8) as Warning, and new columns/tables as Info",
+      "fixture": "fixtures/259_drift_type_change_breaking_vs_warning_and_added_entities.json"
+    },
+    {
+      "id": "260_drift_live_sqlite_alter_table_drop_and_rename_e2e",
+      "category": "Schema-Drift Detector (Live)",
+      "description": "Live SQLite ALTER TABLE RENAME COLUMN + DROP COLUMN + ADD COLUMN detected end-to-end with broken card lineage blast radius",
+      "fixture": "fixtures/260_drift_live_sqlite_alter_table_drop_and_rename_e2e.json"
+    },
+    {
+      "id": "261_quality_profile_column_stats_nulls_minmax_cardinality",
+      "category": "Data-Quality Profiler (Live)",
+      "description": "Live column data-quality profiler verifying row_count, null %, distinct count, min/max/mean, blank string count & deterministic top_values",
+      "fixture": "fixtures/261_quality_profile_column_stats_nulls_minmax_cardinality.json"
+    },
+    {
+      "id": "262_quality_profile_freshness_lag_and_duplicate_composite_keys",
+      "category": "Data-Quality Profiler (Live)",
+      "description": "Live freshness lag calculation from ISO-8601 timestamps and composite-key duplicate detection with sample duplicate key tuples",
+      "fixture": "fixtures/262_quality_profile_freshness_lag_and_duplicate_composite_keys.json"
+    },
+    {
+      "id": "263_quality_assertions_not_null_unique_accepted_values_row_count",
+      "category": "Data-Quality Profiler (Live)",
+      "description": "Live evaluation of all 5 declarative assertion rules (not_null, unique, accepted_values, row_count_between, freshness_max_lag_secs) with score & grade",
+      "fixture": "fixtures/263_quality_assertions_not_null_unique_accepted_values_row_count.json"
+    },
+    {
+      "id": "264_quality_profile_rbac_row_sandbox_field_whitelist_and_pii_mask",
+      "category": "Security / Data-Quality Profiler",
+      "description": "Data-quality profiler strictly enforcing RBAC Deny->403, field whitelist->403, tenant row sandbox scoping & email_mask PII protection",
+      "fixture": "fixtures/264_quality_profile_rbac_row_sandbox_field_whitelist_and_pii_mask.json"
+    },
+    {
+      "id": "265_quality_profile_empty_table_and_validation_edge_cases",
+      "category": "Security / Data-Quality Profiler",
+      "description": "Empty 0-row table profiled with zero NaN/div-by-zero and strict rejection of inverted bounds, negative lag, empty unique keys & NUL bytes",
+      "fixture": "fixtures/265_quality_profile_empty_table_and_validation_edge_cases.json"
+    },
+    {
+      "id": "266_e2e_pass14_cache_materialize_drift_and_quality_pipeline",
+      "category": "E2E Pass 14",
+      "description": "End-to-end Pass 14 offline pipeline: sandbox-isolated cache + per-table invalidation -> atomic model materialize/refresh -> live quality profiler -> live ALTER TABLE drift blast radius",
+      "fixture": "fixtures/266_e2e_pass14_cache_materialize_drift_and_quality_pipeline.json"
     }
   ]
 }

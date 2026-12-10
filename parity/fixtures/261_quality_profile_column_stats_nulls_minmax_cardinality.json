@@ -1,0 +1,4 @@
+{
+  "kind": "p14_quality_column_stats_live_sqlite",
+  "description": "Live column data-quality profiler verifying row_count, null %, distinct count, min/max/mean, blank string count & deterministic top_values"
+}

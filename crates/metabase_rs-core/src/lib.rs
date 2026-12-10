@@ -26,6 +26,7 @@ pub mod permissions_graph;
 pub mod pivot;
 pub mod policy_simulator;
 pub mod postgres_driver;
+pub mod quality;
 pub mod query_control;
 pub mod regex_lite;
 pub mod revisions;
@@ -57,7 +58,11 @@ pub use alerts::{
     GroupEvaluationTrace, HttpWebhookSink, IqrAssessment, NotificationSink, RecordingSink,
     ScheduledAlertRun, UtcDateTime, ValidatedWebhookUrl, WebhookSsrfPolicy,
 };
-pub use cache::{build_query_cache_key, build_query_cache_key_with_masks, CacheStats, QueryCache};
+pub use cache::{
+    build_query_cache_key, build_query_cache_key_with_masks, build_scoped_cache_key,
+    normalize_sql_for_cache, pii_mask_policy_hash, sandbox_policy_hash, CacheDetailedStats,
+    CacheStats, QueryCache, ScopedCacheKey,
+};
 pub use catalog::{
     apply_parameters_to_dataset_query, AddDashcardInput, AuditLogEntry, CardRecord, Catalog,
     CollectionRecord, CreateCardInput, CreateDashboardInput, DashboardRecord, DashcardRecord,
@@ -145,10 +150,13 @@ pub use metrics_layer::{
     MAX_SEMANTIC_DEPTH,
 };
 pub use model_persistence::{
-    format_sql_literal, inline_sql_literals_for_ddl, persist_model_postgres, persist_model_sqlite,
-    persisted_view_name_for_model, persisted_view_supports_sandboxes, refresh_model_postgres,
-    refresh_model_sqlite, unpersist_model_postgres, unpersist_model_sqlite,
-    validate_persist_schema, PersistedModelRecord, DEFAULT_PERSIST_SCHEMA,
+    build_materialized_model_report, format_sql_literal, format_unix_iso8601,
+    inline_sql_literals_for_ddl, materialize_model_postgres, materialize_model_sqlite,
+    persist_model_postgres, persist_model_sqlite, persisted_view_name_for_model,
+    persisted_view_supports_sandboxes, refresh_model_postgres, refresh_model_sqlite,
+    unpersist_model_postgres, unpersist_model_sqlite, validate_persist_schema,
+    validate_persist_table_name, MaterializeModelOptions, MaterializedModelReport,
+    PersistedModelRecord, DEFAULT_PERSIST_SCHEMA,
 };
 pub use native::{
     compile_native_sql, compile_native_sql_with_offset, compile_native_template,
@@ -175,6 +183,14 @@ pub use postgres_driver::{
     decode_pg_date, decode_pg_numeric, decode_pg_timestamp_micros, decode_pg_uuid, encode_pg_date,
     encode_pg_numeric, encode_pg_timestamp_micros, encode_pg_uuid, pg_type_name_to_base_type,
     pg_type_to_metabase_base_type, PostgresConfig, PostgresDriver,
+};
+pub use quality::{
+    compute_live_schema_fingerprint, detect_schema_drift_from_snapshot,
+    detect_schema_drift_with_driver, live_schema_from_introspected, normalize_db_type_name,
+    parse_iso_to_unix_secs, profile_table_with_driver, AssertionEvaluationResult, BrokenAsset,
+    BrokenAssetsSummary, ColumnQualityProfile, DataQualityAssertion, DriftChange, DriftKind,
+    DriftSeverity, DuplicateKeyReport, FreshnessProfile, LiveColumnSchema, LiveTableSchema,
+    SchemaDriftOptions, SchemaDriftReport, TableProfileRequest, TableQualityProfile, TopValueCount,
 };
 pub use query_control::{
     validate_query_id, validate_statement_timeout_ms, ActiveQueryGuard, ActiveQueryInfo,

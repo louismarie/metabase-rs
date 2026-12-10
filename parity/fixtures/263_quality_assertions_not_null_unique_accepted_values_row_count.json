@@ -1,0 +1,4 @@
+{
+  "kind": "p14_quality_assertions_all_rules",
+  "description": "Live evaluation of all 5 declarative assertion rules (not_null, unique, accepted_values, row_count_between, freshness_max_lag_secs) with score & grade"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p14_cache_per_table_invalidation",
+  "description": "Granular case-insensitive per-table cache invalidation evicting direct+join entries for target table while keeping unrelated tables & DBs warm"
+}

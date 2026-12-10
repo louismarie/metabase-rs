@@ -1,0 +1,4 @@
+{
+  "kind": "p14_e2e_pass14_pipeline",
+  "description": "End-to-end Pass 14 offline pipeline: sandbox-isolated cache + per-table invalidation -> atomic model materialize/refresh -> live quality profiler -> live ALTER TABLE drift blast radius"
+}

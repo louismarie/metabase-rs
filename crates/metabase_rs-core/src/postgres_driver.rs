@@ -7,6 +7,7 @@ use crate::error::QueryError;
 use crate::explain::{parse_postgres_explain_json, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::quality::{LiveColumnSchema, LiveTableSchema};
 use crate::query_control::{
     validate_statement_timeout_ms, ActiveQueryRegistry, CancelHandle, QueryExecutionOptions,
 };
@@ -1129,6 +1130,118 @@ impl PostgresDriver {
 
         Ok(out)
     }
+
+    /// Lightweight live PostgreSQL schema snapshot queried directly from
+    /// `information_schema.tables` and `information_schema.columns` (zero table scans) for
+    /// real-time schema-drift detection.
+    pub fn fetch_live_schema_snapshot(
+        &self,
+        include_cache_schema: bool,
+    ) -> Result<Vec<LiveTableSchema>, QueryError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| QueryError::Database("postgres client lock poisoned".into()))?;
+
+        let tbl_rows = client
+            .query(
+                "SELECT table_schema, table_name
+                 FROM information_schema.tables
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                   AND table_type IN ('BASE TABLE', 'VIEW')
+                 ORDER BY table_schema ASC, table_name ASC",
+                &[],
+            )
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        let mut table_list: Vec<(String, String)> = Vec::with_capacity(tbl_rows.len());
+        for row in tbl_rows {
+            let schema: String = row
+                .try_get(0)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let name: String = row
+                .try_get(1)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            if !include_cache_schema
+                && schema.eq_ignore_ascii_case(crate::model_persistence::DEFAULT_PERSIST_SCHEMA)
+            {
+                continue;
+            }
+            table_list.push((schema, name));
+        }
+
+        let col_rows = client
+            .query(
+                "SELECT table_schema, table_name, column_name, data_type, udt_name, is_nullable, ordinal_position
+                 FROM information_schema.columns
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY table_schema ASC, table_name ASC, ordinal_position ASC",
+                &[],
+            )
+            .map_err(|e| QueryError::Database(format_pg_error(&e)))?;
+
+        let mut cols_by_table: BTreeMap<(String, String), Vec<LiveColumnSchema>> = BTreeMap::new();
+        for row in col_rows {
+            let schema: String = row
+                .try_get(0)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let table: String = row
+                .try_get(1)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            if !include_cache_schema
+                && schema.eq_ignore_ascii_case(crate::model_persistence::DEFAULT_PERSIST_SCHEMA)
+            {
+                continue;
+            }
+            let col_name: String = row
+                .try_get(2)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let data_type: String = row
+                .try_get(3)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let udt_name: String = row
+                .try_get(4)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let is_nullable_str: String = row
+                .try_get(5)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let ordinal_pos: i32 = row
+                .try_get(6)
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+
+            let effective_pg_type = if data_type.eq_ignore_ascii_case("USER-DEFINED") {
+                udt_name.as_str()
+            } else {
+                data_type.as_str()
+            };
+            let base_type = pg_type_name_to_base_type(effective_pg_type).to_string();
+
+            cols_by_table
+                .entry((schema, table))
+                .or_default()
+                .push(LiveColumnSchema {
+                    name: col_name,
+                    database_type: udt_name,
+                    data_type,
+                    base_type,
+                    is_nullable: !is_nullable_str.eq_ignore_ascii_case("NO"),
+                    position: i64::from(ordinal_pos - 1),
+                });
+        }
+
+        let mut out = Vec::with_capacity(table_list.len());
+        for (schema, name) in table_list {
+            let columns = cols_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            out.push(LiveTableSchema {
+                schema: Some(schema),
+                name,
+                columns,
+            });
+        }
+        Ok(out)
+    }
 }
 
 impl QueryDriver for PostgresDriver {
@@ -1142,6 +1255,13 @@ impl QueryDriver for PostgresDriver {
 
     fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
         PostgresDriver::introspect_tables(self)
+    }
+
+    fn fetch_live_schema_snapshot(
+        &self,
+        include_cache_schema: bool,
+    ) -> Result<Vec<LiveTableSchema>, QueryError> {
+        PostgresDriver::fetch_live_schema_snapshot(self, include_cache_schema)
     }
 
     fn ping(&self) -> Result<(), QueryError> {

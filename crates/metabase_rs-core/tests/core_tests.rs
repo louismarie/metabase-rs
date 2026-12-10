@@ -7049,4 +7049,784 @@ proptest! {
         prop_assert!((0.0..=100.0).contains(&r1.query_cost_score));
         prop_assert!(["A", "B", "C", "D", "F"].contains(&r1.performance_grade.as_str()));
     }
+
+    #[test]
+    fn prop_scoped_cache_key_deterministic_and_isolates_roles_and_tenants(
+        sql_spaces in 1usize..5,
+        tenant_a in "[a-z0-9]{1,12}",
+        tenant_b in "[a-z0-9]{1,12}",
+        dialect_idx in 0usize..6,
+    ) {
+        use metabase_rs_core::{
+            build_scoped_cache_key, ActiveColumnMask, ActiveSandbox, CompiledSql, Dialect,
+            MaskingStrategy, SqlValue,
+        };
+        let dialect = Dialect::all()[dialect_idx];
+        let pad = " ".repeat(sql_spaces);
+        let c1 = CompiledSql {
+            dialect,
+            sql: format!("SELECT{pad}\"id\"{pad}FROM{pad}\"orders\"{pad};"),
+            params: vec![SqlValue::Int(42)],
+        };
+        let c2 = CompiledSql {
+            dialect,
+            sql: "SELECT \"id\" FROM \"orders\"".to_string(),
+            params: vec![SqlValue::Int(42)],
+        };
+        let sb_a = vec![ActiveSandbox {
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_value: SqlValue::Text(tenant_a.clone()),
+            allowed_fields: None,
+        }];
+        let sb_b = vec![ActiveSandbox {
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_value: SqlValue::Text(tenant_b.clone()),
+            allowed_fields: None,
+        }];
+        let k_a1 = build_scoped_cache_key(1, dialect, &c1, &[3], false, &sb_a, &[], &["orders".into()]);
+        let k_a2 = build_scoped_cache_key(1, dialect, &c2, &[3], false, &sb_a, &[], &["orders".into()]);
+        prop_assert_eq!(&k_a1.key, &k_a2.key);
+        prop_assert_eq!(&k_a1.digest, &k_a2.digest);
+
+        let k_admin = build_scoped_cache_key(1, dialect, &c2, &[2], true, &[], &[], &["orders".into()]);
+        prop_assert_ne!(&k_admin.key, &k_a1.key);
+
+        let mask = vec![ActiveColumnMask {
+            table_name: "orders".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        }];
+        let k_masked = build_scoped_cache_key(1, dialect, &c2, &[3], false, &sb_a, &mask, &["orders".into()]);
+        prop_assert_ne!(&k_a1.key, &k_masked.key);
+        prop_assert_ne!(&k_a1.pii_mask_hash, &k_masked.pii_mask_hash);
+
+        if tenant_a != tenant_b {
+            let k_b = build_scoped_cache_key(1, dialect, &c2, &[3], false, &sb_b, &[], &["orders".into()]);
+            prop_assert_ne!(&k_a1.key, &k_b.key);
+        }
+    }
+
+    #[test]
+    fn prop_pass14_quality_parsers_and_validators_never_panic(
+        raw in ".{0,80}",
+    ) {
+        use metabase_rs_core::{
+            normalize_db_type_name, normalize_sql_for_cache, parse_iso_to_unix_secs,
+            validate_persist_table_name,
+        };
+        let p1 = parse_iso_to_unix_secs(&raw);
+        let p2 = parse_iso_to_unix_secs(&raw);
+        prop_assert_eq!(p1, p2);
+
+        let n1 = normalize_db_type_name(&raw);
+        let n2 = normalize_db_type_name(&raw);
+        prop_assert_eq!(n1, n2);
+
+        let s1 = normalize_sql_for_cache(&raw);
+        let s2 = normalize_sql_for_cache(&raw);
+        prop_assert_eq!(s1, s2);
+
+        let v1 = validate_persist_table_name(&raw);
+        let v2 = validate_persist_table_name(&raw);
+        prop_assert_eq!(v1, v2);
+    }
+}
+
+#[test]
+fn test_pass14_scoped_cache_isolation_normalization_and_per_table_invalidation() {
+    use metabase_rs_core::{
+        build_scoped_cache_key, normalize_sql_for_cache, ActiveColumnMask, ActiveSandbox,
+        CompiledSql, DatasetData, DatasetResponse, Dialect, MaskingStrategy, NativeForm,
+        QueryCache, SqlValue,
+    };
+    use std::time::Duration;
+
+    // 1. Whitespace normalization preserves string literals verbatim.
+    let n1 = normalize_sql_for_cache("SELECT   'a  b'  , \"col\"  FROM   orders ; ");
+    let n2 = normalize_sql_for_cache("SELECT 'a  b' , \"col\" FROM orders");
+    assert_eq!(n1, n2);
+    assert!(n1.contains("'a  b'"));
+
+    // 2. Scoped cache keys strictly isolate admin vs restricted, tenants, and PII masks.
+    let compiled = CompiledSql {
+        dialect: Dialect::Postgres,
+        sql: "SELECT \"id\", \"email\" FROM \"orders\" WHERE \"status\" = $1".into(),
+        params: vec![SqlValue::Text("paid".into())],
+    };
+    let sb_acme = vec![ActiveSandbox {
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_value: SqlValue::Text("acme".into()),
+        allowed_fields: Some(vec!["id".into(), "email".into(), "status".into()]),
+    }];
+    let sb_globex = vec![ActiveSandbox {
+        table_name: "orders".into(),
+        column_name: "tenant_id".into(),
+        attribute_value: SqlValue::Text("globex".into()),
+        allowed_fields: Some(vec!["id".into(), "email".into(), "status".into()]),
+    }];
+    let mask_email = vec![ActiveColumnMask {
+        table_name: "orders".into(),
+        column_name: "email".into(),
+        strategy: MaskingStrategy::EmailMask,
+        salt: None,
+    }];
+
+    let k_admin = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &compiled,
+        &[2],
+        true,
+        &[],
+        &[],
+        &["orders".into()],
+    );
+    let k_acme = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &compiled,
+        &[3],
+        false,
+        &sb_acme,
+        &[],
+        &["orders".into()],
+    );
+    let k_acme_masked = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &compiled,
+        &[3],
+        false,
+        &sb_acme,
+        &mask_email,
+        &["orders".into()],
+    );
+    let k_globex = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &compiled,
+        &[3],
+        false,
+        &sb_globex,
+        &[],
+        &["orders".into()],
+    );
+
+    assert_ne!(k_admin.key, k_acme.key);
+    assert_ne!(k_acme.key, k_acme_masked.key);
+    assert_ne!(k_acme.key, k_globex.key);
+    assert_ne!(k_admin.sandbox_policy_hash, k_acme.sandbox_policy_hash);
+    assert_ne!(k_acme.pii_mask_hash, k_acme_masked.pii_mask_hash);
+
+    // 3. Per-table invalidation evicts ONLY entries referencing `orders`, keeping `products` warm!
+    let dummy_ds = |tag: &str| DatasetResponse {
+        data: DatasetData {
+            rows: vec![vec![json!(tag)]],
+            cols: vec![],
+            native_form: NativeForm {
+                query: tag.into(),
+                params: vec![],
+            },
+        },
+        row_count: 1,
+        status: "completed".into(),
+        running_time: 1,
+    };
+
+    let k_join = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &CompiledSql {
+            dialect: Dialect::Postgres,
+            sql: "SELECT * FROM orders JOIN customers ON orders.customer_id = customers.id".into(),
+            params: vec![],
+        },
+        &[2],
+        true,
+        &[],
+        &[],
+        &["orders".into(), "customers".into()],
+    );
+    let k_products = build_scoped_cache_key(
+        1,
+        Dialect::Postgres,
+        &CompiledSql {
+            dialect: Dialect::Postgres,
+            sql: "SELECT * FROM products".into(),
+            params: vec![],
+        },
+        &[2],
+        true,
+        &[],
+        &[],
+        &["products".into()],
+    );
+
+    let mut cache = QueryCache::new(10, Duration::from_secs(60));
+    cache.put_scoped(&k_admin, dummy_ds("admin_orders"));
+    cache.put_scoped(&k_acme, dummy_ds("acme_orders"));
+    cache.put_scoped(&k_join, dummy_ds("join_orders_customers"));
+    cache.put_scoped(&k_products, dummy_ds("products"));
+
+    assert_eq!(
+        cache.get(&k_products.key).expect("hit").data.rows[0][0],
+        json!("products")
+    );
+    let pre = cache.detailed_stats();
+    assert_eq!(pre.entries, 4);
+    assert_eq!(pre.tracked_tables.get("orders"), Some(&3));
+    assert_eq!(pre.tracked_tables.get("products"), Some(&1));
+
+    let removed = cache.invalidate_table(Some(1), "ORDERS");
+    assert_eq!(removed, 3);
+    assert!(cache.get(&k_admin.key).is_none());
+    assert!(cache.get(&k_acme.key).is_none());
+    assert!(cache.get(&k_join.key).is_none());
+    assert_eq!(
+        cache.get(&k_products.key).expect("still warm").data.rows[0][0],
+        json!("products")
+    );
+
+    let post = cache.detailed_stats();
+    assert_eq!(post.entries, 1);
+    assert_eq!(post.table_invalidations, 1);
+    assert_eq!(post.tracked_tables.get("orders"), None);
+    assert_eq!(post.tracked_tables.get("products"), Some(&1));
+}
+
+#[test]
+fn test_pass14_materialized_model_atomic_swap_freshness_and_lineage() {
+    use metabase_rs_core::{
+        materialize_model_sqlite, refresh_model_sqlite, validate_persist_table_name,
+        AddDashcardInput, AlertChannelType, AlertConditionType, Catalog, CreateAlertInput,
+        CreateCardInput, CreateDashboardInput, GoalComparison, MaterializeModelOptions,
+        SqliteEngine,
+    };
+
+    assert!(validate_persist_table_name("monthly_rev_summary").is_ok());
+    assert!(validate_persist_table_name("pg_class").is_err());
+    assert!(validate_persist_table_name("sqlite_master").is_err());
+    assert!(validate_persist_table_name("bad; DROP TABLE x").is_err());
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, status TEXT, revenue REAL);
+             INSERT INTO orders VALUES (1, 'EU', 'paid', 200.0), (2, 'US', 'paid', 350.0), (3, 'EU', 'refunded', 50.0);",
+        )
+        .expect("seed");
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("MatDB", ":memory:")
+        .expect("db");
+    catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+
+    let model = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Paid Regional Summary".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "filter": ["=", ["field", "status"], "paid"],
+                        "breakout": [["field", "region"]],
+                        "aggregation": [["sum", ["field", "revenue"]]]
+                    }
+                }),
+                display: "table".into(),
+                visualization_settings: json!({}),
+                is_model: true,
+            },
+            None,
+        )
+        .expect("model");
+
+    let child_card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Regional Paid KPI".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": format!("card__{}", model.id),
+                        "order-by": [["asc", ["field", "region"]]]
+                    }
+                }),
+                display: "bar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("child");
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Exec Summary".into(),
+                description: None,
+                collection_id: None,
+                parameters: vec![],
+            },
+            None,
+        )
+        .expect("dash");
+    catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: child_card.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc");
+    let _alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Paid Revenue Alert".into(),
+                card_id: child_card.id,
+                condition: AlertConditionType::Rows,
+                goal_value: None,
+                goal_upper_value: None,
+                goal_comparison: GoalComparison::Above,
+                anomaly_method: None,
+                rolling_window: None,
+                cooldown_secs: None,
+                group_by_column: None,
+                metric_column: None,
+                pii_columns: vec![],
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "https://hooks.example.com/rev".into(),
+                cron_schedule: None,
+                attachment_format: None,
+                enabled: true,
+            },
+            None,
+        )
+        .expect("alert");
+
+    let report = materialize_model_sqlite(
+        &catalog,
+        &engine,
+        model.id,
+        &MaterializeModelOptions {
+            target_schema: None,
+            target_table: Some("paid_regional_summary".into()),
+            storage_kind: Some("table".into()),
+            recompute_definition: true,
+        },
+    )
+    .expect("materialize");
+    assert_eq!(report.storage_kind, "table");
+    assert!(report.atomic_swap);
+    assert_eq!(report.refresh_count, 1);
+    assert_eq!(report.record.row_count, 2);
+    assert_eq!(report.record.view_name, "paid_regional_summary");
+    assert!(report.refreshed_at_iso.ends_with('Z'));
+    assert_eq!(report.lineage_upstream_tables, vec!["orders".to_string()]);
+    assert!(report
+        .lineage_downstream_assets
+        .contains(&format!("card:{}", child_card.id)));
+    assert!(report
+        .lineage_downstream_assets
+        .contains(&format!("dashboard:{}", dash.id)));
+
+    // Insert new region APAC and atomically refresh!
+    engine
+        .execute_batch("INSERT INTO orders VALUES (4, 'APAC', 'paid', 900.0);")
+        .expect("insert");
+    let refreshed = refresh_model_sqlite(&catalog, &engine, model.id).expect("refresh");
+    assert_eq!(refreshed.row_count, 3);
+    assert_eq!(refreshed.refresh_count, 2);
+}
+
+#[test]
+fn test_pass14_schema_drift_lineage_blast_radius_and_data_quality_profiler() {
+    use metabase_rs_core::{
+        detect_schema_drift_from_snapshot, profile_table_with_driver, AddDashcardInput,
+        AlertChannelType, AlertConditionType, Catalog, ColumnMaskingPolicy, CreateAlertInput,
+        CreateCardInput, CreateDashboardInput, CreateMetricInput, CreateSegmentInput,
+        DataQualityAssertion, DriftKind, DriftSeverity, GoalComparison, LiveColumnSchema,
+        LiveTableSchema, MaskingStrategy, PermissionLevel, QueryError, SchemaDriftOptions,
+        SqliteEngine, TableProfileRequest, TableSandboxPolicy,
+    };
+
+    let engine = SqliteEngine::in_memory().expect("sqlite");
+    engine
+        .execute_batch(
+            "CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                status TEXT,
+                revenue REAL,
+                quantity INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO orders VALUES
+                (1, 'acme', 'alice@acme.io', 'paid', 200.0, 2, '2026-12-09T10:00:00Z'),
+                (2, 'acme', 'bob@acme.io', 'paid', NULL, 1, '2026-12-10T08:00:00Z'),
+                (3, 'acme', 'alice@acme.io', 'bad_status', 150.0, 3, '2026-12-10T09:00:00Z'),
+                (4, 'globex', 'ceo@globex.de', 'paid', 999.0, 5, '2026-12-10T11:00:00Z');",
+        )
+        .expect("seed");
+    let catalog = Catalog::in_memory().expect("cat");
+    let db = catalog
+        .register_sqlite_database("QualityDB", ":memory:")
+        .expect("db");
+    let meta = catalog
+        .sync_sqlite_connection(db.id, engine.connection())
+        .expect("sync");
+    let orders_tbl_id = meta.tables[0].id;
+
+    // Create governed segment, metric, card, dashboard, and alert depending on `orders.revenue` and `orders.status`
+    let _seg = catalog
+        .create_segment(
+            &CreateSegmentInput {
+                name: "Paid Orders".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!(["=", ["field", "status"], "paid"]),
+            },
+            None,
+        )
+        .expect("seg");
+    let _met = catalog
+        .create_metric(
+            &CreateMetricInput {
+                name: "Total Paid Revenue".into(),
+                description: None,
+                database_id: Some(db.id),
+                table_name: Some("orders".into()),
+                table_id: None,
+                definition: json!({
+                    "aggregation": ["sum", ["field", "revenue"]],
+                    "filter": ["segment", "Paid Orders"]
+                }),
+            },
+            None,
+        )
+        .expect("met");
+    let card = catalog
+        .create_card(
+            &CreateCardInput {
+                name: "Revenue Card".into(),
+                description: None,
+                database_id: Some(db.id),
+                collection_id: None,
+                dataset_query: json!({
+                    "database": db.id,
+                    "type": "query",
+                    "query": {
+                        "source-table": "orders",
+                        "aggregation": [["metric", "Total Paid Revenue"]]
+                    }
+                }),
+                display: "scalar".into(),
+                visualization_settings: json!({}),
+                is_model: false,
+            },
+            None,
+        )
+        .expect("card");
+    let dash = catalog
+        .create_dashboard(
+            &CreateDashboardInput {
+                name: "Revenue Board".into(),
+                description: None,
+                collection_id: None,
+                parameters: vec![],
+            },
+            None,
+        )
+        .expect("dash");
+    catalog
+        .add_card_to_dashboard(
+            dash.id,
+            &AddDashcardInput {
+                card_id: card.id,
+                row: 0,
+                col: 0,
+                size_x: 6,
+                size_y: 4,
+                parameter_mappings: vec![],
+                visualization_settings: json!({}),
+            },
+        )
+        .expect("dc");
+    let _alert = catalog
+        .create_alert(
+            &CreateAlertInput {
+                name: "Revenue Drop Alert".into(),
+                card_id: card.id,
+                condition: AlertConditionType::Rows,
+                goal_value: None,
+                goal_upper_value: None,
+                goal_comparison: GoalComparison::Above,
+                anomaly_method: None,
+                rolling_window: None,
+                cooldown_secs: None,
+                group_by_column: None,
+                metric_column: None,
+                pii_columns: vec![],
+                channel_type: AlertChannelType::Webhook,
+                channel_target: "https://hooks.example.com/a".into(),
+                cron_schedule: None,
+                attachment_format: None,
+                enabled: true,
+            },
+            None,
+        )
+        .expect("alert");
+
+    // 1. Drift check: drop `revenue`, rename `status` -> `order_status` (pos 3, type/Text), type-change `quantity` INTEGER->TEXT
+    let drifted_live = vec![LiveTableSchema {
+        schema: None,
+        name: "orders".into(),
+        columns: vec![
+            LiveColumnSchema {
+                name: "id".into(),
+                database_type: "INTEGER".into(),
+                data_type: "INTEGER".into(),
+                base_type: "type/Integer".into(),
+                is_nullable: false,
+                position: 0,
+            },
+            LiveColumnSchema {
+                name: "tenant_id".into(),
+                database_type: "TEXT".into(),
+                data_type: "TEXT".into(),
+                base_type: "type/Text".into(),
+                is_nullable: false,
+                position: 1,
+            },
+            LiveColumnSchema {
+                name: "email".into(),
+                database_type: "TEXT".into(),
+                data_type: "TEXT".into(),
+                base_type: "type/Text".into(),
+                is_nullable: false,
+                position: 2,
+            },
+            LiveColumnSchema {
+                name: "order_status".into(),
+                database_type: "TEXT".into(),
+                data_type: "TEXT".into(),
+                base_type: "type/Text".into(),
+                is_nullable: true,
+                position: 3,
+            },
+            LiveColumnSchema {
+                name: "quantity".into(),
+                database_type: "TEXT".into(),
+                data_type: "TEXT".into(),
+                base_type: "type/Text".into(),
+                is_nullable: false,
+                position: 5,
+            },
+            LiveColumnSchema {
+                name: "created_at".into(),
+                database_type: "TEXT".into(),
+                data_type: "TEXT".into(),
+                base_type: "type/Text".into(),
+                is_nullable: false,
+                position: 6,
+            },
+        ],
+    }];
+
+    let drift = detect_schema_drift_from_snapshot(
+        &catalog,
+        db.id,
+        &drifted_live,
+        None,
+        &SchemaDriftOptions::default(),
+    )
+    .expect("drift");
+    assert!(drift.has_drift);
+    assert!(drift.has_breaking_drift);
+    assert_eq!(drift.dropped_columns, 1);
+    assert_eq!(drift.renamed_columns, 1);
+    assert_eq!(drift.type_changed_columns, 1);
+    assert!(
+        drift
+            .changes
+            .iter()
+            .any(|c| c.kind == DriftKind::ColumnDropped
+                && c.column_name.as_deref() == Some("revenue"))
+    );
+    assert!(drift
+        .changes
+        .iter()
+        .any(|c| c.kind == DriftKind::ColumnRenamed
+            && c.column_name.as_deref() == Some("status")
+            && c.renamed_to.as_deref() == Some("order_status")
+            && c.rename_confidence.as_deref() == Some("high")));
+    assert!(drift
+        .changes
+        .iter()
+        .any(|c| c.kind == DriftKind::ColumnTypeChanged
+            && c.column_name.as_deref() == Some("quantity")
+            && c.severity == DriftSeverity::Breaking));
+    assert_eq!(drift.broken_assets.segments.len(), 1);
+    assert_eq!(drift.broken_assets.metrics.len(), 1);
+    assert_eq!(drift.broken_assets.cards.len(), 1);
+    assert_eq!(drift.broken_assets.dashboards.len(), 1);
+    assert_eq!(drift.broken_assets.alerts.len(), 1);
+
+    // 2. Live column data-quality profiling + assertions (pass & fail) + freshness lag + duplicate keys
+    let ref_unix = metabase_rs_core::parse_iso_to_unix_secs("2026-12-10T12:00:00Z").expect("ts");
+    let prof = profile_table_with_driver(
+        &catalog,
+        &engine,
+        None,
+        orders_tbl_id,
+        &TableProfileRequest {
+            columns: None,
+            freshness_column: Some("created_at".into()),
+            reference_now_unix: Some(ref_unix),
+            key_columns: Some(vec!["email".into()]),
+            include_top_values: true,
+            assertions: vec![
+                DataQualityAssertion::NotNull {
+                    name: None,
+                    column: "revenue".into(),
+                    max_null_pct: None,
+                },
+                DataQualityAssertion::NotNull {
+                    name: None,
+                    column: "quantity".into(),
+                    max_null_pct: None,
+                },
+                DataQualityAssertion::Unique {
+                    name: None,
+                    columns: vec!["email".into()],
+                },
+                DataQualityAssertion::Unique {
+                    name: None,
+                    columns: vec!["id".into()],
+                },
+                DataQualityAssertion::AcceptedValues {
+                    name: None,
+                    column: "status".into(),
+                    values: vec!["paid".into(), "refunded".into()],
+                    allow_null: false,
+                },
+                DataQualityAssertion::RowCountBetween {
+                    name: None,
+                    min: Some(1),
+                    max: Some(10),
+                },
+                DataQualityAssertion::FreshnessMaxLagSecs {
+                    name: None,
+                    column: Some("created_at".into()),
+                    max_lag_secs: 7200,
+                },
+            ],
+        },
+    )
+    .expect("profile");
+    assert_eq!(prof.row_count, 4);
+    assert_eq!(prof.freshness.as_ref().and_then(|f| f.lag_secs), Some(3600));
+    assert_eq!(
+        prof.duplicate_keys.as_ref().map(|d| d.duplicate_key_groups),
+        Some(1)
+    );
+    assert_eq!(prof.assertions_passed, 4);
+    assert_eq!(prof.assertions_failed, 3);
+    assert!(!prof.all_assertions_passed);
+
+    // 3. Sandboxed + PII-masked user only profiles their tenant (`acme` = 3 rows) with masked emails
+    let grp = catalog.create_group("Acme Analysts").expect("grp");
+    let alice = catalog
+        .create_user("alice@acme.io", "Alice", "A", "pw123", false)
+        .expect("u");
+    catalog.add_user_to_group(alice.id, grp.id).expect("mem");
+    catalog
+        .set_user_attribute(alice.id, "tenant_id", "acme")
+        .expect("attr");
+    catalog
+        .set_table_permission(grp.id, db.id, "orders", PermissionLevel::Read)
+        .expect("perm");
+    catalog
+        .set_table_sandbox(&TableSandboxPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "tenant_id".into(),
+            attribute_key: "tenant_id".into(),
+            allowed_fields: Some(vec![
+                "id".into(),
+                "tenant_id".into(),
+                "email".into(),
+                "status".into(),
+            ]),
+        })
+        .expect("sb");
+    catalog
+        .set_column_masking_policy(&ColumnMaskingPolicy {
+            group_id: grp.id,
+            database_id: db.id,
+            table_name: "orders".into(),
+            column_name: "email".into(),
+            strategy: MaskingStrategy::EmailMask,
+            salt: None,
+        })
+        .expect("mask");
+    let alice = catalog.get_user(alice.id).expect("reload");
+
+    let sb_prof = profile_table_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        orders_tbl_id,
+        &TableProfileRequest::default(),
+    )
+    .expect("sb prof");
+    assert!(sb_prof.sandboxed);
+    assert_eq!(sb_prof.row_count, 3);
+    let email_col = sb_prof
+        .columns
+        .iter()
+        .find(|c| c.column_name == "email")
+        .expect("email");
+    assert!(email_col.masked);
+    let serialized = serde_json::to_string(&sb_prof).expect("ser");
+    assert!(!serialized.contains("alice@acme.io"));
+    assert!(!serialized.contains("globex"));
+    assert!(serialized.contains("a***@acme.io"));
+
+    // Requesting disallowed column `revenue` MUST be blocked with Forbidden!
+    let denied = profile_table_with_driver(
+        &catalog,
+        &engine,
+        Some(&alice),
+        orders_tbl_id,
+        &TableProfileRequest {
+            columns: Some(vec!["revenue".into()]),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(denied, Err(QueryError::Forbidden(_))));
 }

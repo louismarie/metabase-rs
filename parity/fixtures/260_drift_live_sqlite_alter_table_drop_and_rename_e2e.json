@@ -1,0 +1,4 @@
+{
+  "kind": "p14_drift_live_sqlite_alter_table",
+  "description": "Live SQLite ALTER TABLE RENAME COLUMN + DROP COLUMN + ADD COLUMN detected end-to-end with broken card lineage blast radius"
+}

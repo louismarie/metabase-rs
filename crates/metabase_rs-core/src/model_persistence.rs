@@ -1,14 +1,25 @@
+use crate::alerts::utc_datetime_from_unix;
 use crate::catalog::Catalog;
 use crate::dialect::Dialect;
 use crate::engine::SqliteEngine;
 use crate::error::QueryError;
+use crate::lineage::build_lineage_graph;
 use crate::postgres_driver::PostgresDriver;
 use crate::types::{CompiledSql, SqlValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Default dedicated PostgreSQL schema isolating materialized model views from base tables.
+/// Default dedicated PostgreSQL schema isolating materialized model views & summary tables from base tables.
 pub const DEFAULT_PERSIST_SCHEMA: &str = "metabase_cache";
+
+fn default_storage_kind() -> String {
+    "materialized_view".to_string()
+}
+
+fn default_refresh_count() -> i64 {
+    1
+}
 
 /// Catalog metadata for a persisted/materialized Metabase Saved Model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +36,64 @@ pub struct PersistedModelRecord {
     pub persisted_at: i64,
     pub refreshed_at: i64,
     pub last_error: Option<String>,
+    #[serde(default = "default_storage_kind")]
+    pub storage_kind: String,
+    #[serde(default = "default_refresh_count")]
+    pub refresh_count: i64,
+    #[serde(default)]
+    pub duration_ms: i64,
+}
+
+/// Options controlling `POST /api/model/{id}/materialize` (and `materialize_model_*`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializeModelOptions {
+    #[serde(default)]
+    pub target_schema: Option<String>,
+    #[serde(default)]
+    pub target_table: Option<String>,
+    /// `"table"` (default for `/materialize`, atomic transactional swap) or `"materialized_view"`.
+    #[serde(default)]
+    pub storage_kind: Option<String>,
+    /// If `true`, recompile the model definition from the latest saved card before swapping.
+    #[serde(default = "default_true")]
+    pub recompute_definition: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Full operational report returned when materializing or refreshing a governed Saved Model,
+/// including freshness timestamps, atomic swap status, and lineage tracking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializedModelReport {
+    pub record: PersistedModelRecord,
+    pub qualified_target: String,
+    pub storage_kind: String,
+    pub atomic_swap: bool,
+    pub refresh_count: i64,
+    pub freshness_lag_secs: i64,
+    pub persisted_at_iso: String,
+    pub refreshed_at_iso: String,
+    pub duration_ms: u64,
+    pub lineage_upstream_tables: Vec<String>,
+    pub lineage_downstream_assets: Vec<String>,
+}
+
+/// Format a Unix epoch second timestamp as a deterministic UTC ISO-8601 string (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_iso8601(unix_secs: i64) -> String {
+    let dt = utc_datetime_from_unix(unix_secs.max(0));
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Validate a target persistence schema name (`[a-z_][a-z0-9_]{0,62}`), blocking system schemas.
@@ -55,6 +124,68 @@ pub fn validate_persist_schema(schema: &str) -> Result<String, QueryError> {
         )));
     }
     Ok(trimmed)
+}
+
+/// Validate an explicit materialized summary table name (`[a-z_][a-z0-9_]{0,62}`), blocking
+/// PostgreSQL/SQLite reserved prefixes and SQL injection payloads.
+pub fn validate_persist_table_name(name: &str) -> Result<String, QueryError> {
+    if name.contains('\0') {
+        return Err(QueryError::InvalidMbql(
+            "materialized target table name cannot contain NUL bytes".into(),
+        ));
+    }
+    let trimmed = name.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 63 {
+        return Err(QueryError::InvalidMbql(
+            "materialized target table name must be 1..=63 characters".into(),
+        ));
+    }
+    let Some(first) = trimmed.as_bytes().first().copied() else {
+        return Err(QueryError::InvalidMbql(
+            "materialized target table name cannot be empty".into(),
+        ));
+    };
+    if !(first.is_ascii_lowercase() || first == b'_')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(QueryError::InvalidMbql(format!(
+            "invalid materialized target table name '{name}': must match [a-z_][a-z0-9_]*"
+        )));
+    }
+    if trimmed.starts_with("pg_") || trimmed.starts_with("sqlite_") {
+        return Err(QueryError::Forbidden(format!(
+            "cannot materialize model into reserved system table name '{trimmed}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn normalize_storage_kind(raw: Option<&str>, default_kind: &str) -> Result<String, QueryError> {
+    let val = raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_kind.to_string());
+    match val.as_str() {
+        "table" | "summary_table" => Ok("table".to_string()),
+        "materialized_view" | "matview" | "view" => Ok("materialized_view".to_string()),
+        other => Err(QueryError::InvalidMbql(format!(
+            "unsupported materialization storage_kind '{other}': expected 'table' or 'materialized_view'"
+        ))),
+    }
+}
+
+fn staging_table_name_for(target: &str) -> String {
+    let prefix = "__mb_stage_";
+    let mut full = format!("{prefix}{target}");
+    if full.len() > 63 {
+        full.truncate(63);
+        while full.ends_with('_') && full.len() > prefix.len() {
+            full.pop();
+        }
+    }
+    full
 }
 
 /// Compute a deterministic, identifier-safe materialized view / table name for a Saved Model.
@@ -137,7 +268,8 @@ pub fn format_sql_literal(val: &SqlValue, dialect: Dialect) -> Result<String, Qu
 
 /// Replace positional SQL bind placeholders (`$1..$N` for PostgreSQL or `?` for SQLite/MySQL)
 /// outside string literals, quoted identifiers, and SQL comments with strictly escaped typed
-/// SQL literals so a parameterized model query can be materialized via `CREATE MATERIALIZED VIEW`.
+/// SQL literals so a parameterized model query can be materialized via `CREATE MATERIALIZED VIEW`
+/// or `CREATE TABLE ... AS SELECT`.
 pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, QueryError> {
     if compiled.params.is_empty() {
         return Ok(compiled.sql.trim().trim_end_matches(';').trim().to_string());
@@ -359,6 +491,217 @@ pub fn inline_sql_literals_for_ddl(compiled: &CompiledSql) -> Result<String, Que
     Ok(out)
 }
 
+/// Build a `MaterializedModelReport` enriching a `PersistedModelRecord` with ISO-8601 freshness
+/// timestamps, freshness lag, and catalog lineage downstream blast-radius tracking.
+pub fn build_materialized_model_report(
+    catalog: &Catalog,
+    record: PersistedModelRecord,
+    dialect: Dialect,
+    atomic_swap: bool,
+    duration_ms: u64,
+) -> MaterializedModelReport {
+    let qualified_target = match dialect {
+        Dialect::Sqlite => dialect.quote_ident(&record.view_name),
+        _ => format!(
+            "{}.{}",
+            dialect.quote_ident(&record.schema_name),
+            dialect.quote_ident(&record.view_name)
+        ),
+    };
+    let now = now_unix_secs();
+    let freshness_lag_secs = now.saturating_sub(record.refreshed_at).max(0);
+    let persisted_at_iso = format_unix_iso8601(record.persisted_at);
+    let refreshed_at_iso = format_unix_iso8601(record.refreshed_at);
+
+    let lineage_downstream_assets = build_lineage_graph(catalog, None)
+        .ok()
+        .map(|g| g.downstream_of(&format!("model:{}", record.card_id)))
+        .unwrap_or_default();
+
+    let storage_kind = record.storage_kind.clone();
+    let refresh_count = record.refresh_count;
+    let lineage_upstream_tables = record.underlying_tables.clone();
+
+    MaterializedModelReport {
+        record,
+        qualified_target,
+        storage_kind,
+        atomic_swap,
+        refresh_count,
+        freshness_lag_secs,
+        persisted_at_iso,
+        refreshed_at_iso,
+        duration_ms,
+        lineage_upstream_tables,
+        lineage_downstream_assets,
+    }
+}
+
+/// Materialize a governed Saved Model (`is_model = true`) into a PostgreSQL summary table (default)
+/// or materialized view inside an atomic transaction (`BEGIN; CREATE TABLE staging AS ...;
+/// DROP TABLE target; ALTER TABLE staging RENAME TO target; COMMIT;`), recording freshness
+/// timestamps, refresh count, and lineage metadata in the catalog.
+pub fn materialize_model_postgres(
+    catalog: &Catalog,
+    driver: &PostgresDriver,
+    card_id: i64,
+    options: &MaterializeModelOptions,
+) -> Result<MaterializedModelReport, QueryError> {
+    let t0 = Instant::now();
+    let existing = catalog.get_persisted_model(card_id).ok();
+    let storage_kind = normalize_storage_kind(options.storage_kind.as_deref(), "table")?;
+    let schema = validate_persist_schema(
+        options
+            .target_schema
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|e| e.schema_name.as_str()))
+            .unwrap_or(DEFAULT_PERSIST_SCHEMA),
+    )?;
+    let (card, compiled, underlying_tables) =
+        catalog.prepare_model_for_persistence(card_id, Dialect::Postgres)?;
+    let view_name = match options.target_table.as_deref() {
+        Some(custom) if !custom.trim().is_empty() => validate_persist_table_name(custom)?,
+        _ => match existing.as_ref() {
+            Some(e) if !e.view_name.is_empty() => validate_persist_table_name(&e.view_name)?,
+            _ => persisted_view_name_for_model(card.id, &card.name, Dialect::Postgres),
+        },
+    };
+    let definition_sql = inline_sql_literals_for_ddl(&compiled)?;
+
+    let q_schema = Dialect::Postgres.quote_ident(&schema);
+    let q_view = Dialect::Postgres.quote_ident(&view_name);
+    let qualified = format!("{q_schema}.{q_view}");
+
+    let atomic_swap = storage_kind == "table";
+    if storage_kind == "table" {
+        let staging_name = staging_table_name_for(&view_name);
+        let q_staging = Dialect::Postgres.quote_ident(&staging_name);
+        let qualified_staging = format!("{q_schema}.{q_staging}");
+        let ddl = format!(
+            "BEGIN;\n\
+             CREATE SCHEMA IF NOT EXISTS {q_schema};\n\
+             DROP TABLE IF EXISTS {qualified_staging} CASCADE;\n\
+             CREATE TABLE {qualified_staging} AS {definition_sql};\n\
+             DROP MATERIALIZED VIEW IF EXISTS {qualified} CASCADE;\n\
+             DROP TABLE IF EXISTS {qualified} CASCADE;\n\
+             ALTER TABLE {qualified_staging} RENAME TO {q_view};\n\
+             COMMIT;"
+        );
+        driver.execute_batch(&ddl)?;
+    } else {
+        let ddl = format!(
+            "BEGIN;\n\
+             CREATE SCHEMA IF NOT EXISTS {q_schema};\n\
+             DROP TABLE IF EXISTS {qualified} CASCADE;\n\
+             DROP MATERIALIZED VIEW IF EXISTS {qualified} CASCADE;\n\
+             CREATE MATERIALIZED VIEW {qualified} AS {definition_sql};\n\
+             COMMIT;"
+        );
+        driver.execute_batch(&ddl)?;
+    }
+
+    let output_columns = driver.list_relation_columns(&schema, &view_name)?;
+    let row_count = driver.count_relation_rows(&schema, &view_name)?;
+    let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let next_refresh_count = existing
+        .as_ref()
+        .map(|e| e.refresh_count.saturating_add(1))
+        .unwrap_or(1);
+
+    let record = catalog.save_persisted_model_with_meta(
+        card.id,
+        card.database_id,
+        &schema,
+        &view_name,
+        "persisted",
+        &definition_sql,
+        &underlying_tables,
+        &output_columns,
+        row_count,
+        None,
+        &storage_kind,
+        next_refresh_count,
+        i64::try_from(duration_ms).unwrap_or(i64::MAX),
+    )?;
+
+    Ok(build_materialized_model_report(
+        catalog,
+        record,
+        Dialect::Postgres,
+        atomic_swap,
+        duration_ms,
+    ))
+}
+
+/// Materialize a governed Saved Model (`is_model = true`) into a SQLite summary table inside an
+/// atomic `BEGIN IMMEDIATE ... RENAME TO ... COMMIT` swap transaction with freshness & lineage
+/// metadata tracking.
+pub fn materialize_model_sqlite(
+    catalog: &Catalog,
+    engine: &SqliteEngine,
+    card_id: i64,
+    options: &MaterializeModelOptions,
+) -> Result<MaterializedModelReport, QueryError> {
+    let t0 = Instant::now();
+    let existing = catalog.get_persisted_model(card_id).ok();
+    let _storage_kind = normalize_storage_kind(options.storage_kind.as_deref(), "table")?;
+    let (card, compiled, underlying_tables) =
+        catalog.prepare_model_for_persistence(card_id, Dialect::Sqlite)?;
+    let view_name = match options.target_table.as_deref() {
+        Some(custom) if !custom.trim().is_empty() => validate_persist_table_name(custom)?,
+        _ => match existing.as_ref() {
+            Some(e) if !e.view_name.is_empty() => validate_persist_table_name(&e.view_name)?,
+            _ => persisted_view_name_for_model(card.id, &card.name, Dialect::Sqlite),
+        },
+    };
+    let definition_sql = inline_sql_literals_for_ddl(&compiled)?;
+
+    let staging_name = staging_table_name_for(&view_name);
+    let q_staging = Dialect::Sqlite.quote_ident(&staging_name);
+    let q_view = Dialect::Sqlite.quote_ident(&view_name);
+    let ddl = format!(
+        "BEGIN IMMEDIATE;\n\
+         DROP TABLE IF EXISTS {q_staging};\n\
+         CREATE TABLE {q_staging} AS {definition_sql};\n\
+         DROP TABLE IF EXISTS {q_view};\n\
+         ALTER TABLE {q_staging} RENAME TO {q_view};\n\
+         COMMIT;"
+    );
+    engine.execute_batch(&ddl)?;
+
+    let output_columns = list_sqlite_table_columns(engine, &view_name)?;
+    let row_count = count_sqlite_table_rows(engine, &view_name)?;
+    let duration_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let next_refresh_count = existing
+        .as_ref()
+        .map(|e| e.refresh_count.saturating_add(1))
+        .unwrap_or(1);
+
+    let record = catalog.save_persisted_model_with_meta(
+        card.id,
+        card.database_id,
+        "main",
+        &view_name,
+        "persisted",
+        &definition_sql,
+        &underlying_tables,
+        &output_columns,
+        row_count,
+        None,
+        "table",
+        next_refresh_count,
+        i64::try_from(duration_ms).unwrap_or(i64::MAX),
+    )?;
+
+    Ok(build_materialized_model_report(
+        catalog,
+        record,
+        Dialect::Sqlite,
+        true,
+        duration_ms,
+    ))
+}
+
 /// Materialize a Saved Model (`is_model = true`) into a dedicated schema-isolated PostgreSQL
 /// `MATERIALIZED VIEW` and record its lineage/column metadata in the catalog.
 pub fn persist_model_postgres(
@@ -367,6 +710,7 @@ pub fn persist_model_postgres(
     card_id: i64,
     schema_override: Option<&str>,
 ) -> Result<PersistedModelRecord, QueryError> {
+    let t0 = Instant::now();
     let schema = validate_persist_schema(schema_override.unwrap_or(DEFAULT_PERSIST_SCHEMA))?;
     let (card, compiled, underlying_tables) =
         catalog.prepare_model_for_persistence(card_id, Dialect::Postgres)?;
@@ -379,6 +723,7 @@ pub fn persist_model_postgres(
 
     let ddl = format!(
         "CREATE SCHEMA IF NOT EXISTS {q_schema};\n\
+         DROP TABLE IF EXISTS {qualified} CASCADE;\n\
          DROP MATERIALIZED VIEW IF EXISTS {qualified} CASCADE;\n\
          CREATE MATERIALIZED VIEW {qualified} AS {definition_sql};"
     );
@@ -386,8 +731,9 @@ pub fn persist_model_postgres(
 
     let output_columns = driver.list_relation_columns(&schema, &view_name)?;
     let row_count = driver.count_relation_rows(&schema, &view_name)?;
+    let duration_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-    catalog.save_persisted_model(
+    catalog.save_persisted_model_with_meta(
         card.id,
         card.database_id,
         &schema,
@@ -398,30 +744,61 @@ pub fn persist_model_postgres(
         &output_columns,
         row_count,
         None,
+        "materialized_view",
+        1,
+        duration_ms,
     )
 }
 
-/// Refresh an existing PostgreSQL `MATERIALIZED VIEW` backing a persisted Saved Model via
-/// `REFRESH MATERIALIZED VIEW` and update its catalog row count & timestamp.
+/// Refresh an existing PostgreSQL persisted Saved Model (`REFRESH MATERIALIZED VIEW` for
+/// materialized views, or atomic transactional staging-table swap for materialized summary tables)
+/// and update its catalog row count, refresh count, and freshness timestamp.
 pub fn refresh_model_postgres(
     catalog: &Catalog,
     driver: &PostgresDriver,
     card_id: i64,
 ) -> Result<PersistedModelRecord, QueryError> {
+    let t0 = Instant::now();
     let existing = catalog.get_persisted_model(card_id)?;
     let schema = validate_persist_schema(&existing.schema_name)?;
+    let view_name = validate_persist_table_name(&existing.view_name)?;
     let q_schema = Dialect::Postgres.quote_ident(&schema);
-    let q_view = Dialect::Postgres.quote_ident(&existing.view_name);
+    let q_view = Dialect::Postgres.quote_ident(&view_name);
     let qualified = format!("{q_schema}.{q_view}");
 
-    driver.execute_batch(&format!("REFRESH MATERIALIZED VIEW {qualified};"))?;
-    let output_columns = driver.list_relation_columns(&schema, &existing.view_name)?;
-    let row_count = driver.count_relation_rows(&schema, &existing.view_name)?;
+    if existing.storage_kind == "table" {
+        let staging_name = staging_table_name_for(&view_name);
+        let q_staging = Dialect::Postgres.quote_ident(&staging_name);
+        let qualified_staging = format!("{q_schema}.{q_staging}");
+        let ddl = format!(
+            "BEGIN;\n\
+             DROP TABLE IF EXISTS {qualified_staging} CASCADE;\n\
+             CREATE TABLE {qualified_staging} AS {};\n\
+             DROP TABLE IF EXISTS {qualified} CASCADE;\n\
+             ALTER TABLE {qualified_staging} RENAME TO {q_view};\n\
+             COMMIT;",
+            existing.definition_sql
+        );
+        driver.execute_batch(&ddl)?;
+    } else {
+        driver.execute_batch(&format!("REFRESH MATERIALIZED VIEW {qualified};"))?;
+    }
 
-    catalog.update_persisted_model_refresh(card_id, &output_columns, row_count, None)
+    let output_columns = driver.list_relation_columns(&schema, &view_name)?;
+    let row_count = driver.count_relation_rows(&schema, &view_name)?;
+    let duration_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+    catalog.update_persisted_model_refresh_with_duration(
+        card_id,
+        &output_columns,
+        row_count,
+        None,
+        duration_ms,
+    )
 }
 
-/// Drop a persisted PostgreSQL `MATERIALIZED VIEW` and remove its catalog entry.
+/// Drop a persisted PostgreSQL `MATERIALIZED VIEW` or materialized summary table and remove its
+/// catalog entry.
 pub fn unpersist_model_postgres(
     catalog: &Catalog,
     driver: &PostgresDriver,
@@ -429,11 +806,18 @@ pub fn unpersist_model_postgres(
 ) -> Result<(), QueryError> {
     let existing = catalog.get_persisted_model(card_id)?;
     let schema = validate_persist_schema(&existing.schema_name)?;
+    let view_name = validate_persist_table_name(&existing.view_name)?;
     let q_schema = Dialect::Postgres.quote_ident(&schema);
-    let q_view = Dialect::Postgres.quote_ident(&existing.view_name);
-    driver.execute_batch(&format!(
-        "DROP MATERIALIZED VIEW IF EXISTS {q_schema}.{q_view} CASCADE;"
-    ))?;
+    let q_view = Dialect::Postgres.quote_ident(&view_name);
+    if existing.storage_kind == "table" {
+        driver.execute_batch(&format!(
+            "DROP TABLE IF EXISTS {q_schema}.{q_view} CASCADE;"
+        ))?;
+    } else {
+        driver.execute_batch(&format!(
+            "DROP MATERIALIZED VIEW IF EXISTS {q_schema}.{q_view} CASCADE;"
+        ))?;
+    }
     catalog.delete_persisted_model(card_id)
 }
 
@@ -444,6 +828,7 @@ pub fn persist_model_sqlite(
     engine: &SqliteEngine,
     card_id: i64,
 ) -> Result<PersistedModelRecord, QueryError> {
+    let t0 = Instant::now();
     let (card, compiled, underlying_tables) =
         catalog.prepare_model_for_persistence(card_id, Dialect::Sqlite)?;
     let view_name = persisted_view_name_for_model(card.id, &card.name, Dialect::Sqlite);
@@ -458,8 +843,9 @@ pub fn persist_model_sqlite(
 
     let output_columns = list_sqlite_table_columns(engine, &view_name)?;
     let row_count = count_sqlite_table_rows(engine, &view_name)?;
+    let duration_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-    catalog.save_persisted_model(
+    catalog.save_persisted_model_with_meta(
         card.id,
         card.database_id,
         "main",
@@ -470,29 +856,46 @@ pub fn persist_model_sqlite(
         &output_columns,
         row_count,
         None,
+        "table",
+        1,
+        duration_ms,
     )
 }
 
-/// Refresh an existing SQLite materialized model cache table atomically inside a transaction.
+/// Refresh an existing SQLite materialized model cache table atomically inside a transaction
+/// using a staging table swap (`CREATE TABLE staging ...; DROP TABLE target; ALTER TABLE staging RENAME TO target`).
 pub fn refresh_model_sqlite(
     catalog: &Catalog,
     engine: &SqliteEngine,
     card_id: i64,
 ) -> Result<PersistedModelRecord, QueryError> {
+    let t0 = Instant::now();
     let existing = catalog.get_persisted_model(card_id)?;
-    let q_view = Dialect::Sqlite.quote_ident(&existing.view_name);
+    let view_name = validate_persist_table_name(&existing.view_name)?;
+    let staging_name = staging_table_name_for(&view_name);
+    let q_staging = Dialect::Sqlite.quote_ident(&staging_name);
+    let q_view = Dialect::Sqlite.quote_ident(&view_name);
     let ddl = format!(
         "BEGIN IMMEDIATE;\n\
+         DROP TABLE IF EXISTS {q_staging};\n\
+         CREATE TABLE {q_staging} AS {};\n\
          DROP TABLE IF EXISTS {q_view};\n\
-         CREATE TABLE {q_view} AS {};\n\
+         ALTER TABLE {q_staging} RENAME TO {q_view};\n\
          COMMIT;",
         existing.definition_sql
     );
     engine.execute_batch(&ddl)?;
 
-    let output_columns = list_sqlite_table_columns(engine, &existing.view_name)?;
-    let row_count = count_sqlite_table_rows(engine, &existing.view_name)?;
-    catalog.update_persisted_model_refresh(card_id, &output_columns, row_count, None)
+    let output_columns = list_sqlite_table_columns(engine, &view_name)?;
+    let row_count = count_sqlite_table_rows(engine, &view_name)?;
+    let duration_ms = i64::try_from(t0.elapsed().as_millis()).unwrap_or(i64::MAX);
+    catalog.update_persisted_model_refresh_with_duration(
+        card_id,
+        &output_columns,
+        row_count,
+        None,
+        duration_ms,
+    )
 }
 
 /// Drop a persisted SQLite model table and remove its catalog record.

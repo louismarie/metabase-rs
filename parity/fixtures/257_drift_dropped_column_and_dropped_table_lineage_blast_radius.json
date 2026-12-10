@@ -1,0 +1,4 @@
+{
+  "kind": "p14_drift_dropped_column_and_table_blast",
+  "description": "Detect dropped column & dropped table (Breaking) and cross-reference lineage graph listing every broken segment, metric, model, card, dashboard & alert"
+}

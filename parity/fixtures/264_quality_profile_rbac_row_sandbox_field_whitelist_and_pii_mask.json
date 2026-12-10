@@ -1,0 +1,4 @@
+{
+  "kind": "p14_quality_rbac_sandbox_pii_isolation",
+  "description": "Data-quality profiler strictly enforcing RBAC Deny->403, field whitelist->403, tenant row sandbox scoping & email_mask PII protection"
+}

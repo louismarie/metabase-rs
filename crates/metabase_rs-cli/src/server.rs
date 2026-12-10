@@ -5,31 +5,34 @@ use metabase_rs_core::{
     build_lineage_graph, build_pivot_response, combine_dashboard_inputs,
     compile_cohort_retention_sql, compile_dataset_request, compile_mbql_all_dialects,
     dataset_to_csv, dataset_to_json, dataset_to_ndjson_with_options, dataset_to_xlsx,
-    embed_params_to_supplied_list, evaluate_alert, evaluate_alert_at, execute_federated_query,
-    extract_pivot_axes_from_request, generate_session_token, generate_xray_dashboard,
-    get_collection_permission_graph, hash_session_token, infer_chart_type, ingest_csv_postgres,
-    ingest_csv_sqlite, notification_audit_summary, now_unix_secs, params_for_dashcard,
-    parse_and_infer_csv, persist_model_postgres, persist_model_sqlite, plan_dashboard_drill,
-    refresh_model_postgres, refresh_model_sqlite, render_dataset_svg, resolve_embed_params,
-    resolve_embed_user, sign_embed_token, simulate_policy_access, unpersist_model_postgres,
-    unpersist_model_sqlite, update_collection_permission_graph, validate_cohort_request,
-    validate_json_nesting_depth, validate_query_id, validate_statement_timeout_ms,
-    verify_embed_token_for_card, verify_embed_token_for_dashboard, ActiveQueriesHealthSummary,
-    ActiveQueryRegistry, AddDashcardInput, AlertChannelType, AskDatasetRequest, CacheHealthSummary,
-    Catalog, ChartOptions, ChartTheme, ChartType, CohortRetentionMatrix, CohortRetentionRequest,
+    detect_schema_drift_with_driver, embed_params_to_supplied_list, evaluate_alert,
+    evaluate_alert_at, execute_federated_query, extract_pivot_axes_from_request,
+    generate_session_token, generate_xray_dashboard, get_collection_permission_graph,
+    hash_session_token, infer_chart_type, ingest_csv_postgres, ingest_csv_sqlite,
+    materialize_model_postgres, materialize_model_sqlite, notification_audit_summary,
+    now_unix_secs, params_for_dashcard, parse_and_infer_csv, persist_model_postgres,
+    persist_model_sqlite, plan_dashboard_drill, profile_table_with_driver, refresh_model_postgres,
+    refresh_model_sqlite, render_dataset_svg, resolve_embed_params, resolve_embed_user,
+    sign_embed_token, simulate_policy_access, unpersist_model_postgres, unpersist_model_sqlite,
+    update_collection_permission_graph, validate_cohort_request, validate_json_nesting_depth,
+    validate_query_id, validate_statement_timeout_ms, verify_embed_token_for_card,
+    verify_embed_token_for_dashboard, ActiveQueriesHealthSummary, ActiveQueryRegistry,
+    AddDashcardInput, AlertChannelType, AskDatasetRequest, CacheHealthSummary, Catalog,
+    ChartOptions, ChartTheme, ChartType, CohortRetentionMatrix, CohortRetentionRequest,
     ColumnMaskingPolicy, CreateAlertInput, CreateCardInput, CreateDashboardInput,
     CreateMetricInput, CreateSegmentInput, CreateSnippetInput, CronSchedule, CrossFilterSelection,
     CsvUploadLimits, DashboardDrillRequest, DashboardDrillResponse, DashboardExecutionResponse,
     DashcardExecutionResult, DatabaseHealthProbe, DatabaseRecord, DatasetResponse,
     DetailedHealthReport, Dialect, DrillThroughAction, DrilledDashcardResult, EmbedResource,
     EmbedTokenClaims, EmbeddedCardExecutionResponse, FederatedQueryRequest, HttpWebhookSink,
-    MaskingStrategy, MetricsRegistry, NdjsonExportOptions, NotificationSink, PermissionLevel,
-    PolicySimulationRequest, PostgresConfig, PostgresDriver, PreparedQuery, QueryCache,
-    QueryDriver, QueryError, QueryExecutionOptions, RecordingSink, RevertEntityInput,
-    ScheduledAlertRun, SqliteEngine, TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput,
-    UpdateMetricInput, UpdatePermissionGraphInput, UpdateSegmentInput, UpdateSnippetInput,
-    UserRecord, ADMIN_GROUP_ID, DEFAULT_NDJSON_MAX_BYTES, DEFAULT_NDJSON_MAX_ROWS,
-    DEFAULT_SESSION_TTL_SECS, MAX_JSON_NESTING_DEPTH, MAX_NDJSON_ROWS,
+    MaskingStrategy, MaterializeModelOptions, MetricsRegistry, NdjsonExportOptions,
+    NotificationSink, PermissionLevel, PolicySimulationRequest, PostgresConfig, PostgresDriver,
+    PreparedQuery, QueryCache, QueryDriver, QueryError, QueryExecutionOptions, RecordingSink,
+    RevertEntityInput, ScheduledAlertRun, SchemaDriftOptions, SqliteEngine, TableProfileRequest,
+    TableSandboxPolicy, UpdateCardInput, UpdateDashboardInput, UpdateMetricInput,
+    UpdatePermissionGraphInput, UpdateSegmentInput, UpdateSnippetInput, UserRecord, ADMIN_GROUP_ID,
+    DEFAULT_NDJSON_MAX_BYTES, DEFAULT_NDJSON_MAX_ROWS, DEFAULT_SESSION_TTL_SECS,
+    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_ROWS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -909,10 +912,19 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("POST", ["api", "database", id_str, "sync_schema"]) => {
             handle_sync_database_schema(id_str, current_user.as_ref(), state)
         }
+        ("POST", ["api", "database", id_str, "drift"]) => {
+            handle_database_schema_drift(id_str, current_user.as_ref(), &req.body, state)
+        }
+        ("POST", ["api", "table", id_str, "profile"]) => {
+            handle_table_quality_profile(id_str, current_user.as_ref(), &req.body, state)
+        }
 
         // Cards (Saved Questions) & Models (including Model Persistence / Materialization)
         ("GET", ["api", "card"]) => handle_list_cards(current_user.as_ref(), state),
         ("GET", ["api", "model"]) => handle_list_models(current_user.as_ref(), state),
+        ("POST", ["api", "model", id_str, "materialize"]) => {
+            handle_materialize_model(id_str, current_user.as_ref(), &req.body, state)
+        }
         ("POST", ["api", "model", id_str, "persist"]) => {
             handle_persist_model(id_str, current_user.as_ref(), &req.body, state)
         }
@@ -1116,18 +1128,8 @@ fn route_request_inner(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         // Cache metrics & explicit invalidation
         ("GET", ["api", "cache", "stats"]) => {
             if let Ok(cache) = state.cache.lock() {
-                let s = cache.stats();
-                HttpResponse::json(
-                    200,
-                    "OK",
-                    &json!({
-                        "entries": s.entries,
-                        "hits": s.hits,
-                        "misses": s.misses,
-                        "evictions": s.evictions,
-                        "invalidations": s.invalidations
-                    }),
-                )
+                let s = cache.detailed_stats();
+                json_ok(&s)
             } else {
                 internal_error("cache lock poisoned")
             }
@@ -4203,32 +4205,64 @@ fn handle_invalidate_cache(
     if let Err(resp) = require_admin(user, state) {
         return resp;
     }
-    let db_id = if body.is_empty() {
+    let parsed: Option<Value> = if body.is_empty() {
         None
     } else {
         match parse_json_body(body) {
-            Ok(v) => v.get("database_id").and_then(Value::as_i64),
+            Ok(v) => Some(v),
             Err(resp) => return resp,
         }
     };
+    let db_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("database_id").and_then(Value::as_i64));
+    let single_table = parsed
+        .as_ref()
+        .and_then(|v| v.get("table").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut table_list: Vec<String> = parsed
+        .as_ref()
+        .and_then(|v| v.get("tables").and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(t) = single_table {
+        table_list.push(t);
+    }
+
     let Ok(mut cache) = state.cache.lock() else {
         return internal_error("cache lock poisoned");
     };
-    let removed = if let Some(id) = db_id {
-        cache.invalidate_database(id)
+    let (scope, removed) = if !table_list.is_empty() {
+        ("table", cache.invalidate_tables(db_id, &table_list))
+    } else if let Some(id) = db_id {
+        ("database", cache.invalidate_database(id))
     } else {
         let before = cache.stats().entries;
         cache.clear();
-        before
+        ("all", before)
     };
-    let s = cache.stats();
+    let s = cache.detailed_stats();
     HttpResponse::json(
         200,
         "OK",
         &json!({
+            "scope": scope,
+            "database_id": db_id,
+            "tables": table_list,
             "invalidated": removed,
             "entries": s.entries,
-            "invalidations": s.invalidations
+            "invalidations": s.invalidations,
+            "table_invalidations": s.table_invalidations,
+            "tracked_tables": s.tracked_tables,
         }),
     )
 }
@@ -4461,7 +4495,7 @@ fn execute_dataset_result_with_options(
 
     if let Some(hit) = cached {
         if let Ok(mut cache) = state.cache.lock() {
-            cache.put(fast_key, hit.clone());
+            cache.put_with_tables(fast_key, hit.clone(), db_id, &prepared.referenced_tables);
         }
         let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         state.metrics.record_query_ok(true, dur_us);
@@ -4526,8 +4560,13 @@ fn execute_dataset_result_with_options(
     };
     if !bypass_cache {
         if let Ok(mut cache) = state.cache.lock() {
-            cache.put(prepared.cache_key.clone(), fresh.clone());
-            cache.put(fast_key, fresh.clone());
+            cache.put_with_tables(
+                prepared.cache_key.clone(),
+                fresh.clone(),
+                db_id,
+                &prepared.referenced_tables,
+            );
+            cache.put_with_tables(fast_key, fresh.clone(), db_id, &prepared.referenced_tables);
         }
     }
     let dur_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -5265,6 +5304,264 @@ fn handle_unpersist_model(
                 cache.invalidate_database(db_id);
             }
             HttpResponse::bytes(204, "No Content", "text/plain; charset=utf-8", Vec::new())
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_materialize_model(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(card_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid model id");
+    };
+    let opts: MaterializeModelOptions = if body.is_empty() {
+        MaterializeModelOptions::default()
+    } else {
+        match parse_json_body(body).and_then(|v| {
+            serde_json::from_value::<MaterializeModelOptions>(v)
+                .map_err(|e| bad_request(&format!("invalid materialize options: {e}")))
+        }) {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        }
+    };
+
+    let t0 = Instant::now();
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let card = match catalog.get_card(card_id) {
+            Ok(c) => c,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(card.database_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => materialize_model_postgres(&catalog, &driver, card_id, &opts),
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => materialize_model_sqlite(&catalog, &engine, card_id, &opts),
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for model materialization: {other}"
+            ))),
+        }
+    };
+
+    match res {
+        Ok(report) => {
+            let mut inv_tables = report.lineage_upstream_tables.clone();
+            inv_tables.push(report.record.view_name.clone());
+            let invalidated = if let Ok(mut cache) = state.cache.lock() {
+                let by_tbl = cache.invalidate_tables(Some(report.record.database_id), &inv_tables);
+                let by_db = if by_tbl == 0 {
+                    cache.invalidate_database(report.record.database_id)
+                } else {
+                    0
+                };
+                by_tbl + by_db
+            } else {
+                0
+            };
+            state.record_audit(
+                user.map(|u| u.id),
+                "model_materialize",
+                Some(report.record.database_id),
+                Some("model"),
+                Some(&report.record.card_id.to_string()),
+                json!({
+                    "qualified_target": report.qualified_target,
+                    "storage_kind": report.storage_kind,
+                    "atomic_swap": report.atomic_swap,
+                    "row_count": report.record.row_count,
+                    "refresh_count": report.refresh_count,
+                    "cache_invalidated": invalidated,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            let mut body_val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = body_val.as_object_mut() {
+                obj.insert("cache_invalidated_entries".into(), json!(invalidated));
+            }
+            HttpResponse::json(200, "OK", &body_val)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_database_schema_drift(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    if let Err(resp) = require_admin(user, state) {
+        return resp;
+    }
+    let Ok(db_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid database id");
+    };
+    let opts: SchemaDriftOptions = if body.is_empty() {
+        SchemaDriftOptions::default()
+    } else {
+        match parse_json_body(body).and_then(|v| {
+            serde_json::from_value::<SchemaDriftOptions>(v)
+                .map_err(|e| bad_request(&format!("invalid schema drift options: {e}")))
+        }) {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        }
+    };
+
+    let t0 = Instant::now();
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let db = match catalog.get_database(db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => {
+                    detect_schema_drift_with_driver(&catalog, &driver, db_id, user, &opts)
+                }
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => {
+                    detect_schema_drift_with_driver(&catalog, &engine, db_id, user, &opts)
+                }
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for live schema-drift detection: {other}"
+            ))),
+        }
+    };
+
+    match res {
+        Ok(report) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "schema_drift_check",
+                Some(db_id),
+                Some("database"),
+                Some(&db_id.to_string()),
+                json!({
+                    "has_drift": report.has_drift,
+                    "has_breaking_drift": report.has_breaking_drift,
+                    "breaking_count": report.breaking_count,
+                    "warning_count": report.warning_count,
+                    "total_broken_assets": report.broken_assets.total_broken,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&report)
+        }
+        Err(err) => HttpResponse::from_error(err),
+    }
+}
+
+fn handle_table_quality_profile(
+    id_str: &str,
+    user: Option<&UserRecord>,
+    body: &[u8],
+    state: &ServerState,
+) -> HttpResponse {
+    let Ok(table_id) = id_str.parse::<i64>() else {
+        return bad_request("invalid table id");
+    };
+    let req_opts: TableProfileRequest = if body.is_empty() {
+        TableProfileRequest::default()
+    } else {
+        match parse_json_body(body).and_then(|v| {
+            serde_json::from_value::<TableProfileRequest>(v)
+                .map_err(|e| bad_request(&format!("invalid table profile request: {e}")))
+        }) {
+            Ok(o) => o,
+            Err(resp) => return resp,
+        }
+    };
+
+    let t0 = Instant::now();
+    let res = {
+        let catalog = match state.catalog.lock() {
+            Ok(c) => c,
+            Err(_) => return internal_error("catalog lock poisoned"),
+        };
+        let tbl = match catalog.get_table_metadata(table_id) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        let db = match catalog.get_database(tbl.db_id) {
+            Ok(d) => d,
+            Err(err) => return HttpResponse::from_error(err),
+        };
+        match db.engine.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => match PostgresConfig::from_details(&db.details)
+                .and_then(|cfg| PostgresDriver::connect_config(&cfg))
+            {
+                Ok(driver) => {
+                    profile_table_with_driver(&catalog, &driver, user, table_id, &req_opts)
+                }
+                Err(e) => Err(e),
+            },
+            "sqlite" | "sqlite3" => match SqliteEngine::open(&db.path) {
+                Ok(engine) => {
+                    profile_table_with_driver(&catalog, &engine, user, table_id, &req_opts)
+                }
+                Err(e) => Err(e),
+            },
+            other => Err(QueryError::UnsupportedDialect(format!(
+                "unsupported engine for live data-quality profiling: {other}"
+            ))),
+        }
+    };
+
+    match res {
+        Ok(profile) => {
+            state.record_audit(
+                user.map(|u| u.id),
+                "table_quality_profile",
+                Some(profile.database_id),
+                Some("table"),
+                Some(&table_id.to_string()),
+                json!({
+                    "table_name": profile.table_name,
+                    "row_count": profile.row_count,
+                    "quality_score": profile.quality_score,
+                    "quality_grade": profile.quality_grade,
+                    "assertions_passed": profile.assertions_passed,
+                    "assertions_failed": profile.assertions_failed,
+                    "sandboxed": profile.sandboxed,
+                }),
+                "ok",
+                i64::try_from(t0.elapsed().as_millis()).unwrap_or(0),
+            );
+            json_ok(&profile)
         }
         Err(err) => HttpResponse::from_error(err),
     }

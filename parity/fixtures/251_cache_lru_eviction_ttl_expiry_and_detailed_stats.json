@@ -1,0 +1,4 @@
+{
+  "kind": "p14_cache_lru_ttl_detailed_stats",
+  "description": "Bounded LRU eviction, per-entry TTL expiry counters, hit ratio calculation, tracked_tables & per-database telemetry"
+}

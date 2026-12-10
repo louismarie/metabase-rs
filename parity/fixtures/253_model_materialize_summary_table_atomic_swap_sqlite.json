@@ -1,0 +1,4 @@
+{
+  "kind": "p14_model_materialize_atomic_swap",
+  "description": "Materialize governed MBQL model into custom summary table via atomic swap with ISO-8601 freshness timestamp & live refresh count increment"
+}

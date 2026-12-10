@@ -1,0 +1,4 @@
+{
+  "kind": "p14_model_materialize_lineage_and_sandbox",
+  "description": "Materialized summary table exposes upstream/downstream lineage tracking and enforces row sandboxes (with automatic CTE fallback if column omitted)"
+}

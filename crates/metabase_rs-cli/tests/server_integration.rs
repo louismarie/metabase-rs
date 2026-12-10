@@ -5300,3 +5300,571 @@ fn test_pass13_http_windows_cohort_and_explain_advisor_with_rbac_and_cli() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_pass14_http_cache_materialize_drift_and_profile() {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("metabase_rs_pass14_http_{ts}"));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("analytics.sqlite");
+    let meta_path = dir.join("meta.sqlite");
+
+    let eng = SqliteEngine::open(&db_path).expect("sqlite");
+    eng.execute_batch(
+        "CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            email TEXT NOT NULL,
+            status TEXT,
+            revenue REAL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO orders VALUES
+            (1, 'acme',   'alice@acme.io', 'paid',     200.0, '2026-12-09T10:00:00Z'),
+            (2, 'acme',   'bob@acme.io',   'paid',     NULL,  '2026-12-10T09:00:00Z'),
+            (3, 'acme',   'alice@acme.io', 'pending',  150.0, '2026-12-10T10:00:00Z'),
+            (4, 'globex', 'ceo@globex.de', 'paid',     900.0, '2026-12-10T11:00:00Z');
+        CREATE TABLE products (
+            id INTEGER PRIMARY KEY,
+            sku TEXT NOT NULL,
+            price REAL NOT NULL
+        );
+        INSERT INTO products VALUES (1, 'PRO', 100.0), (2, 'ENT', 400.0);",
+    )
+    .expect("seed");
+    drop(eng);
+
+    let bin = env!("CARGO_BIN_EXE_metabase-rs");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db_path.to_str().expect("db"),
+            "--meta-db",
+            meta_path.to_str().expect("meta"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn metabase-rs serve");
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("ready line");
+    let port: u16 = ready_line
+        .split("http://127.0.0.1:")
+        .nth(1)
+        .expect("port prefix")
+        .split_whitespace()
+        .next()
+        .expect("port tok")
+        .parse()
+        .expect("port u16");
+    let _guard = ServerGuard {
+        child,
+        temp_files: vec![db_path.clone(), meta_path.clone()],
+    };
+
+    let login = http_call(
+        port,
+        "POST",
+        "/api/session",
+        None,
+        Some(&json!({"username": "admin@metabase.local", "password": "metabase"})),
+    );
+    assert_eq!(login.status, 200);
+    let admin_tok = serde_json::from_slice::<Value>(&login.body).expect("login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Provision sandboxed & PII-masked Acme and Globex users
+    let grp_resp = http_call(
+        port,
+        "POST",
+        "/api/permissions/group",
+        Some(&admin_tok),
+        Some(&json!({"name": "Tenant Analysts"})),
+    );
+    assert_eq!(grp_resp.status, 200);
+    let grp_id = serde_json::from_slice::<Value>(&grp_resp.body).expect("grp")["id"]
+        .as_i64()
+        .expect("gid");
+
+    let acme_u = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(
+            &json!({"email": "alice@acme.io", "first_name": "Alice", "last_name": "A", "password": "pw-user-1", "is_superuser": false}),
+        ),
+    );
+    assert_eq!(acme_u.status, 200);
+    let acme_uid = serde_json::from_slice::<Value>(&acme_u.body).expect("u")["id"]
+        .as_i64()
+        .expect("uid");
+
+    let globex_u = http_call(
+        port,
+        "POST",
+        "/api/user",
+        Some(&admin_tok),
+        Some(
+            &json!({"email": "ceo@globex.de", "first_name": "Hans", "last_name": "G", "password": "pw-user-2", "is_superuser": false}),
+        ),
+    );
+    assert_eq!(globex_u.status, 200);
+    let globex_uid = serde_json::from_slice::<Value>(&globex_u.body).expect("u2")["id"]
+        .as_i64()
+        .expect("uid2");
+
+    for (uid, tenant) in [(acme_uid, "acme"), (globex_uid, "globex")] {
+        assert_eq!(
+            http_call(
+                port,
+                "POST",
+                "/api/permissions/membership",
+                Some(&admin_tok),
+                Some(&json!({"user_id": uid, "group_id": grp_id})),
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_call(
+                port,
+                "PUT",
+                &format!("/api/user/{uid}/attributes"),
+                Some(&admin_tok),
+                Some(&json!({"tenant_id": tenant})),
+            )
+            .status,
+            200
+        );
+    }
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/table",
+            Some(&admin_tok),
+            Some(&json!({"group_id": grp_id, "database_id": 1, "table_name": "orders", "access": "read"})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/sandbox",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "tenant_id",
+                "attribute_key": "tenant_id",
+                "allowed_fields": ["id", "tenant_id", "email", "status", "created_at"]
+            })),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            port,
+            "PUT",
+            "/api/permissions/masking",
+            Some(&admin_tok),
+            Some(&json!({
+                "group_id": grp_id,
+                "database_id": 1,
+                "table_name": "orders",
+                "column_name": "email",
+                "strategy": "email_mask"
+            })),
+        )
+        .status,
+        200
+    );
+
+    let acme_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "alice@acme.io", "password": "pw-user-1"})),
+        )
+        .body,
+    )
+    .expect("acme login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let globex_tok = serde_json::from_slice::<Value>(
+        &http_call(
+            port,
+            "POST",
+            "/api/session",
+            None,
+            Some(&json!({"username": "ceo@globex.de", "password": "pw-user-2"})),
+        )
+        .body,
+    )
+    .expect("globex login")["id"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // 1. Zero cross-tenant / cross-role cache poisoning over HTTP + per-table invalidation!
+    let orders_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": {
+            "source-table": "orders",
+            "fields": [["field", "id"], ["field", "tenant_id"], ["field", "email"]],
+            "order-by": [["asc", ["field", "id"]]]
+        }
+    });
+    let products_q = json!({
+        "database": 1,
+        "type": "query",
+        "query": { "source-table": "products", "order-by": [["asc", ["field", "id"]]] }
+    });
+
+    // Admin warms orders & products caches
+    let r_adm1 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(r_adm1.status, 200);
+    assert_eq!(
+        r_adm1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    let adm_j: Value = serde_json::from_slice(&r_adm1.body).expect("adm");
+    assert_eq!(adm_j["row_count"], 4);
+
+    let r_adm2 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(
+        r_adm2.headers.get("x-metabase-cache").map(String::as_str),
+        Some("HIT")
+    );
+
+    let r_prod1 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&products_q),
+    );
+    assert_eq!(r_prod1.status, 200);
+    assert_eq!(
+        r_prod1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+
+    // Acme runs identical query -> MUST be MISS (NEVER receives Admin's 4 rows / raw emails!)
+    let r_acme1 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&acme_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(r_acme1.status, 200);
+    assert_eq!(
+        r_acme1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    let acme_body = String::from_utf8_lossy(&r_acme1.body);
+    assert!(!acme_body.contains("globex"));
+    assert!(!acme_body.contains("alice@acme.io"));
+    assert!(acme_body.contains("a***@acme.io"));
+
+    // Globex runs identical query -> MUST be MISS (ONLY Globex's 1 row, masked!)
+    let r_glob1 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&globex_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(r_glob1.status, 200);
+    assert_eq!(
+        r_glob1.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+    let glob_j: Value = serde_json::from_slice(&r_glob1.body).expect("glob");
+    assert_eq!(glob_j["row_count"], 1);
+    assert!(!String::from_utf8_lossy(&r_glob1.body).contains("acme"));
+
+    // Acme repeats -> HIT!
+    let r_acme2 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&acme_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(
+        r_acme2.headers.get("x-metabase-cache").map(String::as_str),
+        Some("HIT")
+    );
+
+    // GET /api/cache/stats reports tracked_tables for both `orders` and `products`
+    let stats_resp = http_call(port, "GET", "/api/cache/stats", Some(&admin_tok), None);
+    assert_eq!(stats_resp.status, 200);
+    let stats_j: Value = serde_json::from_slice(&stats_resp.body).expect("stats");
+    assert!(stats_j["hits"].as_u64().expect("hits") >= 2);
+    assert!(stats_j["tracked_tables"]["orders"].as_u64().expect("ord") >= 3);
+    assert!(stats_j["tracked_tables"]["products"].as_u64().expect("prd") >= 1);
+
+    // POST /api/cache/invalidate per-table (`orders` only) -> products stays HIT!
+    assert_eq!(
+        http_call(
+            port,
+            "POST",
+            "/api/cache/invalidate",
+            Some(&acme_tok),
+            Some(&json!({"database_id": 1, "table": "orders"})),
+        )
+        .status,
+        403
+    );
+    let inv_resp = http_call(
+        port,
+        "POST",
+        "/api/cache/invalidate",
+        Some(&admin_tok),
+        Some(&json!({"database_id": 1, "table": "orders"})),
+    );
+    assert_eq!(inv_resp.status, 200);
+    let inv_j: Value = serde_json::from_slice(&inv_resp.body).expect("inv");
+    assert_eq!(inv_j["scope"], "table");
+    assert!(inv_j["invalidated"].as_u64().expect("inv count") >= 3);
+
+    // `orders` is now MISS while `products` is STILL HIT!
+    let r_prod2 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&products_q),
+    );
+    assert_eq!(
+        r_prod2.headers.get("x-metabase-cache").map(String::as_str),
+        Some("HIT")
+    );
+    let r_adm3 = http_call(
+        port,
+        "POST",
+        "/api/dataset",
+        Some(&admin_tok),
+        Some(&orders_q),
+    );
+    assert_eq!(
+        r_adm3.headers.get("x-metabase-cache").map(String::as_str),
+        Some("MISS")
+    );
+
+    // 2. POST /api/model/{id}/materialize + atomic refresh + lineage tracking
+    let model_resp = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Tenant Paid Summary",
+            "database_id": 1,
+            "is_model": true,
+            "display": "table",
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": {
+                    "source-table": "orders",
+                    "filter": ["=", ["field", "status"], "paid"],
+                    "breakout": [["field", "tenant_id"]],
+                    "aggregation": [["count"]]
+                }
+            }
+        })),
+    );
+    assert_eq!(model_resp.status, 200);
+    let model_id = serde_json::from_slice::<Value>(&model_resp.body).expect("m")["id"]
+        .as_i64()
+        .expect("mid");
+
+    let child_resp = http_call(
+        port,
+        "POST",
+        "/api/card",
+        Some(&admin_tok),
+        Some(&json!({
+            "name": "Child Paid Count",
+            "database_id": 1,
+            "display": "bar",
+            "dataset_query": {
+                "database": 1,
+                "type": "query",
+                "query": { "source-table": format!("card__{model_id}") }
+            }
+        })),
+    );
+    assert_eq!(child_resp.status, 200);
+    let child_id = serde_json::from_slice::<Value>(&child_resp.body).expect("c")["id"]
+        .as_i64()
+        .expect("cid");
+
+    let mat_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/model/{model_id}/materialize"),
+        Some(&admin_tok),
+        Some(&json!({"target_table": "tenant_paid_summary", "storage_kind": "table"})),
+    );
+    assert_eq!(mat_resp.status, 200);
+    let mat_j: Value = serde_json::from_slice(&mat_resp.body).expect("mat");
+    assert_eq!(mat_j["storage_kind"], "table");
+    assert_eq!(mat_j["atomic_swap"], true);
+    assert_eq!(mat_j["refresh_count"], 1);
+    assert_eq!(mat_j["record"]["row_count"], 2);
+    assert!(mat_j["lineage_downstream_assets"]
+        .as_array()
+        .expect("down")
+        .iter()
+        .any(|v| v == &json!(format!("card:{child_id}"))));
+
+    // 3. POST /api/table/{id}/profile (Admin + Sandboxed/Masked + Assertions)
+    let meta_resp = http_call(
+        port,
+        "GET",
+        "/api/database/1/metadata",
+        Some(&admin_tok),
+        None,
+    );
+    assert_eq!(meta_resp.status, 200);
+    let meta_j: Value = serde_json::from_slice(&meta_resp.body).expect("meta");
+    let orders_tbl_id = meta_j["tables"]
+        .as_array()
+        .expect("tables")
+        .iter()
+        .find(|t| t["name"] == "orders")
+        .expect("orders")["id"]
+        .as_i64()
+        .expect("tid");
+
+    let prof_resp = http_call(
+        port,
+        "POST",
+        &format!("/api/table/{orders_tbl_id}/profile"),
+        Some(&admin_tok),
+        Some(&json!({
+            "freshness_column": "created_at",
+            "reference_now_unix": 1796904000,
+            "key_columns": ["email"],
+            "assertions": [
+                {"rule": "not_null", "column": "revenue"},
+                {"rule": "unique", "columns": ["id"]},
+                {"rule": "accepted_values", "column": "status", "values": ["paid", "refunded"]},
+                {"rule": "row_count_between", "min": 1, "max": 10}
+            ]
+        })),
+    );
+    assert_eq!(prof_resp.status, 200);
+    let prof_j: Value = serde_json::from_slice(&prof_resp.body).expect("prof");
+    assert_eq!(prof_j["row_count"], 4);
+    assert_eq!(prof_j["assertions_passed"], 2);
+    assert_eq!(prof_j["assertions_failed"], 2);
+    assert_eq!(prof_j["duplicate_keys"]["duplicate_key_groups"], 1);
+
+    // Sandboxed Acme user profiling orders sees ONLY 3 rows + masked emails, and is denied `revenue`
+    let sb_prof = http_call(
+        port,
+        "POST",
+        &format!("/api/table/{orders_tbl_id}/profile"),
+        Some(&acme_tok),
+        Some(&json!({})),
+    );
+    assert_eq!(sb_prof.status, 200);
+    let sb_j: Value = serde_json::from_slice(&sb_prof.body).expect("sb_prof");
+    assert_eq!(sb_j["sandboxed"], true);
+    assert_eq!(sb_j["row_count"], 3);
+    assert!(!String::from_utf8_lossy(&sb_prof.body).contains("alice@acme.io"));
+
+    let sb_denied = http_call(
+        port,
+        "POST",
+        &format!("/api/table/{orders_tbl_id}/profile"),
+        Some(&acme_tok),
+        Some(&json!({"columns": ["revenue"]})),
+    );
+    assert_eq!(sb_denied.status, 403);
+
+    // 4. POST /api/database/1/drift (clean initially -> ALTER TABLE DROP COLUMN -> detects breaking drift!)
+    assert_eq!(
+        http_call(port, "POST", "/api/database/1/drift", Some(&acme_tok), None).status,
+        403
+    );
+    let clean_drift = http_call(
+        port,
+        "POST",
+        "/api/database/1/drift",
+        Some(&admin_tok),
+        Some(&json!({"table_filter": ["orders", "products"]})),
+    );
+    assert_eq!(clean_drift.status, 200);
+    let clean_j: Value = serde_json::from_slice(&clean_drift.body).expect("clean");
+    assert_eq!(clean_j["has_drift"], false);
+
+    // Drop `status` column live in SQLite & check drift with lineage impact!
+    let eng2 = SqliteEngine::open(&db_path).expect("sqlite2");
+    eng2.execute_batch("ALTER TABLE orders DROP COLUMN status;")
+        .expect("drop col");
+    drop(eng2);
+
+    let broken_drift = http_call(
+        port,
+        "POST",
+        "/api/database/1/drift",
+        Some(&admin_tok),
+        Some(&json!({"table_filter": ["orders", "products"]})),
+    );
+    assert_eq!(broken_drift.status, 200);
+    let broken_j: Value = serde_json::from_slice(&broken_drift.body).expect("broken");
+    assert_eq!(broken_j["has_drift"], true);
+    assert_eq!(broken_j["has_breaking_drift"], true);
+    assert_eq!(broken_j["dropped_columns"], 1);
+    assert!(broken_j["broken_assets"]["models"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .any(|m| m["entity_id"] == json!(model_id)));
+    assert!(broken_j["broken_assets"]["cards"]
+        .as_array()
+        .expect("cards")
+        .iter()
+        .any(|c| c["entity_id"] == json!(child_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

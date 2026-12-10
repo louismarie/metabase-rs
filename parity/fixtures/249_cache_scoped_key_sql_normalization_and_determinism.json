@@ -1,0 +1,4 @@
+{
+  "kind": "p14_cache_scoped_key_normalization",
+  "description": "Deterministic SHA-256 scoped cache key normalizing SQL whitespace outside literals, separating params & dialects across 6 warehouses"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "p14_cache_zero_cross_tenant_poisoning",
+  "description": "RBAC/sandbox/PII-scoped query cache guaranteeing zero cross-tenant or admin-to-restricted cache poisoning while sharing same-tenant hits"
+}

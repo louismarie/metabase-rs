@@ -868,12 +868,26 @@ pub fn build_lineage_graph(
         {
             continue;
         }
-        let is_persisted = catalog.get_persisted_model(card.id).is_ok();
+        let persisted_rec = catalog.get_persisted_model(card.id).ok();
+        let is_persisted = persisted_rec.is_some();
         let (kind, nid) = if card.is_model {
             (LineageNodeKind::Model, format!("model:{}", card.id))
         } else {
             (LineageNodeKind::Card, format!("card:{}", card.id))
         };
+        let mut node_meta = json!({
+            "display": card.display,
+            "is_model": card.is_model,
+            "persisted": is_persisted,
+        });
+        if let (Some(pm), Some(meta_obj)) = (persisted_rec.as_ref(), node_meta.as_object_mut()) {
+            meta_obj.insert("storage_kind".into(), json!(pm.storage_kind));
+            meta_obj.insert("target_schema".into(), json!(pm.schema_name));
+            meta_obj.insert("target_table".into(), json!(pm.view_name));
+            meta_obj.insert("row_count".into(), json!(pm.row_count));
+            meta_obj.insert("refreshed_at".into(), json!(pm.refreshed_at));
+            meta_obj.insert("refresh_count".into(), json!(pm.refresh_count));
+        }
         nodes_map.insert(
             nid.clone(),
             LineageNode {
@@ -883,11 +897,7 @@ pub fn build_lineage_graph(
                 database_id: Some(card.database_id),
                 entity_id: Some(card.id),
                 collection_id: card.collection_id,
-                metadata: json!({
-                    "display": card.display,
-                    "is_model": card.is_model,
-                    "persisted": is_persisted,
-                }),
+                metadata: node_meta,
             },
         );
         card_node_id_by_id.insert(card.id, (nid, card.is_model));

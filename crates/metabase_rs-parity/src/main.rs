@@ -4,11 +4,13 @@ mod pass10_eval;
 mod pass11_eval;
 mod pass12_eval;
 mod pass13_eval;
+mod pass14_eval;
 mod pass6_eval;
 mod pass7_eval;
 mod pass8_eval;
 mod pass9_eval;
 mod pg_oracle;
+mod pg_oracle_pass14;
 
 use clap::{Parser, Subcommand};
 use metabase_rs_core::{
@@ -2470,6 +2472,8 @@ fn eval_fixture(fixture: &Value) -> Result<(bool, String), Box<dyn std::error::E
             } else if let Some(res) = pass12_eval::eval_pass12_kind(other, fixture) {
                 res
             } else if let Some(res) = pass13_eval::eval_pass13_kind(other, fixture) {
+                res
+            } else if let Some(res) = pass14_eval::eval_pass14_kind(other, fixture) {
                 res
             } else {
                 Err(format!("unknown fixture kind: {other}").into())

@@ -1,0 +1,4 @@
+{
+  "kind": "p14_drift_renamed_column_detection",
+  "description": "Detect renamed columns with high confidence (matching ordinal position + type) & medium confidence (unique 1-to-1 match) with broken card impact"
+}

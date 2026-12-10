@@ -3,6 +3,7 @@ use crate::error::QueryError;
 use crate::explain::{parse_sqlite_explain_plan, ExplainPlanSummary};
 use crate::mbql::compile_mbql;
 use crate::native::compile_native_sql;
+use crate::quality::{live_schema_from_introspected, LiveColumnSchema, LiveTableSchema};
 use crate::query_control::{
     validate_statement_timeout_ms, ActiveQueryRegistry, CancelHandle, QueryExecutionOptions,
 };
@@ -92,6 +93,16 @@ pub trait QueryDriver {
     fn execute_compiled(&self, compiled: &CompiledSql) -> Result<DatasetResponse, QueryError>;
 
     fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError>;
+
+    /// Fetch a lightweight live schema snapshot (without full table scans or value sampling) for
+    /// schema-drift comparison against catalog metadata.
+    fn fetch_live_schema_snapshot(
+        &self,
+        _include_cache_schema: bool,
+    ) -> Result<Vec<LiveTableSchema>, QueryError> {
+        let introspected = self.introspect_tables()?;
+        Ok(live_schema_from_introspected(&introspected))
+    }
 
     fn ping(&self) -> Result<(), QueryError>;
 
@@ -485,6 +496,70 @@ impl SqliteEngine {
         introspect_sqlite_connection(&self.conn)
     }
 
+    /// Lightweight live SQLite schema snapshot via `sqlite_master` + `PRAGMA table_info`.
+    pub fn fetch_live_schema_snapshot(&self) -> Result<Vec<LiveTableSchema>, QueryError> {
+        let mut tbl_stmt = self
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name ASC",
+            )
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let table_names_iter = tbl_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| QueryError::Database(e.to_string()))?;
+        let mut discovered_tables = Vec::new();
+        for t in table_names_iter {
+            discovered_tables.push(t.map_err(|e| QueryError::Database(e.to_string()))?);
+        }
+
+        let mut out = Vec::with_capacity(discovered_tables.len());
+        for table_name in discovered_tables {
+            let quoted_table = Dialect::Sqlite.quote_ident(&table_name);
+            let mut col_stmt = self
+                .conn
+                .prepare(&format!("PRAGMA table_info({quoted_table})"))
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+            let col_rows = col_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| QueryError::Database(e.to_string()))?;
+
+            let mut columns = Vec::new();
+            for col_res in col_rows {
+                let (position, col_name, decl_type, notnull) =
+                    col_res.map_err(|e| QueryError::Database(e.to_string()))?;
+                let base_type = resolve_metabase_type(Some(&decl_type), None).to_string();
+                let db_type = if decl_type.trim().is_empty() {
+                    "TEXT".to_string()
+                } else {
+                    decl_type
+                };
+                columns.push(LiveColumnSchema {
+                    name: col_name,
+                    database_type: db_type.clone(),
+                    data_type: db_type,
+                    base_type,
+                    is_nullable: notnull == 0,
+                    position,
+                });
+            }
+            out.push(LiveTableSchema {
+                schema: None,
+                name: table_name,
+                columns,
+            });
+        }
+        Ok(out)
+    }
+
     /// Execute `EXPLAIN QUERY PLAN` inside a rolled-back transaction and emit `ExplainPlanSummary`
     /// with sequential scan detection and index recommendations.
     pub fn explain_compiled(
@@ -557,6 +632,13 @@ impl QueryDriver for SqliteEngine {
 
     fn introspect_tables(&self) -> Result<Vec<IntrospectedTable>, QueryError> {
         SqliteEngine::introspect_tables(self)
+    }
+
+    fn fetch_live_schema_snapshot(
+        &self,
+        _include_cache_schema: bool,
+    ) -> Result<Vec<LiveTableSchema>, QueryError> {
+        SqliteEngine::fetch_live_schema_snapshot(self)
     }
 
     fn ping(&self) -> Result<(), QueryError> {
