@@ -28,3 +28,7 @@ jobs:
         run: cargo run --locked -p metabase_rs-parity -- verify --strict
       - name: Release build check
         run: cargo build --release --workspace
+      - name: Verify the README example
+        run: |
+          ./target/release/metabase-rs compile --mbql parity/fixtures/01_mbql_aggregation.json --dialect postgres > target/demo.json
+          jq -e --slurpfile fixture parity/fixtures/01_mbql_aggregation.json '.sql == $fixture[0].expected_sql_exact and .params == $fixture[0].expected_params' target/demo.json

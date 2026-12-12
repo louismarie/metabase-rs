@@ -1,0 +1,79 @@
+{
+  "program": "metabase-rs",
+  "workload": "MBQL to PostgreSQL",
+  "unit": "filters",
+  "utc": "2026-12-12T16:54:38+00:00",
+  "source": "93318dc34001d17c3cce94a112117e50ed9f3f15",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "system": "Linux",
+  "cpu": "Intel(R) Xeon(R) 6975P-C",
+  "arch": "x86_64",
+  "kernel": "7.0.0-1018-aws",
+  "runs": 9,
+  "warmups": 1,
+  "results": [
+    {
+      "size": 10,
+      "args": [
+        "compile",
+        "--mbql",
+        "query.json",
+        "--dialect",
+        "postgres"
+      ],
+      "wall_ns": [
+        847195,
+        812406,
+        806747,
+        805887,
+        795011,
+        791563,
+        763015,
+        778450,
+        772093
+      ]
+    },
+    {
+      "size": 100,
+      "args": [
+        "compile",
+        "--mbql",
+        "query.json",
+        "--dialect",
+        "postgres"
+      ],
+      "wall_ns": [
+        835086,
+        822161,
+        824397,
+        831799,
+        818124,
+        823846,
+        810653,
+        827548,
+        855464
+      ]
+    },
+    {
+      "size": 1000,
+      "args": [
+        "compile",
+        "--mbql",
+        "query.json",
+        "--dialect",
+        "postgres"
+      ],
+      "wall_ns": [
+        1376654,
+        1679899,
+        1459572,
+        1442456,
+        1376279,
+        1367124,
+        1409738,
+        1356185,
+        1344401
+      ]
+    }
+  ]
+}

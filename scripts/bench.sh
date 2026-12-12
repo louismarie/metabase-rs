@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cargo build --release -p metabase_rs-cli
-BIN="./target/release/metabase-rs"
+cargo build --locked --release -p metabase_rs-cli -p metabase_rs-parity
+BIN="${CARGO_TARGET_DIR:-target}/release/metabase-rs"
 
 echo "==> Benchmarking $BIN on parity fixtures (266 offline cases)"
-START_NS=$(date +%s%N)
+START_NS=$(python3 -c 'import time; print(time.monotonic_ns())')
 "$BIN" --version
-CLI_END_NS=$(date +%s%N)
+CLI_END_NS=$(python3 -c 'import time; print(time.monotonic_ns())')
 CLI_MS=$(( (CLI_END_NS - START_NS) / 1000000 ))
-echo "CLI cold startup: ${CLI_MS} ms"
+echo "CLI startup including timer overhead: ${CLI_MS} ms"
 
-cargo run --release -p metabase_rs-parity -- bench
+"${CARGO_TARGET_DIR:-target}/release/metabase_rs-parity" bench
 
 echo "==> Benchmarking live HTTP server startup, cached query latency & Peak RSS"
 python3 - "$BIN" <<'PYEOF'
@@ -194,6 +194,6 @@ with tempfile.TemporaryDirectory() as tmp:
         proc.wait(timeout=5)
 PYEOF
 
-END_NS=$(date +%s%N)
+END_NS=$(python3 -c 'import time; print(time.monotonic_ns())')
 ELAPSED_MS=$(( (END_NS - START_NS) / 1000000 ))
 echo "Total harness bench elapsed: ${ELAPSED_MS} ms"
